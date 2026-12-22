@@ -157,6 +157,12 @@ struct MemoryPerEvent {
     events_appended_in_window: u64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct OperationErrorSample {
+    operation: String,
+    message: String,
+}
+
 #[derive(Debug, Serialize)]
 struct SoakReport {
     schema_version: u32,
@@ -171,6 +177,8 @@ struct SoakReport {
     observed_duration_seconds: f64,
     total_operations: u64,
     total_errors: u64,
+    /// Bounded examples so a failed operation is diagnosable from the artifact.
+    error_samples: Vec<OperationErrorSample>,
     initial_head: u64,
     final_head: u64,
     /// Percentiles over a bounded, decimated sample. Stated as sampled when it
@@ -497,6 +505,16 @@ fn memory_per_event(samples: &[Sample], stabilization_seconds: f64) -> MemoryPer
     }
 }
 
+/// Keep post-deadline in-flight samples in the overall distribution without
+/// treating the shorter tail as a full latency window.
+fn append_tail_to_reservoir(
+    reservoir: &mut LatencyReservoir,
+    tail: &[(OperationKind, u64)],
+) {
+    let micros: Vec<u64> = tail.iter().map(|(_, micros)| *micros).collect();
+    reservoir.extend(&micros);
+}
+
 /// Counters every soak worker shares. Grouped so the worker signature stays
 /// readable as the set grows.
 #[derive(Clone)]
@@ -504,6 +522,8 @@ struct SoakLedger {
     stop: Arc<AtomicBool>,
     completed: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
+    /// At most 32 bounded examples; the counter above remains exact.
+    error_samples: Arc<Mutex<Vec<OperationErrorSample>>>,
     /// Lane and latency in microseconds, drained once per sample window.
     latencies: Arc<Mutex<Vec<(OperationKind, u64)>>>,
 }
@@ -531,16 +551,28 @@ async fn worker(mut client: Client, spec: SoakWorkerSpec, ledger: SoakLedger) {
             spec.initial_head,
             spec.profile,
         )
-        .await
-        .is_ok();
+        .await;
         local.push((
             kind,
             started.elapsed().as_micros().min(u64::MAX as u128) as u64,
         ));
-        if outcome {
-            ledger.completed.fetch_add(1, Ordering::Relaxed);
-        } else {
-            ledger.errors.fetch_add(1, Ordering::Relaxed);
+        match outcome {
+            Ok(()) => {
+                ledger.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(error) => {
+                ledger.errors.fetch_add(1, Ordering::Relaxed);
+                let mut examples = ledger
+                    .error_samples
+                    .lock()
+                    .expect("soak error sample ledger poisoned");
+                if examples.len() < 32 {
+                    examples.push(OperationErrorSample {
+                        operation: format!("{kind:?}"),
+                        message: format!("{error:#}").chars().take(256).collect(),
+                    });
+                }
+            }
         }
         // Flush on a bounded delay OR a full batch. Batching alone was a real
         // defect: at a few operations per second the 256-sample threshold left
@@ -586,6 +618,7 @@ async fn run_async(config: &SoakConfig) -> Result<SoakSummary> {
         stop: Arc::new(AtomicBool::new(false)),
         completed: Arc::new(AtomicU64::new(0)),
         errors: Arc::new(AtomicU64::new(0)),
+        error_samples: Arc::new(Mutex::new(Vec::new())),
         latencies: Arc::new(Mutex::new(Vec::new())),
     };
     let mut tasks = JoinSet::new();
@@ -605,6 +638,7 @@ async fn run_async(config: &SoakConfig) -> Result<SoakSummary> {
         stop,
         completed,
         errors,
+        error_samples,
         latencies,
     } = ledger;
 
@@ -645,12 +679,14 @@ async fn run_async(config: &SoakConfig) -> Result<SoakSummary> {
     while tasks.join_next().await.is_some() {}
 
     let observed_duration_seconds = started.elapsed().as_secs_f64();
-    // Whatever the workers produced after the last window boundary.
+    // The final drain is a partial interval: workers finish their in-flight
+    // requests after the deadline. Include those samples in the overall
+    // reservoir, but NOT as a latency window. Comparing a 1–2 second tail
+    // against a full 15 second first window made p99 drift depend on sample
+    // count (and produced false failures such as 77.53x with only 152 samples).
     {
         let tail = std::mem::take(&mut *latencies.lock().expect("latency ledger poisoned"));
-        if !tail.is_empty() {
-            drain(tail);
-        }
+        append_tail_to_reservoir(&mut reservoir, &tail);
     }
     let final_head = control.snapshot().await.unwrap_or(0);
     let (integrity_ok, integrity_message) = match control.admin("verify", "").await {
@@ -797,6 +833,10 @@ async fn run_async(config: &SoakConfig) -> Result<SoakSummary> {
         observed_duration_seconds,
         total_operations,
         total_errors,
+        error_samples: error_samples
+            .lock()
+            .expect("soak error sample ledger poisoned")
+            .clone(),
         initial_head,
         final_head,
         latency_overall: latency_summary(&reservoir.kept),
@@ -1214,6 +1254,18 @@ mod tests {
     }
 
     #[test]
+    fn tail_samples_are_kept_in_the_overall_reservoir() {
+        let mut reservoir = LatencyReservoir::new();
+        append_tail_to_reservoir(
+            &mut reservoir,
+            &[
+                (OperationKind::Ingest, 1_000),
+                (OperationKind::VectorRetrieval, 2_000),
+            ],
+        );
+        assert_eq!(reservoir.kept, vec![1_000, 2_000]);
+    }
+
     fn the_reservoir_is_exact_until_it_has_to_decimate() {
         let mut reservoir = LatencyReservoir::new();
         let batch = (0..1_000_u64).collect::<Vec<_>>();
