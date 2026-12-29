@@ -1,27 +1,24 @@
-# SPEC-0098 — Epistemic Ledger & HRKL Compatibility
+# SPEC-0098 — Dream Cycle, Procedural Distillation & Negative Memory
 
-**Status:** PROPOSED · **Priority:** P0 · **Parent:** 0095.
+**Status:** Draft / Proposed · **Priority:** P1 · **Targets:** distill, content, sentinel, log, tier. **Depends:** SPEC-0095–0097, SPEC-0048, SPEC-0050, SPEC-0071 §9.2.
 
 ## Objetivo
-Persistir Claims, evidências, decisões e retrações sem quebrar HRKL v6, leitores existentes, fixtures ou replay.
+Evoluir clustering episódico para candidatos procedurais avaliados e memória negativa escopada. Clustering não equivale a aprender skills. Preservar Distiller single-flight/rate-limit e o oráculo exaustivo cluster_com(..., false).
 
-## Compatibilidade obrigatória
-Não alterar codec canônico, ordem de campos, discriminantes, checksum, framing, compressão ou semântica de eventos existentes. Ler SPEC HRKL, codecs, golden fixtures e migrações antes de codificar. Nunca inserir variante no meio de enum serializado (atenção à ordem de EventKind). Extensões possíveis: payload Custom namespaced e versionado, envelope de extensão, ou nova família de eventos somente com RFC/ADR e versionamento formal.
+## Pipeline
+A) Episódico→semântico: reutilizar ProductMetric/HypCentroidAccumulator, proveniência e opinião; não mudar semântica do cluster silenciosamente. B) Semântico→procedural: detectar trajetórias causais repetidas Observation→Action→Observation e produzir ProceduralCandidate usando PlaybookIr existente. C) Falhas sustentadas/retratadas geram candidatos AntiPlaybook.
 
-## Envelope lógico
-event_type/schema_version, event_id, tenant/namespace, actor identity, logical time usando HLC real, causation/correlation IDs, refs EventId/FactId/LSN, payload canônico, policy/engine version para decisões e provenance digest. Não criar relógio paralelo.
+## Surpresa
+Sinal de prediction error versionado, com proveniência e calibração. Não confiar cegamente em __heraclitus_surprise: validar produtor, faixa, versão e policy. max_surprise_q16 em zone-map é otimização opcional, sidecar reconstruível, sem mudar blocos HRKL v6; skip-scan preserva correção.
 
-## Promotion receipt
-promotion_id/idempotency_key, workspace/snapshot digest, base_lsn/hash, LSNs persistidos, claims/evidence refs, policy/engine version, actor/tenant, outcome, logical timestamp e integrity result. Receipt atesta que decisão/bytes foram registrados, não a verdade externa do Claim.
+## Candidate / Playbook
+Incluir schema/version, escopo, precondições, inputs/outputs tipados, passos declarativos, efeitos esperados, telemetria, evidências/derivações, incerteza, relatório de avaliação, risco, expiry/review e policy version. Estado inicial Draft/Proposed. Reutilizar PlaybookIr/ContentState, sem segunda linguagem sem ADR.
 
-## Correções
-Correção/retração/supersession são eventos novos relacionados por refs. Consultas históricas reconstroem crença, evidência disponível e política vigente naquele momento. Sem delete físico fora das políticas de retenção/privacidade formalmente existentes.
+## AntiPlaybook
+Trigger/precondições, padrão de ação falha, evidência, severidade, confiança/incerteza, alternativa segura, exceções, expiry e revisor. Uma falha não vira proibição universal. Sentinel só alerta/bloqueia por policy aprovada e gate normal.
 
-## Atomicidade
-Append é commit; projeções atualizam depois e podem ser reconstruídas. Timeout ambíguo consulta por idempotency key. Retry não duplica. Canonical encoding define ordenação, números, Unicode, timestamps e opcionais; rejeitar NaN/Inf.
+## Avaliação e promoção
+Holdout temporal, baseline, precision/recall, custo de falso positivo, testes adversariais e generalização. Dream opt-in/desligado por padrão, single-flight, cancelável, CPU/RAM/IO-budgeted, checkpointed e rate-limited. Nenhum código/shell arbitrário; nenhuma autoativação. Promoção requer policy, assinatura/aprovação conforme risco, Sentinel gate e SPEC-0095. Retração/supersession append-only.
 
-## Migração/testes
-Feature flag para escrita epistêmica. Logs v6 antigos continuam legíveis; leitores antigos ignoram/rejeitam extensão conforme contrato. Golden fixtures byte-for-byte, round-trip, compatibilidade backward/forward, truncation/corruption, crash em cada fronteira, retry duplicado, replay e referências cross-tenant.
-
-## Aceite
-Zero mudança não versionada do formato; fixtures intactas; receipt recuperável após crash; histórico de correção íntegro; sem claims de verdade certificada.
+## GC e testes
+Preservar proveniência necessária antes de cold demotion, sem pin eterno de episódios. Testar oracle equivalence, determinismo, Draft-only, approval gate, poisoning/injection, holdout, AntiPlaybook scope/expiry, GC reconstruction, cancel/restart, quotas e ausência de execução arbitrária.
