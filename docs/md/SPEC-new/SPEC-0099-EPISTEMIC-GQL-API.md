@@ -1,41 +1,18 @@
-# SPEC-0099 — Epistemic GQL, API & MCP
+# SPEC-0099 — Versioned Product Manifold & Embedding Migration
 
-**Status:** PROPOSED · **Priority:** P1 · **Parent:** 0095 · **Depends:** 0096–0098.
+**Status:** Draft / Proposed · **Priority:** P2 · **Targets:** core, manifold, index-vector, distill. **Depends:** SPEC-0050, SPEC-HVM-001.
 
-## Objetivo
-Expor workspace, crenças, evidências, contradições, histórico e promoção através do pipeline real de GQL/API/MCP.
+## Problema
+ProductPoint contém coordenadas hiperbólicas, esféricas e euclidianas. Embeddings de encoders, dimensões ou curvaturas diferentes não podem ser misturados no mesmo índice sem identidade explícita de espaço.
 
-## Auditoria prévia obrigatória
-Mapear gramática Pest, regras de identificadores/números, AST, lowering, planner, executor, autorização/tenant filters, transport e MCP. AST com comando declarado não prova implementação ponta a ponta.
+## ManifoldDescriptor
+Versão, manifold_id, fingerprint de modelo/encoder, dimensões, curvaturas, normalização, quantização e registered_at_lsn. Preferir extensão versionada do catálogo/manifesto; attrs não validados não podem ser a única fonte. Dados legados precisam mapeamento explícito; geração desconhecida não é assumida como atual.
 
-## Sintaxe ilustrativa
-```sql
-CREATE WORKSPACE ws OPTIONS (ttl = '5m');
-FORK WORKSPACE ws AS ws_alt;
-SIMULATE IN ws ADD EDGE (claim_a)-[:SUPPORTS]->(evidence_b);
-SCORE WORKSPACE ws USING 'policy.default';
-SHOW BELIEFS WHERE status = 'CONTESTED';
-WHY CLAIM claim_123;
-EVIDENCE FOR CLAIM claim_123;
-CONTRADICTIONS FOR CLAIM claim_123;
-IMPACT OF RETRACTING evidence_456;
-PREPARE PROMOTION FROM WORKSPACE ws;
-COMMIT PROMOTION promotion_789;
-ABORT WORKSPACE ws;
-```
-Ajustar à gramática e convenções reais; cada comando exige semântica e testes completos.
+## Migração e recall
+Particionar HNSW por geração ou usar ManifoldBridge validada. Treino com anchors determinísticos e relatório de erro residual. Procrustes ortogonal pode servir para Euclidiana/Esférica; hiperbólica exige mapas em espaço tangente e invariantes da bola de Poincaré. Dimensões iguais não provam compatibilidade. Re-embedding background resumível, rate-limited e dual-read. Preservar vetores de origem até validação.
 
-## Semântica
-CREATE/FORK: snapshot, tenant, TTL, quotas. SIMULATE: workspace-only e read-only fora dele. SCORE: score decomposto, evaluator/policy version e incerteza. WHY/EVIDENCE/CONTRADICTIONS: provenance e temporalidade. IMPACT: read-only com budgets. PREPARE: plano imutável com base e expiry. COMMIT: revalidação, autorização, idempotência e receipt. ABORT: idempotente.
+## Determinismo
+Para scores que afetam decisões duráveis, definir política numérica e desempate. Usar quantização H-VM somente se API/semântica reais forem adequadas; não alegar equivalência GPU/CPU automática.
 
-## Segurança
-Tenant scope no planner/executor; capabilities específicas para mutações; workspace ID não é credencial; PREPARE/COMMIT não herdam autorização de leitura; timeouts e budgets; MCP com schemas estritos, sem execução arbitrária.
-
-## MCP tools propostas
-workspace_create/fork/apply/inspect/score/abort; belief_explain/evidence/contradictions/retraction_impact; promotion_prepare/commit/status. Todas chamam serviço interno compartilhado, não duplicam lógica.
-
-## Erros estáveis
-NotFound, TenantMismatch, Unauthorized, Expired, QuotaExceeded, StaleBase, Conflict, InvalidTransition, PolicyDenied, EvidenceMissing, NonCanonicalPayload, CommitUnknown, UnsupportedFeature.
-
-## Aceite
-Parser→AST→planner→executor→API/MCP cobertos; nenhum comando fictício; tenant isolation comprovado; provenance e uncertainty expostos; mutações autorizadas/auditadas/idempotentes.
+## Aceitação
+Mismatch rejeitado; fingerprint divergente tratado; invariantes Poincaré/esfera; residual bridge; recall entre gerações; migração restart/idempotência; ranking determinístico; legado compatível; nenhum layout HRKL v6 alterado.
