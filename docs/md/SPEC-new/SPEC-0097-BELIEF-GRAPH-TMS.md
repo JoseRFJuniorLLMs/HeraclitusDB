@@ -1,30 +1,18 @@
-# SPEC-0097 — BeliefGraph & Truth Maintenance System
+# SPEC-0097 — Structural Causal Models & Cognitive GQL
 
-**Status:** PROPOSED · **Priority:** P0 · **Parent:** 0095.
+**Status:** Draft / Proposed · **Priority:** P1 · **Targets:** query, index-graph, server. **Depends:** SPEC-0095/0096, SPEC-0014, M16.
 
-## Objetivo
-Representar crenças como avaliações contextuais e manter conclusões derivadas revisáveis. Detectar contradições, rastrear dependências e propagar retrações sem apagar história.
+## Objetivo e baseline
+Adicionar intervenções causais explícitas e queries em branches. GQL já tem SIMULATE iterativo, WHY UNTIL, HYPOTHESES e AS OF. Preservar stmt sem recursão e limitar prefixos antes de construir AST. AST existente não prova planner/executor completos.
 
-## Tipos
-Claim, Evidence, Source, BeliefAssessment, Derivation, Contradiction, Retraction, PolicyDecision. Não usar booleano is_true como semântica central. Estados possíveis: Candidate, Supported, Contested, AcceptedUnderPolicy, RejectedUnderPolicy, Retracted, Expired, Unknown.
+## SCM obrigatório
+Do-calculus não é adicionar/remover aresta. Exigir Structural Causal Model versionado: variáveis/domínios, equações estruturais, exógenas/distribuições, DAG causal, evidências, pressupostos, identificação e incerteza. Intervenção substitui equação/corta entradas do alvo, mantendo contexto exógeno. Retornar distribuições observacional e interventional separadas, pressupostos e limitações. Sem SCM suficiente ou identificação, retornar NotIdentified/InsufficientModel; jamais inferir causalidade de correlação, ordem temporal ou adjacency.
 
-## Subjective Logic (se adotada)
-Opinion (belief, disbelief, uncertainty, base_rate): todos finitos em [0,1]; b+d+u=1 dentro de tolerância; base_rate em [0,1]. Rejeitar NaN/Inf e normalizar -0 antes de canonical encoding. Documentar variante matemática, pressupostos de independência, fontes correlacionadas, discounting, conflito e opiniões dogmáticas. Proibida média simples como fusão genérica. Se premissas falharem, retornar conflito/indeterminado. Separar confiabilidade da fonte, evidência e opinião do agente.
+## GQL ilustrativo
+INTERVENE DO(...), IN BRANCH <id>, BELIEVED BY <agent>, STATUS, BELIEF, UNCERTAINTY, SURPRISE e CURIOSITY(k). Sintaxe final depende de auditoria de Pest, Rule enum, AST lowering, planner, backend, executor, auth e budgets. Prefix clauses iterativas com limite inicial proposto 32; sem parse recursivo ilimitado.
 
-## Grafo
-Nós Claim/Evidence/Source/Derivation/Agent/Policy/Decision. Arestas tipadas supports, refutes, derived_from, asserted_by, governed_by, contradicts, supersedes, expires_with. Arestas escopadas temporalmente e com proveniência. Isolamento tenant. Ciclos só se semântica fixpoint for formalizada; senão rejeitar ciclos de derivação.
+## Segurança
+Simulação read-only/sandbox; branch ID não é credencial; enforce tenant, snapshot LSN, capability e traversal budgets. Curiosity não revela perspectiva privada. DATA_ONLY não invoca tools nem muta.
 
-## TMS
-Guardar premissas por derivação, dependências reversas, justificativas alternativas e estado. Ao retrair premissa: append Retraction/Correction event; localizar derivations dependentes; invalidar somente conclusões sem justificativa suficiente; avaliar alternativas; propagar até ponto fixo; gerar relatório de impacto. Nunca mutar evento original.
-
-## Determinismo
-Ordenação determinística, limites de fan-out/cascata, checkpoints reconstruíveis. Mesmo log + versão de regra + policy gera mesmo estado lógico. Não alegar lock-free/EBR sem implementação e benchmark.
-
-## Eventos
-Tipos conceituais ClaimAsserted, EvidenceLinked, BeliefAssessed, DerivationRecorded, ContradictionDetected, ClaimRetracted, PolicyDecisionRecorded. Adaptar ao mecanismo real; não inserir variantes no meio de enums serializados. Usar extensão versionada/namespace ou Custom versionado quando suportado.
-
-## Consultas
-WHY claim; evidências a favor/contra; fontes/dependências; impacto de retração; contradições; estado histórico por LSN/HLC/valid-time; policy e engine version da decisão.
-
-## Aceite
-Retração não altera história; decisões explicáveis; contradições visíveis; replay determinístico; matemática validada por testes de referência; custo de propagação medido.
+## Aceitação
+Parser round-trip e backward compatibility; 5.000 prefixos recusados sem stack overflow; SCM confounder separa observação/intervenção; ausência de SCM retorna NotIdentified; branch snapshot; tenant isolation; replay determinístico; query cost limitado; testes ponta a ponta planner/executor.
