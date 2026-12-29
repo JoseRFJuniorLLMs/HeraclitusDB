@@ -1,26 +1,28 @@
 # SPEC-0101 — Agent Implementation, Integration & Release Protocol
 
-**Status:** Draft / Proposed · **Priority:** P0/P1 · **Parent:** SPEC-0095–0100.
+**Design status:** Approved for publication · **Implementation status:** NOT IMPLEMENTED · **Priority:** P0/P1 · **Parent:** SPEC-0095–0100.
+
+> O banco persiste e audita dados epistêmicos; raciocínio, geração, execução de ferramentas e aprendizagem pertencem a agentes/serviços externos.
 
 ## 0. Protocolo do agente executor
 Antes de editar:
 1. Ler README, Cargo.toml, AGENTS.md, CLAUDE.md, docs/md/PLANO-SPECS.md, SPEC-new/STATUS.md, SPECs relacionadas e código real.
 2. Se graphify-out/graph.json existir, usar graphify query/path/explain conforme CLAUDE.md; após mudanças de código, graphify update .
-3. Verificar árvore atual, branches, commits e arquivos existentes. Não sobrescrever SPEC numerada nem criar duplicatas; este roadmap usa SPEC-0095 a 0100 com os títulos do índice.
+3. Verificar árvore atual, branches, commits e arquivos existentes. Não sobrescrever SPEC numerada nem criar duplicatas; este roadmap usa SPEC-0095 a 0100 com os títulos e caminhos listados em ROADMAP-EPISTEMIC-MEMORY.md.
 4. Auditar cada alegação no código e classificar: PRESENTE, PARCIAL, AUSENTE, PROPOSTA, NÃO QUALIFICADO.
 5. Criar ADR para qualquer mudança de formato, wire/API pública, criptografia, policy ou migração.
 
 ## 1. Invariantes invioláveis
 - EventKind: não inserir variantes no meio; preservar discriminantes. Usar Custom namespaced/versionado para v1.
 - HRKL v6: CanonicalRecordCodecV1 + CanonicalSink são a única implementação de bytes/hash canônicos. Preservar golden vectors e layout legado.
-- Metadata: usar __heraclitus_*; não usar pseudo-campos reservados _agent, _kind, _agent_ev.
+- Metadata: usar exatamente __heraclitus_ (dois underscores); não usar pseudo-campos reservados _agent, _kind, _agent_ev.
 - GQL Pest: sem recursão direta ilimitada; prefix clauses iterativas e limite antes do AST.
 - Distill: manter cluster_com(..., false) como oráculo, equivalência do índice, single-flight e rate limits.
 - PlaybookIr: conteúdo declarativo; Draft não executa; nunca arbitrary shell/código LLM.
 - Auth: usar SPEC-0083 alphabet, SPEC-0084 auth barrier, SPEC-0092 DATA_ONLY, privacy/redaction e Sentinel; não criar bypass/segundo policy engine.
 - Determinismo: BTreeMap/BTreeSet quando hash/replay dependem de ordem; floats finitos e canonicalizados.
 - Não adicionar EBR, lock-free, unsafe, GPU, async ou dependências sem justificação medida.
-- Nunca afirmar teste, benchmark ou build sem executar e registar comando, ambiente e resultado.
+- Nunca afirmar teste, benchmark ou build sem executar e registar comando, ambiente e resultado. Não descrever o banco como agente cognitivo, executor de ferramentas ou motor autônomo de inferência.
 
 ## 2. Fases e gates
 | Fase | SPEC | Entrega | Gate obrigatório |
@@ -55,7 +57,7 @@ Registrar versões Rust, OS, hardware, dataset, flags e resultados. Se baseline 
 Medir baseline e delta: p50/p95/p99 workspace create/fork/apply/inspect/score/prepare/commit; RAM por branch; throughput append; TMS fanout/depth/retraction; replay/rebuild; query cardinality; Dream CPU/RAM/IO; impacto no ingestion. Definir metas após baseline, não inventar números.
 
 ## 7. STATUS e release
-SPEC começa Draft/Proposed. Usar estados claros: DESIGNED, IMPLEMENTED, TESTED, QUALIFIED, EXTERNALLY_ATTESTED. Não confundir teste local com qualificação externa. Atualizar STATUS.md somente com caminho de código, teste, comando e resultado verificáveis.
+A aprovação desta documentação não altera o estado do código. Usar estados claros: DESIGNED, IMPLEMENTED, TESTED, QUALIFIED, EXTERNALLY_ATTESTED. Não confundir teste local com qualificação externa. Atualizar STATUS.md somente com caminho de código, teste, comando e resultado verificáveis.
 
 Definition of Done: diff focado; critérios SPEC vinculados; testes positivos/negativos/concurrency/recovery; fixtures antigas intactas; threat model; docs; revisão humana de crypto/auth/persistence. Feature flags para novas escritas e Dream. Rollback binário só é aceitável se continuar lendo logs já gravados.
 
