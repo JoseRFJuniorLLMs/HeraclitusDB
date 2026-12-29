@@ -9,12 +9,12 @@ Criar infraestrutura governada para agentes persistentes: memória especulativa 
 ## Documentos normativos
 | Documento | Escopo | Prioridade |
 |---|---|---|
-| [SPEC-0095](SPEC-0095-EPISTEMIC-WORKSPACE-SPECULATIVE-BRANCHES.md) | Workspace especulativo / branches | P0 |
-| [SPEC-0096](SPEC-0096-SUBJECTIVE-LOGIC-TMS-THEORY-OF-MIND.md) | Lógica subjetiva, Theory of Mind, TMS | P0 |
-| [SPEC-0097](SPEC-0097-STRUCTURAL-CAUSAL-MODELS-COGNITIVE-GQL.md) | SCM / do-calculus / Cognitive GQL | P1 |
-| [SPEC-0098](SPEC-0098-DREAM-CYCLE-PROCEDURAL-DISTILLATION-NEGATIVE-MEMORY.md) | Dream Cycle, Playbook drafts, Anti-Playbooks | P1 |
-| [SPEC-0099](SPEC-0099-VERSIONED-MANIFOLD-AND-EMBEDDING-MIGRATION.md) | Versionamento geométrico e migração de embeddings | P2 |
-| [SPEC-0100](SPEC-0100-ENGINE-DECOUPLING-COGNITIVE-MCP-GATEWAY.md) | Desacoplamento incremental e MCP/Gateway | P0 habilitador |
+| [SPEC-0095](SPEC-0095-EPISTEMIC-ENGINE.md) | Workspace especulativo / branches | P0 |
+| [SPEC-0096](SPEC-0096-EPISTEMIC-WORKSPACE.md) | Lógica subjetiva, Theory of Mind, TMS | P0 |
+| [SPEC-0097](SPEC-0097-BELIEF-GRAPH-TMS.md) | SCM / do-calculus / Cognitive GQL | P1 |
+| [SPEC-0098](SPEC-0098-EPISTEMIC-LEDGER.md) | Dream Cycle, Playbook drafts, Anti-Playbooks | P1 |
+| [SPEC-0099](SPEC-0099-EPISTEMIC-GQL-API.md) | Versionamento geométrico e migração de embeddings | P2 |
+| [SPEC-0100](SPEC-0100-DREAM-CONSOLIDATION.md) | Desacoplamento incremental e MCP/Gateway | P0 habilitador |
 | [SPEC-0101](SPEC-0101-IMPLEMENTATION-RELEASE-PLAN.md) | Execução por agentes, testes e release | P0/P1 |
 
 ## Invariantes obrigatórios do repositório
