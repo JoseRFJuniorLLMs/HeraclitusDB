@@ -1,59 +1,32 @@
-# SPEC-0095 — Heraclitus Epistemic Engine (HEE)
+# SPEC-0095 — Epistemic Workspace & Speculative Branches
 
-**Status:** PROPOSED · **Priority:** P0 · **Target:** próxima versão · **Normative:** MUST/SHOULD/MAY.
+**Status:** Draft / Proposed · **Priority:** P0 · **Targets:** heraclitus-core, memtable, server, sentinel.
 
-## 1. Objetivo
-Adicionar memória epistêmica para agentes: Claims, Evidence, Hypotheses, Beliefs, contradições, dependências, incerteza e decisões auditáveis de promoção/retração.
+## Objetivo
+Branches temporários e isolados para planejamento. Operações especulativas não escrevem HRKL, não acionam ferramentas nem contaminam índices MAIN. Só promoção explícita e autorizada gera eventos duráveis.
 
-## 2. Não objetivos
-Não criar AGI, consciência ou verdade objetiva; não substituir HRKL, grafo temporal ou índice vetorial; não inferir causalidade Pearl sem Structural Causal Model; não executar código gerado pelo LLM em produção.
+## Invariantes existentes
+- Reutilizar Episode::resident_bytes(), EventId, Lsn e o HLC real; sem IDs/relógios paralelos sem ADR.
+- Eventos v1 usam EventKind::Custom("epistemic.<verb>"); não inserir variantes em EventKind. Preservar SystemMetric e discriminantes.
+- Atributos técnicos usam __heraclitus_*; pseudo-campos _agent, _kind, _agent_ev continuam reservados.
+- Preservar CanonicalRecordCodecV1, golden vectors e a regra do único CanonicalSink.
+- Respeitar SPEC-0085, limites de admissão e isolamento por tenant.
 
-## 3. Princípios
-- HRKL append-only continua fonte canônica; índices/projeções são reconstruíveis.
-- Hipótese, crença e fato observado são tipos semanticamente distintos.
-- Promoção registra aceitação contextual por política, nunca verdade absoluta.
-- Retração/correção geram novos eventos; histórico nunca é reescrito.
-- Toda decisão inclui evidências, proveniência, policy/engine version, ator, tenant e tempo lógico.
-- Falha, ausência de dados ou conflito não podem ser interpretados como suporte.
-- Segurança e autorização passam pelos mecanismos existentes (Agent Gateway/Sentinel).
+## Modelo e ciclo de vida
+Descriptor: branch_id, parent, tenant, actor, base_lsn, base_state_hash, created_hlc, TTL, quotas, policy/engine version e estado. Estados: Open, Frozen, Prepared, Committed, Aborted, Expired, Rejected. Transições terminais idempotentes.
 
-## 4. Arquitetura
-```text
-Agent / MCP -> Identity + Policy + Sentinel -> Epistemic API
-                                              | Workspace
-                                              | BeliefGraph / TMS
-                                              | Query / Explanation
-                                              v
-                                      Promotion Coordinator
-                                              v
-                                       HRKL append-only
-                                              v
-                                      Rebuildable projections
-```
+API conceitual: create, fork, apply, inspect, score, abort, prepare_promotion, commit_promotion, status. Ajustar assinaturas aos padrões Rust/async/erros reais.
 
-## 5. Modelo
-- Claim: proposição normalizada, escopada e identificável.
-- Evidence: observação/artefato que suporta, refuta ou contextualiza.
-- Source: origem autenticada ou declarada; confiabilidade é separada da evidência.
-- BeliefAssessment: avaliação por agente, política e instante lógico.
-- Derivation: regra e dependências de inferência.
-- Hypothesis: claim temporário em workspace.
-- Contradiction: incompatibilidade sob escopo comum.
-- Policy: regras versionadas de aceitação, revisão, expiração e retração.
+## Overlay
+Leitura = snapshot MAIN em base_lsn + deltas ancestrais capturados no fork + delta local - retrações locais. Siblings isolados. CoW/overlay ou estrutura persistente deve ser escolhida por benchmark; não prometer O(1) sem prova.
 
-Cada entidade persistente tem ID estável, schema_version, tenant/namespace, tempo lógico conforme tipos reais e proveniência.
+## Limites
+Quotas por branch e globais de bytes/operações/nós/forks/profundidade; TTL, backpressure, cancelamento e travessias limitadas. Contabilizar resident_bytes e overhead. EBR é opcional, apenas se a estratégia de ownership exigir.
 
-## 6. Confiança explicável
-Expor separadamente suporte evidencial, confiabilidade da fonte, incerteza, conflito, decisão da política, frescor e completude da proveniência. Não reduzir a um confidence escalar sem semântica e calibração documentadas.
+## Promoção
+Prepare cria plano imutável com digest, base LSN/hash, seleção exata, evidências, rationale, actor/tenant, versões de policy/engine, idempotency key e expiry. Commit revalida tenant, capability, Sentinel gate, política, TTL, base e evidências. Base stale => Conflict, nunca rebase silencioso. Append é commit point; projeções reconstruíveis atualizam depois. Timeout ambíguo => CommitUnknown resolvido por idempotency key; retry não duplica. Receipt comprova registro e integridade, não verdade externa.
 
-## 7. Integração obrigatória
-Inspecionar código antes de criar tipos. Reutilizar, quando correto, EventId, FactId, Lsn, HLC real, Episode.parents, FactDerived, GraphIndex, activation, distill e pipeline GQL. Não presumir EntityId/HlcTimestamp nem duplicar índices. Verificar AST, parser, planner e executor: AST existente não comprova funcionalidade ponta a ponta.
+Gravar apenas seleção promovida e receipt Custom("epistemic.branch_commit"). Descartados permanecem voláteis; contagens agregadas só se política permitir.
 
-## 8. Segurança
-Isolamento por tenant no backend; Workspace herda identidade/capabilities; LLM outputs são untrusted; nenhuma hipótese ganha permissão para ferramentas; promoção/retração exigem autorização explícita e fail-closed; aplicar redaction e controles existentes.
-
-## 9. Observabilidade
-Métricas de workspaces/expiração/RAM/forks, commits rejeitados, latência de promoção, fan-out/latência TMS, contradições, evidências órfãs, replay, candidatos Dream aceitos/rejeitados.
-
-## 10. Definition of Done
-Tipos e contratos integrados; replay determinístico; promoção crash-safe e idempotente; tenant isolation e autorização testados; HRKL v6 byte-compatible; documentação distingue DESIGNED, IMPLEMENTED, TESTED, QUALIFIED e EXTERNALLY ATTESTED.
+## Segurança e testes
+ReaderPayload DATA_ONLY não pode criar, alterar, retrair, preparar ou commitar; negar com zero side effect (upstream_delta=0). Sem tools, rede, shell, secrets ou alteração de policy. Testar isolamento sibling/tenant, snapshot, TTL, quotas, concorrência, stale base, revogação, crash antes/depois append, CommitUnknown, retries, HRKL golden fixtures e regressão no caminho MAIN.
