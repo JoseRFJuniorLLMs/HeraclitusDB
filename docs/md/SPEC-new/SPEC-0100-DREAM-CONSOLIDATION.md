@@ -1,30 +1,20 @@
-# SPEC-0100 — Dream Daemon, Consolidation & Anti-Playbooks
+# SPEC-0100 — Engine Decoupling & Cognitive MCP/Gateway Surface
 
-**Status:** PROPOSED · **Priority:** P1 · **Depends:** 0096–0098.
+**Status:** Draft / Proposed · **Priority:** P0 enabler · **Targets:** server, sentinel, agent, agent-gateway. **Depends:** SPEC-0074/0075/0076/0083/0084/0092 and SPEC-0095–0099.
 
 ## Objetivo
-Gerar candidatos a Claims, regras e procedimentos reutilizáveis a partir de episódios, sem confundir clustering de embeddings com síntese validada de skills. Estender distill existente por interfaces; não alterar sua semântica silenciosamente.
+Criar seams internos sustentáveis e expor serviços cognitivos somente pelas fronteiras existentes de identidade, policy e autorização. Refatoração incremental orientada por vertical slice; não big-bang.
 
-## Pipeline
-Episodes -> clusters/patterns -> candidate claims/procedures -> sandbox evaluation -> adversarial/regression tests -> policy review -> human approval when required -> promotion protocol.
+## Decomposição
+engine.rs é composition root grande. Inventariar campos, métodos, visibilidade, locks, append/transaction e seams de teste. Extrair um módulo coeso por vez, mantendo assinaturas públicas e lock order. Candidatos: storage/log, query, graph/projection, epistemic workspace/TMS, consolidation scheduler. Não mover código apenas para reduzir tamanho. Aplicar mesma estratégia ao Sentinel lib.rs.
 
-## Candidate Skill
-candidate_id/version, scope, preconditions, typed inputs/outputs, DSL declarativa restrita, expected effects, evidence/derivation refs, incerteza, testes/resultados, risco, expiry/review, policy/engine version. Não executar código arbitrário gerado por LLM. Executor futuro deve ser sandbox sem credenciais/rede/HRKL, salvo capability explícita.
+Definir CommitSecurityGate apenas após mapear abstrações existentes de policy/approval; não criar segundo motor. Passos especulativos podem evitar correlação pesada, mas toda promoção e ativação Playbook passam pelo gate canônico fail-closed.
 
-## Anti-Playbooks
-Registrar contexto/escopo, condição de disparo, falha e evidência, risco observado, alternativa segura, expiração/revisão e exceções. Uma falha isolada não vira regra universal. Exigir evidências independentes ou revisão conforme policy; evitar overfitting.
+## MCP/Gateway
+Reutilizar alfabeto MCP SPEC-0083, auth barrier SPEC-0084, privacy/redaction e envelope SPEC-0076. heraclitus-agent/src/mcp.rs captura/normaliza exchanges; não é automaticamente servidor de comandos cognitivos. Tools candidatas: workspace create/fork/inspect/abort; belief explain/evidence/contradictions/retraction impact; simulate/curiosity read; promotion prepare/commit/status. Capabilities distintas para read/write/retract/commit; branch ID não autentica.
 
-## Scheduler
-Opt-in e desligado por padrão; pausável; limites CPU/RAM/IO; janela e backpressure; checkpoints, timeout, cancelamento, retry limitado e idempotency key. Não competir com ingestão crítica.
+## DATA_ONLY e privacidade
+Aplicar SPEC-0092 ReaderPayload authority=DATA_ONLY. Documento não adquire autoridade system/policy/tool. Provar zero side effect em mutações negadas. Redact antes de persistir; bearer tokens nunca entram em workspace/log.
 
-## Avaliação
-Holdout temporal, baseline, métricas adequadas (precision/recall etc.), falso positivo, generalização, regressão, adversarial tests e provenance completeness. Scores de evaluator versions diferentes não comparáveis sem calibração.
-
-## Promoção
-Nenhum candidato vira regra ativa automaticamente. Exigir evidências, testes, política, revisão humana por classe de risco e promoção via workspace/ledger. Rollback lógico via supersession/retraction, nunca apagando histórico.
-
-## Segurança/testes
-Episódios e LLM são untrusted; prompt injection não ganha autoridade; skills não herdam secrets/tools. Testar poisoning, correlação de fontes, overfitting, cancelamento, crash/restart, quotas, expiração, revisão e rollback.
-
-## Aceite
-Dream desligado por padrão; nenhum candidato executa sem aprovação/sandbox; resultados reproduzíveis; Anti-Playbooks escopados e expirados; melhoria demonstrada contra baseline sem regressão inaceitável.
+## Contratos e testes
+Seguir envelope domain+integrity e erros estáveis do gateway. Expor tenant/actor/branch/snapshot LSN/policy/proof availability conforme autorização. Testar extração behavior-preserving, locks/concurrency, API/MCP E2E, least privilege, DATA_ONLY upstream_delta=0, redaction, tenant crossover e Engine API inalterada.
