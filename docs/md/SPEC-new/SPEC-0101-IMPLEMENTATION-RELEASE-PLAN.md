@@ -1,50 +1,63 @@
-# SPEC-0101 — Agent Implementation, Integration & Release Plan
+# SPEC-0101 — Agent Implementation, Integration & Release Protocol
 
-**Status:** PROPOSED · **Priority:** P0/P1 · **Parent:** 0095–0100.
+**Status:** Draft / Proposed · **Priority:** P0/P1 · **Parent:** SPEC-0095–0100.
 
-## Regras para agentes
-1. Ler README, Cargo workspace, STATUS, roadmap, SPECs e código real antes de editar.
-2. Verificar implementação real; não confiar apenas em docs/AST.
-3. Mudanças HRKL/wire/API pública exigem ADR e compatibilidade.
-4. Não refatorar monólitos como pré-condição; extrair módulos em PRs pequenos motivados por vertical slice.
-5. Dependências novas exigem justificativa de manutenção/licença/segurança/build.
-6. Não introduzir unsafe, lock-free/EBR, GPU ou async sem necessidade comprovada.
-7. Não alegar testes/build executados sem comando e resultado real.
-8. PR pequeno, reversível, testável e ligado a critérios da SPEC.
-9. Sem secrets ou dados sensíveis em fixtures.
-10. STATUS só muda com evidência: DESIGNED, IMPLEMENTED, TESTED, QUALIFIED, EXTERNALLY ATTESTED.
+## 0. Protocolo do agente executor
+Antes de editar:
+1. Ler README, Cargo.toml, AGENTS.md, CLAUDE.md, docs/md/PLANO-SPECS.md, SPEC-new/STATUS.md, SPECs relacionadas e código real.
+2. Se graphify-out/graph.json existir, usar graphify query/path/explain conforme CLAUDE.md; após mudanças de código, graphify update .
+3. Verificar árvore atual, branches, commits e arquivos existentes. Não sobrescrever SPEC numerada nem criar duplicatas; este roadmap usa SPEC-0095 a 0100 com os títulos do índice.
+4. Auditar cada alegação no código e classificar: PRESENTE, PARCIAL, AUSENTE, PROPOSTA, NÃO QUALIFICADO.
+5. Criar ADR para qualquer mudança de formato, wire/API pública, criptografia, policy ou migração.
 
-## Fases e gates
-| Fase | SPEC | Gate |
-|---|---|---|
-| 0 | 0095 | inventário de interfaces + ADRs |
-| 1 | 0098 | golden fixtures HRKL intactas |
-| 2 | 0096 | tenant/crash/idempotency tests |
-| 3 | 0097 | replay/retraction/property tests |
-| 4 | 0099 | parser-to-executor/security tests |
-| 5 | 0100 | sandbox/evaluation/promotion gates |
-| 6 | release | CI, benchmarks, migration, rollback |
+## 1. Invariantes invioláveis
+- EventKind: não inserir variantes no meio; preservar discriminantes. Usar Custom namespaced/versionado para v1.
+- HRKL v6: CanonicalRecordCodecV1 + CanonicalSink são a única implementação de bytes/hash canônicos. Preservar golden vectors e layout legado.
+- Metadata: usar __heraclitus_*; não usar pseudo-campos reservados _agent, _kind, _agent_ev.
+- GQL Pest: sem recursão direta ilimitada; prefix clauses iterativas e limite antes do AST.
+- Distill: manter cluster_com(..., false) como oráculo, equivalência do índice, single-flight e rate limits.
+- PlaybookIr: conteúdo declarativo; Draft não executa; nunca arbitrary shell/código LLM.
+- Auth: usar SPEC-0083 alphabet, SPEC-0084 auth barrier, SPEC-0092 DATA_ONLY, privacy/redaction e Sentinel; não criar bypass/segundo policy engine.
+- Determinismo: BTreeMap/BTreeSet quando hash/replay dependem de ordem; floats finitos e canonicalizados.
+- Não adicionar EBR, lock-free, unsafe, GPU, async ou dependências sem justificação medida.
+- Nunca afirmar teste, benchmark ou build sem executar e registar comando, ambiente e resultado.
 
-## Vertical slice obrigatório
-Criar workspace -> inserir Claim/Evidence temporários -> WHY/inspect -> prepare -> autorizar/append HRKL -> receipt -> restart/rebuild -> consultar provenance -> retrair Evidence via novo evento -> TMS atualiza sem apagar história. Não começar Dream antes deste fluxo.
+## 2. Fases e gates
+| Fase | SPEC | Entrega | Gate obrigatório |
+|---|---|---|---|
+| 0 | baseline + 0100 | inventário, ADRs, seams mínimos | APIs/locks/append/auth mapeados; testes baseline |
+| 1 | 0095 | workspace volatile, overlay, quotas | sibling/tenant isolation, crash, quotas, idempotency |
+| 2 | 0096 | opinion, perspectives, TMS | math vectors, contradiction, alternative support, replay |
+| 3 | vertical slice | create→assert→WHY→prepare→commit→receipt→restart→retract | HRKL golden intact, CommitUnknown recovery |
+| 4 | 0097 | SCM + GQL | valid SCM intervention, NotIdentified, parser fuzz/stack safety |
+| 5 | 0098 | Dream candidates + AntiPlaybooks | oracle equivalence, Draft-only, approval, GC reconstruction |
+| 6 | 0099 | manifold generation/migration | old/new recall, bridge error bounds, rollback |
+| 7 | release | hardening and docs | CI, security review, benchmarks, migration/rollback |
 
-## Verificações
-Executar conforme suportado: cargo fmt --all -- --check; cargo check --workspace --all-targets; cargo test --workspace; cargo clippy --workspace --all-targets -- -D warnings; fixtures HRKL; property tests; fault injection; parser fuzzing; Criterion benchmarks. Registrar toolchain, ambiente e resultados. Se baseline falhar, documentar e separar do delta; não mascarar falha.
+## 3. Vertical slice obrigatório
+Criar workspace -> adicionar Claim/Evidence voláteis -> WHY/inspect -> preparar promoção -> autorizar no gate canônico -> append HRKL -> receipt -> restart/rebuild -> consultar proveniência -> retrair evidência com novo evento -> TMS atualiza projeção sem apagar histórico. Não iniciar Dream/auto-learning antes deste fluxo.
 
-## Benchmarks
-Medir baseline e depois: p50/p95/p99 create/fork/apply/inspect/score/prepare/commit; RAM/workspace; throughput append; TMS fanout/depth; replay/rebuild; query cardinality; Dream CPU/IO; impacto ingestão. Publicar hardware, OS, Rust flags, dataset. Metas quantitativas definidas após baseline, não inventadas.
+## 4. Segurança e falhas
+Testar crash antes/depois append e antes da projeção; timeout após commit; retry duplicado; stale base; quota exhaustion; tenant crossover; policy update/revocation; DATA_ONLY mutation; redaction/token leakage; job cancellation. Se autorização/policy/evidência obrigatória indisponível, negar. Se resultado não puder ser conhecido, preservar UNKNOWN/CommitUnknown.
 
-## Segurança/fault injection
-Crash antes/depois de append e antes de projeção; timeout commit unknown; duplicate request; stale base; quota exhaustion; tenant crossover; policy change; auth revocation; job cancel. Authorization/policy unavailable/evidence required missing => deny. Preservar UNKNOWN quando estado indeterminado.
+## 5. Testes e comandos
+Conforme workspace e toolchain atuais:
+- cargo fmt --all -- --check
+- cargo check --workspace --all-targets
+- cargo test --workspace
+- cargo clippy --workspace --all-targets -- -D warnings
+- golden HRKL v6 e round-trip/corruption
+- property tests, fault injection, parser fuzzing, concurrency e tenant isolation
+- benchmarks Criterion/medição existente.
+Registrar versões Rust, OS, hardware, dataset, flags e resultados. Se baseline falhar, documentar separadamente; não mascarar falhas.
 
-## Definition of Done por PR
-SPEC/critério linkado; diff focado; testes sucesso/erro/concurrency/recovery; docs atualizadas; fixtures antigas intactas; comandos e resultados reportados; threat model atualizado; revisão humana para crypto/auth/persistence.
+## 6. Benchmarks
+Medir baseline e delta: p50/p95/p99 workspace create/fork/apply/inspect/score/prepare/commit; RAM por branch; throughput append; TMS fanout/depth/retraction; replay/rebuild; query cardinality; Dream CPU/RAM/IO; impacto no ingestion. Definir metas após baseline, não inventar números.
 
-## Release gate
-Crates afetados compilam/testam; CI passa ou baseline aprovado; migração/rollback documentados; HRKL compatibility comprovada; security review; benchmarks; STATUS/README distinguem proposta de capacidade; release notes; SemVer definida após compatibilidade.
+## 7. STATUS e release
+SPEC começa Draft/Proposed. Usar estados claros: DESIGNED, IMPLEMENTED, TESTED, QUALIFIED, EXTERNALLY_ATTESTED. Não confundir teste local com qualificação externa. Atualizar STATUS.md somente com caminho de código, teste, comando e resultado verificáveis.
 
-## Rollback
-Feature flags para escrita epistêmica e Dream. Desativar novas escritas não impede leitura de registros existentes. Rollback binário deve continuar lendo o log; caso contrário, não lançar.
+Definition of Done: diff focado; critérios SPEC vinculados; testes positivos/negativos/concurrency/recovery; fixtures antigas intactas; threat model; docs; revisão humana de crypto/auth/persistence. Feature flags para novas escritas e Dream. Rollback binário só é aceitável se continuar lendo logs já gravados.
 
-## Entregáveis
-Crates/módulos, APIs Rust, GQL/MCP docs, fixtures, testes, benchmarks, security report, migration/rollback guide, STATUS e changelog.
+## 8. Regras de entrega
+Commits pequenos e reversíveis, PR por marco, sem alterar git config global. Seguir AGENTS.md para identidade de commit. Não fazer merge automaticamente. Entregáveis: crates/módulos, APIs, GQL/MCP, fixtures, testes, benchmarks, security report, migration/rollback guide, STATUS e release notes.
