@@ -1,54 +1,42 @@
-# HeraclitusDB — Roadmap Epistemic / Cognitive Substrate
+# HeraclitusDB — Roadmap de Memória Epistêmica Auditável
 
-**Status:** Draft / Proposed · **Target:** próxima versão após 3.0.6 · **Package:** SPEC-0095–0101
-**Source alignment:** análise técnica do material Parbon/Google, confrontada com os arquivos e invariantes do repositório. As propostas não são declarações de implementação.
+**Design status:** Approved for publication · **Implementation status:** NOT IMPLEMENTED unless a specific code path and passing test are linked in project STATUS.
+**Package:** SPEC-0095–0101 · **Target:** evolução incremental após a linha de base atual.
 
-## Visão
-Criar infraestrutura governada para agentes persistentes: memória especulativa isolada, crenças multi-perspectiva, manutenção de justificativas, causalidade baseada em SCM, consolidação procedural e interfaces protegidas. Isto é um substrato para agentes; não é uma alegação de AGI.
+## Posicionamento
+O HeraclitusDB continua sendo uma base de dados de memória, proveniência e auditoria. A extensão epistêmica acrescenta contratos para persistir hipóteses, opiniões declaradas, perspectivas de agentes, justificativas, modelos causais versionados, resultados de intervenções e candidatos procedurais.
+
+**O banco não é o agente.** Raciocínio, geração, inferência probabilística, escolha de ações, execução de ferramentas, treinamento e ciclo de aprendizagem pertencem aos agentes/serviços externos. O HeraclitusDB registra entradas, resultados, versões, relações e trilhas de auditoria de forma consultável e reconstruível.
 
 ## Documentos normativos
 | Documento | Escopo | Prioridade |
 |---|---|---|
-| [SPEC-0095](SPEC-0095-EPISTEMIC-ENGINE.md) | Workspace especulativo / branches | P0 |
-| [SPEC-0096](SPEC-0096-EPISTEMIC-WORKSPACE.md) | Lógica subjetiva, Theory of Mind, TMS | P0 |
-| [SPEC-0097](SPEC-0097-BELIEF-GRAPH-TMS.md) | SCM / do-calculus / Cognitive GQL | P1 |
-| [SPEC-0098](SPEC-0098-EPISTEMIC-LEDGER.md) | Dream Cycle, Playbook drafts, Anti-Playbooks | P1 |
-| [SPEC-0099](SPEC-0099-EPISTEMIC-GQL-API.md) | Versionamento geométrico e migração de embeddings | P2 |
-| [SPEC-0100](SPEC-0100-DREAM-CONSOLIDATION.md) | Desacoplamento incremental e MCP/Gateway | P0 habilitador |
-| [SPEC-0101](SPEC-0101-IMPLEMENTATION-RELEASE-PLAN.md) | Execução por agentes, testes e release | P0/P1 |
+| [SPEC-0095](SPEC-0095-EPISTEMIC-WORKSPACE.md) | Workspaces voláteis e branches especulativos | P0 |
+| [SPEC-0096](SPEC-0096-SUBJECTIVE-LOGIC-TMS.md) | Registro de opiniões, perspectivas e justificativas | P0 |
+| [SPEC-0097](SPEC-0097-STRUCTURAL-CAUSAL-MODELS.md) | Persistência de SCMs e resultados de intervenção; GQL retrieval | P1 |
+| [SPEC-0098](SPEC-0098-DREAM-PROCEDURAL-DISTILLATION.md) | Candidatos procedurais e memória negativa declarativa | P1 |
+| [SPEC-0099](SPEC-0099-VERSIONED-MANIFOLD-EMBEDDINGS.md) | Identidade de manifold e migração de embeddings | P2 |
+| [SPEC-0100](SPEC-0100-ENGINE-DECOUPLING-MCP-GATEWAY.md) | Desacoplamento incremental e contratos MCP/Gateway | P0 habilitador |
+| [SPEC-0101](SPEC-0101-IMPLEMENTATION-RELEASE-PLAN.md) | Protocolo de implementação, testes e release | P0/P1 |
 
-## Invariantes obrigatórios do repositório
-1. EventKind: nunca inserir variante no meio; v1 usa Custom namespaced e versionado, sem alterar discriminantes.
-2. HRKL v6: CanonicalRecordCodecV1 e CanonicalSink são autoridade; não criar serializador paralelo nem alterar golden vectors sem ADR/versionamento formal.
-3. Attributes: __heraclitus_* para metadados internos; pseudo-campos _agent, _kind, _agent_ev continuam reservados.
-4. GQL/Pest: manter prefixos iterativos, sem recursão direta ilimitada; limitar profundidade antes de AST aninhada.
-5. Graph/determinism: preservar ordenação determinística/state_hash e provenance; não confundir adjacency com causalidade.
-6. Distill: preservar single-flight, rate limits e oráculo exaustivo cluster_com(..., false).
-7. Playbooks: reutilizar PlaybookIr/ContentState; drafts não executam; aprovação e gate são obrigatórios.
-8. Security: SPEC-0084 auth barrier, SPEC-0092 DATA_ONLY, privacy/redaction e Sentinel fail-closed são fronteiras obrigatórias.
-9. STATUS: SPEC começa Draft/Proposed; só declarar implementado/testado com evidência reproduzível.
+## Invariantes invioláveis
+1. **Log forense:** HRKL v6, CanonicalRecordCodecV1, CanonicalSink e golden fixtures permanecem autoridade canônica. Nenhuma SPEC autoriza serializer paralelo ou alteração retrocompatível de bytes.
+2. **Append-only:** correções, retrações e novas conclusões são novos registros; nunca reescrever eventos históricos.
+3. **Namespace:** metadados internos usam exatamente `__heraclitus_` (dois underscores). `_agent`, `_kind`, `_agent_ev` continuam reservados.
+4. **EventKind:** não inserir variantes no meio nem alterar discriminantes; usar Custom namespaced e versionado para eventos v1.
+5. **Agência externa:** o banco não raciocina autonomamente, não gera respostas, não chama ferramentas, não treina modelos e não toma decisões.
+6. **Proveniência:** cada afirmação/resultado persistido referencia fonte, autor/agente, tenant, tempo/LSN, versão de regra/modelo e evidências disponíveis.
+7. **Determinismo:** preservar ordenação/state_hash/replay; floats precisam de política de finitude e canonicalização antes de hashing.
+8. **GQL/Pest:** manter parser limitado e iterativo; AST não prova planner/executor. Não declarar sintaxe implementada antes de E2E.
+9. **Distiller:** preservar single-flight, rate limits e oráculo exaustivo `cluster_com(..., false)`.
+10. **Playbooks:** reutilizar PlaybookIr/ContentState; Draft é declarativo e não executável; aprovação e Sentinel gate obrigatórios.
+11. **Segurança:** SPEC-0084 auth barrier, SPEC-0092 DATA_ONLY, privacy/redaction e Sentinel fail-closed são fronteiras obrigatórias.
+12. **Honestidade de status:** aprovado para publicação não significa implementado, testado, qualificado ou certificado.
 
-## Baseline já existente — não reimplementar
-- TemporalGraph/M12 já possui EdgeVersion, confidence, source, provenance, polarity, valid_from_lsn e agregação log-odds.
-- GraphIndex já deriva adjacência de Episode.parents e oferece provenance/WHY.
-- ActivationStore já fornece ativação ACT-R-inspired.
-- Distiller já clusteriza embeddings e emite FactDerived; mantém oráculo e limites.
-- PlaybookIr já representa conteúdo declarativo e não é executor.
-- GQL já tem SIMULATE iterativo, WHY UNTIL, HYPOTHESES e AS OF; verificar parser→AST→planner→executor antes de alegar suporte completo.
-- H-VM já possui barreira de quantização em escopo limitado; não assumir que resolve toda determinismo GPU/CPU.
+## Baseline e execução
+Reutilizar TemporalGraph/EdgeVersion, GraphIndex/WHY/provenance, ActivationStore, Distiller, PlaybookIr e elementos existentes de GQL somente após verificar código, testes e wiring reais. Não duplicar capacidades existentes nem transformar comentários/AST em implementação comprovada.
 
-## Ordem de execução
-0. Auditoria de baseline, STATUS e ADRs; corrigir conflitos de numeração/escopo.
-1. SPEC-0100 habilita seams internos pequenos, auth e contratos sem refatoração big-bang.
-2. SPEC-0095 workspace isolado, quotas, promoção idempotente e Sentinel gate.
-3. SPEC-0096 opinion + perspectives + TMS; retração append-only e replay.
-4. Vertical slice ponta a ponta com HRKL v6 inalterado.
-5. SPEC-0097 SCM formal e GQL branch-aware após TMS/workspace estáveis.
-6. SPEC-0098 Dream procedural/negative memory com Draft-only e avaliação.
-7. SPEC-0099 manifold versioning como trilha P2 independente.
-8. Hardening, benchmarks, migração, rollback e release.
+Ordem: (0) auditoria de baseline e ADRs; (1) contratos de workspace/integração; (2) persistência de opiniões e justificativas; (3) vertical slice com HRKL v6 inalterado; (4) SCM e resultados externos; (5) candidatos procedurais declarativos; (6) manifold versioning; (7) hardening, migração e release.
 
 ## Regra de promoção
-Hipótese ≠ evidência ≠ crença ≠ fato persistido ≠ aceitação de policy. Receipt prova que uma decisão foi registrada, não que a proposição é verdadeira no mundo.
-
-**Todos os documentos são propostas.** Não representa implementação, qualificação externa ou certificação.
+Hipótese ≠ evidência ≠ opinião ≠ resultado calculado ≠ fato persistido ≠ aceitação de policy. Receipt comprova que um registro foi aceito e sua integridade verificável; não comprova, sozinho, que a proposição é verdadeira no mundo.
