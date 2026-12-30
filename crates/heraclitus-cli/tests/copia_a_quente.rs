@@ -29,6 +29,8 @@ fn copias(em: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// Bytes no disco, contando uma vez cada ficheiro que as cópias partilham.
+#[cfg(unix)]
 fn ocupado(dir: &Path, vistos: &mut std::collections::BTreeSet<u64>) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let mut n = 0;
@@ -132,10 +134,13 @@ fn a_incremental_so_ocupa_a_diferenca_e_nao_depende_da_anterior() {
     let texto = criar(&dados, &destino, true).unwrap();
     assert!(texto.contains("incremental sobre"), "{texto}");
     let v = copias(&destino);
-    let mut vistos = Default::default();
-    let primeira = ocupado(&v[0], &mut vistos);
-    let segunda = ocupado(&v[1], &mut vistos);
-    assert!(segunda * 5 < primeira, "{segunda} de {primeira}");
+    #[cfg(unix)]
+    {
+        let mut vistos = Default::default();
+        let primeira = ocupado(&v[0], &mut vistos);
+        let segunda = ocupado(&v[1], &mut vistos);
+        assert!(segunda * 5 < primeira, "{segunda} de {primeira}");
+    }
     std::fs::remove_dir_all(&v[0]).unwrap();
     conferir(&v[1]).unwrap();
     let r = base.path().join("r");
