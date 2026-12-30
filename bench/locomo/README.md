@@ -20,7 +20,7 @@ can answer; so retrieval is the floor the whole stack stands on.
 
 ```powershell
 # Needs the release server binary (cargo build --release -p heraclitus-server).
-$py = "C:\Users\web2a\AppData\Local\Python\pythoncore-3.14-64\python.exe"
+$py = "python"
 & $py bench\locomo\run.py                       # representative sample
 & $py bench\locomo\run.py path\to\locomo.json   # official dataset (same schema)
 ```

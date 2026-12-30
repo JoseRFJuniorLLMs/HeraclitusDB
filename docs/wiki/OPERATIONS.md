@@ -19,9 +19,30 @@ A equipe de operação deve acompanhar:
 - sucesso de backup e cópia externa;
 - versão, commit e configuração efetivamente carregados.
 
+## Os comandos do dia
+
+```bash
+curl -fsS http://127.0.0.1:7475/healthz        # está no ar
+heraclitus top                                 # tela ao vivo
+heraclitus storage doctor /var/lib/heraclitusdb
+heraclitus backup create /var/lib/heraclitusdb --to /copias/dados --incremental
+heraclitus backup verify /copias/dados/<cópia>
+```
+
+O `/metrics` serve o Prometheus. Três valores merecem alerta:
+
+| métrica | alerta |
+|---|---|
+| `heraclitus_scrub_failures` | acima de zero: o disco devolveu um byte diferente do que foi gravado |
+| `heraclitus_scrub_last_pass_timestamp_seconds` | parado há mais de dois intervalos: o vigia não termina a volta |
+| `heraclitus_requests_limited_total` | a crescer: algum cliente passa do limite |
+
+E um [auditor](../../README.md#vigiar-de-fora) em outra máquina, porque nenhuma métrica do
+próprio servidor prova que o histórico não foi refeito.
+
 ## Observabilidade
 
-O workspace inclui `heraclitus-telemetry-health`. A integração institucional deve produzir métricas, logs e traces suficientes para reconstruir incidentes sem exigir acesso irrestrito ao conteúdo sensível.
+A integração institucional deve produzir métricas, logs e traces suficientes para reconstruir incidentes sem exigir acesso irrestrito ao conteúdo sensível.
 
 Separar:
 
@@ -32,6 +53,9 @@ Separar:
 5. **telemetria de release**: versão, hash, commit, feature set e configuração.
 
 ## Backup e restauração
+
+Os passos estão em [backup](../runbooks/backup.md) e [restore](../runbooks/restore.md). A cópia se faz com o
+banco ligado; os dados e as chaves vão para lugares diferentes.
 
 Backup só é confiável depois de restauração testada. O procedimento deve registrar:
 

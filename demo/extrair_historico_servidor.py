@@ -30,8 +30,8 @@ def parse_args():
     parser.add_argument("--sid", default="2865092", help="Id do servidor no portal")
     parser.add_argument("--de", default="201301", help="Mês inicial (YYYYMM)")
     parser.add_argument("--ate", default="202607", help="Mês final (YYYYMM)")
-    parser.add_argument("--json-out", default=r"D:\DEV\BOOK\anderson_historico_completo.json")
-    parser.add_argument("--md-out", default=r"D:\DEV\BOOK\anderson.md")
+    parser.add_argument("--json-out", default="historico.json")
+    parser.add_argument("--md-out", default="historico.md")
     return parser.parse_args()
 
 def carregar_existentes(json_path):

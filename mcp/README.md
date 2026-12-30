@@ -20,46 +20,49 @@ custom glue.
 | `provenance(event_id)` | read | Direct causal parents of an event. |
 | `stats()` | read | Server health / view counts / head LSN. |
 
+## Before you start
+
+The semantic part (`recall`, `NEIGHBORS`, `FUSE`…) needs the full edition of HeraclitusDB with
+`modules = ["search", "graph"]`. With the core edition, `remember`, `query`, `why`, `provenance` and
+`stats` work, and `recall` answers with the name of the module that is missing.
+
+```bash
+pip install mcp grpcio fastembed numpy
+```
+
+Without `fastembed` the server falls back to text-only recall.
+
 ## Run
 
-```powershell
-# Needs the HeraclitusDB service running (it serves gRPC on 127.0.0.1:7474).
-$py = "C:\Users\web2a\AppData\Local\Python\pythoncore-3.14-64\python.exe"
-& $py D:\DEV\HeraclitusDB\mcp\heraclitus_mcp.py        # stdio
+```bash
+export HERACLITUS_TOKEN_FILE=/path/to/writer.token   # a writer credential
+python mcp/heraclitus_mcp.py                         # stdio
+python mcp/test_mcp.py                               # smoke test, read-only: "ALL OK"
 ```
 
-Address override: set `HERACLITUS_ADDR` (default `127.0.0.1:7474`); embedder via
-`HERACLITUS_EMBED_MODEL` (default `BAAI/bge-small-en-v1.5`).
-Dependencies: `mcp`, `grpcio`, plus `fastembed` + `numpy` for semantic recall
-(`& $py -m pip install mcp grpcio fastembed numpy`). If `fastembed` is missing,
-the server degrades gracefully to text-only recall. (`bge-small` is the best
-free local embedder measured on LoCoMo — see `bench/locomo/`.)
+| Variable | Default |
+|---|---|
+| `HERACLITUS_ADDR` | `127.0.0.1:7474` |
+| `HERACLITUS_TOKEN_FILE` or `HERACLITUS_TOKEN` | none: only for a server without credentials |
+| `HERACLITUS_EMBED_MODEL` | `BAAI/bge-small-en-v1.5` |
 
-Smoke test (protocol-level, read-only):
+## Wire into a client
 
-```powershell
-& $py D:\DEV\HeraclitusDB\mcp\test_mcp.py     # → "ALL OK"
+**Claude Code**, from the repository folder:
+
+```bash
+claude mcp add heraclitusdb -e HERACLITUS_TOKEN_FILE=/path/to/writer.token -- python "$PWD/mcp/heraclitus_mcp.py"
 ```
 
-## Wire into Claude
-
-**Claude Code** (CLI):
-
-```powershell
-claude mcp add heraclitusdb -- `
-  "C:\Users\web2a\AppData\Local\Python\pythoncore-3.14-64\python.exe" `
-  "D:\DEV\HeraclitusDB\mcp\heraclitus_mcp.py"
-```
-
-**Claude Desktop** — add to `claude_desktop_config.json`:
+**Claude Desktop**, in `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
     "heraclitusdb": {
-      "command": "C:\\Users\\web2a\\AppData\\Local\\Python\\pythoncore-3.14-64\\python.exe",
-      "args": ["D:\\DEV\\HeraclitusDB\\mcp\\heraclitus_mcp.py"],
-      "env": { "HERACLITUS_ADDR": "127.0.0.1:7474" }
+      "command": "python",
+      "args": ["/path/to/HeraclitusDB/mcp/heraclitus_mcp.py"],
+      "env": { "HERACLITUS_TOKEN_FILE": "/path/to/writer.token" }
     }
   }
 }
