@@ -639,8 +639,11 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
             Some(Ok(_)) => "não corresponde à timeline",
         };
         report.problems.push(format!("{name} {problema}"));
-        report.exit = VerifyExit::InvalidBundle;
-        report.verdict = VerifyExit::InvalidBundle.label().to_string();
+        // Uma prova que não fecha diz mais do que o resumo que dela decorre.
+        if report.exit != VerifyExit::ProofFailure {
+            report.exit = VerifyExit::InvalidBundle;
+            report.verdict = VerifyExit::InvalidBundle.label().to_string();
+        }
     }
     report
 }

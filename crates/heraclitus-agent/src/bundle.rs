@@ -237,7 +237,7 @@ pub fn build_bundle(
                     r.first_lsn = r.first_lsn.min(row.lsn);
                     r.last_lsn = r.last_lsn.max(row.lsn);
                 }
-                proofs.insert(row.evidence.evidence_id.clone(), p);
+                proofs.insert(row.evidence.evidence_id.clone(), *p);
             }
             ProofAvailability::PendingSeal => pending_seal += 1,
             ProofAvailability::NotFound => pending_seal += 1,

@@ -72,7 +72,7 @@ impl StoredEvidence {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ProofAvailability {
     /// Há prova: o segmento está selado e a inclusão fecha contra a raiz.
-    Available(StorageProof),
+    Available(Box<StorageProof>),
     /// O registo existe, mas vive no segmento activo (ainda não selado).
     /// Honesto e temporário — o segmento fecha por tamanho, por idade ou por comando,
     /// e a prova aparece.
@@ -233,7 +233,7 @@ fn hex(b: &[u8]) -> String {
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
-    if b.len() % 2 != 0 {
+    if !b.len().is_multiple_of(2) {
         return None;
     }
     let nibble = |c: u8| match c {
@@ -439,7 +439,7 @@ impl EvidenceLog for AnyLogEvidenceStore {
         if cifrado {
             p.commitment_salt = lido.and_then(|(_, ep)| ep.attrs.get(EVIDENCE_SALT_ATTR).cloned());
         }
-        Ok(ProofAvailability::Available(p))
+        Ok(ProofAvailability::Available(Box::new(p)))
     }
 }
 
