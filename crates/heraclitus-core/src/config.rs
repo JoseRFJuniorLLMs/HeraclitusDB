@@ -655,6 +655,9 @@ pub struct HeraclitusConfig {
     /// Com `false`, o endpoint responde 403 e devolve o comando gRPC
     /// equivalente, que passa pelo RBAC. Ligue-se so onde isso for aceitavel.
     pub rest_allow_erasure: bool,
+    /// Serve o painel em `http://<rest_addr>/painel`: a situação da base, o
+    /// histórico de um documento e as provas, numa página. Só lê.
+    pub panel: bool,
     /// Periodic view-checkpoint interval in seconds (fast boot): bounds the
     /// tail a crash-boot has to replay. `0` = checkpoint only at boot and on
     /// graceful shutdown. Default 300.
@@ -943,6 +946,7 @@ impl Default for HeraclitusConfig {
             rest_basic_auth: None,
             rest_cors_origins: Vec::new(),
             rest_allow_erasure: false,
+            panel: false,
             checkpoint_interval_secs: 300,
             audit_queries: false,
             audit_admin: true,
@@ -1334,6 +1338,7 @@ impl HeraclitusConfig {
             "HERACLITUS_REST_ALLOW_ERASURE",
             &mut self.rest_allow_erasure,
         )?;
+        env_bool("HERACLITUS_PANEL", &mut self.panel)?;
         env_num("HERACLITUS_SEGMENT_MAX_BYTES", &mut self.segment_max_bytes)?;
         env_num(
             "HERACLITUS_CHECKPOINT_INTERVAL",

@@ -18,6 +18,7 @@ pub mod grpc;
 mod grpc_soc;
 pub mod limites; // o que cada cliente pode ocupar
 pub mod modulos; // o que é opcional, e o que está ligado
+pub mod painel; // uma página para ver a base; desligada por omissão
 #[cfg(feature = "agent")]
 pub mod platform_source; // SPEC-0074/0075/0076: o plano de evidência de agentes
 pub mod recusas; // quem foi impedido, no log
@@ -493,9 +494,17 @@ async fn serve_inner(
         config.rest_allow_erasure,
         Some(autenticador_rest),
     );
+    let rest = if config.panel {
+        rest.merge(painel::rotas(config.fuso()?.0))
+    } else {
+        rest
+    };
 
     let rest_listener = tokio::net::TcpListener::bind(rest_addr).await?;
     boot.ok_line("Servidor REST (axum)", &format!("http://{rest_addr}"));
+    if config.panel {
+        boot.ok_line("Painel", &format!("http://{rest_addr}/painel"));
+    }
     let limites_rest = engine.limites().clone();
     let rest_task = tokio::spawn(async move {
         let _ = axum::serve(rest_listener, rest::LigacoesRest::novas(rest, limites_rest)).await;

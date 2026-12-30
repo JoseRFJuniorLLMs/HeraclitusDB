@@ -13,9 +13,11 @@ Exemplo:
     rows = db.query('MATCH (n) RETURN n LIMIT 10')
     df   = db.query_df('MATCH (n) RETURN n LIMIT 100')      # -> pandas.DataFrame
     past = db.query('MATCH (n) RETURN n', as_of=1000)        # viagem no tempo
+    antes = db.history("of-12", as_of="2026-03-10")          # versões de um documento
     print(db.verify())                                       # escudo Merkle
 """
 
+import datetime
 import json
 import os
 import re
@@ -39,6 +41,11 @@ class HeraclitusError(RuntimeError):
         self.code = code
 
     @property
+    def condition_failed(self):
+        """Uma gravação com `expect` encontrou outra coisa: leia de novo e decida."""
+        return self.code == "FAILED_PRECONDITION"
+
+    @property
     def retryable(self):
         return self.code in ("UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "ABORTED")
 
@@ -58,6 +65,91 @@ def _loads(text):
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):
         return text
+
+
+#: Em `append(expect=...)`: "este documento ainda não existe".
+NEW = object()
+
+
+def _instante(valor):
+    """Uma data, uma data com hora, um texto ISO 8601 ou milissegundos desde 1970."""
+    if valor is None or valor == "":
+        return ""
+    if isinstance(valor, (datetime.date, datetime.datetime)):
+        return valor.isoformat()
+    return str(valor)
+
+
+def _pedido(
+    kind,
+    content,
+    *,
+    agent_id="",
+    session_id="",
+    attrs=None,
+    parents=None,
+    hyp=None,
+    sph=None,
+    euc=None,
+    idempotency_key="",
+    valid_from=None,
+    valid_to=None,
+    expect=None,
+    receipt=False,
+):
+    if isinstance(content, str):
+        content = content.encode("utf-8")
+    req = pb.AppendRequest(
+        agent_id=agent_id,
+        session_id=session_id,
+        kind=kind,
+        content=content,
+        attrs={str(k): str(v) for k, v in (attrs or {}).items()},
+        parents=list(parents or []),
+        hyp=list(hyp or []),
+        sph=list(sph or []),
+        euc=list(euc or []),
+        idempotency_key=str(idempotency_key or ""),
+        valid_from=_instante(valid_from),
+        valid_to=_instante(valid_to),
+        receipt=bool(receipt),
+    )
+    if expect is not None:
+        if isinstance(expect, dict):
+            attr, valor, ultimo = expect.get("attr", ""), expect["value"], expect["last_lsn"]
+        else:
+            attr, (valor, ultimo) = "", expect
+        req.expect.attr = attr
+        req.expect.value = str(valor)
+        if ultimo is not NEW:
+            req.expect.last_lsn = int(ultimo)
+    return req
+
+
+def _texto(valor):
+    """Um literal da linguagem de consulta. Ela não tem maneira de escapar aspas."""
+    valor = str(valor)
+    if '"' in valor:
+        raise ValueError(f"aspas não são aceites aqui: {valor!r}")
+    return f'"{valor}"'
+
+
+def _tempo(valor):
+    if isinstance(valor, int):
+        return str(valor)
+    return _texto(_instante(valor))
+
+
+def _ponto(valor):
+    """Um inteiro é um LSN; o resto, uma data."""
+    return f"LSN {valor}" if isinstance(valor, int) else f"TIMESTAMP {_tempo(valor)}"
+
+
+def _resultado(r):
+    d = {"lsn": r.lsn, "deduplicated": r.deduplicated, "event_id": r.event_id}
+    if r.receipt:
+        d["receipt"] = r.receipt
+    return d
 
 
 class Client:
@@ -140,43 +232,75 @@ class Client:
         sph=None,
         euc=None,
         idempotency_key="",
+        valid_from=None,
+        valid_to=None,
+        expect=None,
+        receipt=False,
         timeout=None,
         return_metadata=False,
     ):
         """Acrescenta um episódio ao log (o rio). Devolve o LSN atribuído.
 
         `parents` são ULIDs dos episódios que originaram este (arestas de proveniência).
+
+        `valid_from` e `valid_to` dizem quando o facto vale: `date`, `datetime`, texto
+        ISO 8601 ou milissegundos. O fim não entra.
+
+        `expect=("of-12", 41)` só grava se o último registo do documento `of-12` ainda
+        for o LSN 41; `expect=("of-12", heraclitusdb.NEW)`, se ele ainda não existir.
+
+        `receipt=True` devolve um dicionário com o comprovante assinado em `receipt`.
         """
-        if isinstance(content, str):
-            content = content.encode("utf-8")
-        req = pb.AppendRequest(
+        req = _pedido(
+            kind,
+            content,
             agent_id=agent_id,
             session_id=session_id,
-            kind=kind,
-            content=content,
-            attrs={str(k): str(v) for k, v in (attrs or {}).items()},
-            parents=list(parents or []),
-            hyp=list(hyp or []),
-            sph=list(sph or []),
-            euc=list(euc or []),
-            idempotency_key=str(idempotency_key or ""),
+            attrs=attrs,
+            parents=parents,
+            hyp=hyp,
+            sph=sph,
+            euc=euc,
+            idempotency_key=idempotency_key,
+            valid_from=valid_from,
+            valid_to=valid_to,
+            expect=expect,
+            receipt=receipt,
         )
         try:
             deadline = self.timeout if timeout is None else timeout
             response = self._stub.Append(req, metadata=self._md, timeout=deadline)
-            if return_metadata:
-                return {
-                    "lsn": response.lsn,
-                    "deduplicated": response.deduplicated,
-                    "event_id": response.event_id,
-                }
+            if return_metadata or receipt:
+                return _resultado(response)
             return response.lsn
         except grpc.RpcError as e:
             raise _erro("Append", e) from e
 
+    def append_many(self, events, *, atomic=False, receipt=False, timeout=None):
+        """Grava vários de uma vez. Cada um é um dicionário com os argumentos de `append`.
+
+        Com `atomic=True` entram todos, seguidos, ou nenhum; só então podem ter
+        `expect`. Devolve `{"results": [...], "receipt": ...}`.
+
+            db.append_many([
+                {"kind": "Oficio", "content": "v2", "attrs": {"doc_id": "of-12"}},
+                {"kind": "Despacho", "content": "aprovado"},
+            ], atomic=True)
+        """
+        req = pb.AppendBatchRequest(
+            items=[_pedido(**e) for e in events], atomic=bool(atomic), receipt=bool(receipt)
+        )
+        try:
+            deadline = self.timeout if timeout is None else timeout
+            r = self._stub.AppendBatch(req, metadata=self._md, timeout=deadline)
+        except grpc.RpcError as e:
+            raise _erro("AppendBatch", e) from e
+        return {"results": [_resultado(x) for x in r.results], "receipt": r.receipt or None}
+
     # ── leitura ──────────────────────────────────────────────────────────
     def query(self, gql, *, as_of=None):
-        """Executa GQL/Cypher. `as_of=<lsn>` reconstrói o estado naquele ponto do passado."""
+        """Executa GQL/Cypher. `as_of` reconstrói o estado naquele ponto do passado:
+        um LSN (inteiro), ou uma data (`date`, `datetime` ou texto ISO 8601)."""
         if as_of is not None:
             gql = self._inject_as_of(gql, as_of)
         try:
@@ -186,6 +310,28 @@ class Client:
         except grpc.RpcError as e:
             raise _erro("Query", e) from e
         return _loads(resp.json)
+
+    def history(self, doc_id, *, attr=None, valid_at=None, as_of=None, proof=False):
+        """Todas as versões de um documento, por ordem, e qual está em vigor.
+
+        `valid_at` escolhe a que valia numa data; `as_of`, o que se sabia então.
+        `proof=True` junta em `evidence` o pacote para o `heraclitus-verify`.
+        """
+        gql = f"HISTORY({_texto(doc_id)}" + (f", {_texto(attr)})" if attr else ")")
+        if valid_at is not None:
+            gql += f" VALID AT {_tempo(valid_at)}"
+        if as_of is not None:
+            gql += f" AS OF {_ponto(as_of)}"
+        return self.query(gql + (" WITH PROOF" if proof else ""))
+
+    def why(self, event_id, *, valid_at=None, as_of=None):
+        """A cadeia de causas de um evento."""
+        gql = f"WHY({_texto(event_id)})"
+        if valid_at is not None:
+            gql += f" VALID AT {_tempo(valid_at)}"
+        if as_of is not None:
+            gql += f" AS OF {_ponto(as_of)}"
+        return self.query(gql)
 
     def query_df(self, gql, *, as_of=None):
         """Como `query`, mas devolve um `pandas.DataFrame` (requer pandas)."""
@@ -233,6 +379,31 @@ class Client:
         except grpc.RpcError as e:
             raise _erro("Snapshot", e) from e
 
+    # ── provas ───────────────────────────────────────────────────────────
+    def prove(self, lsns):
+        """O pacote de evidência destes registos, em texto JSON: guarde-o num ficheiro
+        e confira-o com o `heraclitus-verify`, noutra máquina."""
+        try:
+            return self._stub.Prove(
+                pb.ProveRequest(lsns=[int(n) for n in lsns]),
+                metadata=self._md,
+                timeout=self.timeout,
+            ).json
+        except grpc.RpcError as e:
+            raise _erro("Prove", e) from e
+
+    def signed_state(self, known_size=0):
+        """O estado assinado de agora, com a prova de que continua o que tinha
+        `known_size` registos. É o que o `heraclitus-auditor` pede a cada volta."""
+        try:
+            return self._stub.SignedState(
+                pb.SignedStateRequest(known_size=int(known_size)),
+                metadata=self._md,
+                timeout=self.timeout,
+            ).json
+        except grpc.RpcError as e:
+            raise _erro("SignedState", e) from e
+
     # ── admin / integridade ──────────────────────────────────────────────
     def admin(self, op, arg=""):
         try:
@@ -267,16 +438,20 @@ class Client:
 
     # ── helpers ──────────────────────────────────────────────────────────
     @staticmethod
-    def _inject_as_of(gql, lsn):
-        # Injeta 'AS OF LSN <n>' antes do RETURN (sintaxe: MATCH ... AS OF LSN n RETURN ...).
+    def _inject_as_of(gql, ponto):
+        # Injeta 'AS OF ...' antes do RETURN (sintaxe: MATCH ... AS OF LSN n RETURN ...).
         # Procura fora dos literais: um valor "sem retorno RETURN" ou "as of"
         # dentro de aspas é dado, não sintaxe.
         fora = re.sub(r'"[^"]*"', lambda m: "_" * len(m.group()), gql)
         if re.search(r"\bAS\s+OF\b", fora, re.IGNORECASE):
             return gql
-        clause = f" AS OF LSN {int(lsn)} "
+        clause = f" AS OF {_ponto(ponto)} "
         ret = re.search(r"\bRETURN\b", fora, re.IGNORECASE)
-        return gql.rstrip() + clause if ret is None else gql[: ret.start()] + clause + gql[ret.start() :]
+        return (
+            gql.rstrip() + clause
+            if ret is None
+            else gql[: ret.start()] + clause + gql[ret.start() :]
+        )
 
     def close(self):
         self._channel.close()

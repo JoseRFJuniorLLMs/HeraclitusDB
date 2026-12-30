@@ -11,7 +11,8 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/heraclitus-packages.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$out" "$work/payload/usr/bin" "$work/payload/usr/lib/systemd/system" \
   "$work/payload/usr/share/doc/heraclitusdb" "$work/payload/etc/heraclitusdb" "$work/debian"
-for binary in heraclitus-server heraclitus-qualifier; do
+programs="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-qualifier"
+for binary in $programs; do
   install -m 0755 "$dist/bin/$binary" "$work/payload/usr/bin/$binary"
 done
 install -m 0644 "$root/packaging/systemd/heraclitusdb.service" "$work/payload/usr/lib/systemd/system/"
@@ -30,7 +31,7 @@ Architecture: amd64
 Description: Append-only temporal event database
 EOF
 dependencies=$(cd "$work" && dpkg-shlibdeps --ignore-missing-info -O \
-  -e"$work/payload/usr/bin/heraclitus-server" -e"$work/payload/usr/bin/heraclitus-qualifier" | sed -n 's/^shlibs:Depends=//p')
+  $(for binary in $programs; do printf ' -e%s' "$work/payload/usr/bin/$binary"; done) | sed -n 's/^shlibs:Depends=//p')
 test -n "$dependencies"
 mkdir -p "$work/payload/DEBIAN"
 cat > "$work/payload/DEBIAN/control" <<EOF
@@ -44,7 +45,8 @@ Depends: $dependencies, passwd
 Homepage: https://github.com/JoseRFJuniorLLMs/HeraclitusDB
 Description: Append-only temporal event database
  Event-sourced database with historical queries and cryptographic evidence.
- Service installation is stopped by default; configure authentication before use.
+ The service is installed stopped and creates its own credentials: enable it with
+ systemctl enable --now heraclitusdb.
 EOF
 echo /etc/heraclitusdb/heraclitus.toml > "$work/payload/DEBIAN/conffiles"
 cat > "$work/payload/DEBIAN/postinst" <<'EOF'
@@ -53,9 +55,24 @@ set -e
 if [ "$1" = configure ]; then
   getent group heraclitus >/dev/null || groupadd --system heraclitus
   getent passwd heraclitus >/dev/null || useradd --system --gid heraclitus --home-dir /var/lib/heraclitusdb --shell /usr/sbin/nologin heraclitus
+  /usr/share/doc/heraclitusdb/first-credentials
   if command -v systemctl >/dev/null; then systemctl daemon-reload || true; fi
 fi
 EOF
+# Both package formats run this. The tokens stay readable by root alone; the
+# service only needs the hashes.
+cat > "$work/payload/usr/share/doc/heraclitusdb/first-credentials" <<'EOF'
+#!/bin/sh
+set -e
+dir=/etc/heraclitusdb/credentials
+[ ! -e "$dir" ] || exit 0
+(umask 077; heraclitus init-credentials "$dir" >/dev/null)
+chown root:heraclitus "$dir" "$dir/credentials.json"
+chmod 0750 "$dir"
+chmod 0640 "$dir/credentials.json"
+echo "heraclitusdb: credentials created in $dir (admin.token and writer.token)"
+EOF
+chmod 0755 "$work/payload/usr/share/doc/heraclitusdb/first-credentials"
 chmod 0755 "$work/payload/DEBIAN/postinst"
 find "$work/payload" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 dpkg-deb --root-owner-group --build "$work/payload" "$out/heraclitusdb_${version}_amd64.deb"
@@ -76,7 +93,8 @@ BuildArch: x86_64
 Requires(pre): shadow-utils
 %description
 Event-sourced database with historical queries and cryptographic evidence.
-Service installation is stopped by default; configure authentication before use.
+The service is installed stopped and creates its own credentials: enable it with
+systemctl enable --now heraclitusdb.
 %install
 mkdir -p %{buildroot}
 cp -a "$work/payload/." %{buildroot}/
@@ -84,11 +102,11 @@ cp -a "$work/payload/." %{buildroot}/
 getent group heraclitus >/dev/null || groupadd --system heraclitus
 getent passwd heraclitus >/dev/null || useradd --system --gid heraclitus --home-dir /var/lib/heraclitusdb --shell /usr/sbin/nologin heraclitus
 %post
+/usr/share/doc/heraclitusdb/first-credentials
 if command -v systemctl >/dev/null; then systemctl daemon-reload || :; fi
 %files
 %defattr(-,root,root,-)
-/usr/bin/heraclitus-server
-/usr/bin/heraclitus-qualifier
+$(for binary in $programs; do echo "/usr/bin/$binary"; done)
 /usr/lib/systemd/system/heraclitusdb.service
 %dir /etc/heraclitusdb
 %config(noreplace) /etc/heraclitusdb/heraclitus.toml

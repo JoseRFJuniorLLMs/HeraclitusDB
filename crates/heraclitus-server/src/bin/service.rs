@@ -40,11 +40,12 @@ fn log_dir() -> std::path::PathBuf {
 }
 
 /// Apply service-friendly defaults for any path env var the operator did not
-/// set explicitly, so data lands under %ProgramData% rather than System32.
+/// set explicitly, so data lands under %ProgramData% rather than System32. With
+/// a configuration file the data directory is whatever the file says.
 #[cfg(windows)]
 fn apply_path_defaults() {
     let base = base_dir();
-    if std::env::var_os("HERACLITUS_DATA_DIR").is_none() {
+    if std::env::var_os("HERACLITUS_DATA_DIR").is_none() && config_path(None).is_none() {
         std::env::set_var("HERACLITUS_DATA_DIR", base.join("data"));
     }
     // The service writes execution to a structured daily log file (and, in
@@ -62,6 +63,7 @@ fn config_path(explicit: Option<std::path::PathBuf>) -> Option<std::path::PathBu
         std::env::var_os("HERACLITUS_CONFIG")
             .filter(|value| !value.is_empty())
             .map(std::path::PathBuf::from)
+            .or_else(|| Some(base_dir().join("heraclitus.toml")).filter(|p| p.is_file()))
     })
 }
 
@@ -310,7 +312,8 @@ mod service_ctl {
         )?;
         let exe = std::env::current_exe()?;
         // O dispatcher do SCM precisa arrancar sem subcomando. Um TOML opcional
-        // é selecionado pela env de máquina HERACLITUS_CONFIG.
+        // está em %ProgramData%\HeraclitusDB\heraclitus.toml, ou onde a env de
+        // máquina HERACLITUS_CONFIG disser.
         let launch_arguments: Vec<OsString> = Vec::new();
         if let Some(c) = &config {
             eprintln!(
