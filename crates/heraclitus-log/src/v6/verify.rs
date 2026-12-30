@@ -18,7 +18,7 @@ use heraclitus_core::Lsn;
 use super::error::{corrupt, V6Result};
 use super::footer::FooterV6;
 use super::header::PhysicalLayout;
-use super::merkle::{build_inclusion_proof, InclusionProof, MerkleAccumulatorV1};
+use super::merkle::{InclusionProof, MerkleAccumulatorV1};
 use super::packed::{open_packed, BlockSource, PackedSegmentReader, ScanCounters};
 use super::packer::CanonicalHasher;
 use super::raw::{parece_selado, rasgo_corrompido, scan_raw_segment, RawScan};

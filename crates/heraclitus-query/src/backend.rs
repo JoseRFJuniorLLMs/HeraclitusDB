@@ -115,6 +115,14 @@ pub struct Trace {
 
 pub const QUERY_SCAN_CAP: usize = 250_000;
 
+/// Resposta de [`QueryBackend::read_event`].
+#[derive(Debug, Clone)]
+pub enum EventLookup {
+    Found(Lsn, Box<Episode>),
+    Absent,
+    Unknown,
+}
+
 /// Materialization is bounded, but a prefix is never a complete answer.
 /// Callers reading from a capped source must request CAP + 1 (a sentinel).
 pub fn complete_query_rows<T>(rows: Vec<T>) -> Result<Vec<T>, HeraclitusError> {
@@ -731,25 +739,82 @@ pub trait QueryBackend {
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError>;
 
+    /// Um evento pelo seu id. `Unknown` = este backend não tem como saber sem
+    /// varrer o log, e quem chama varre.
+    fn read_event(&self, _id: &str) -> Result<EventLookup, HeraclitusError> {
+        Ok(EventLookup::Unknown)
+    }
+
+    /// `id → causas presentes` de `target` e dos seus antepassados até
+    /// `max_depth` passos, só com eventos abaixo de `as_of` que `keep` aceite.
+    /// Vazio se o próprio `target` não estiver entre eles.
+    ///
+    /// Com [`read_event`](Self::read_event) lê só os antepassados. Sem ele
+    /// varre o log, com o tecto [`QUERY_SCAN_CAP`].
+    fn causal_parents(
+        &self,
+        target: &str,
+        max_depth: usize,
+        as_of: Option<Lsn>,
+        keep: &dyn Fn(&Episode) -> bool,
+    ) -> Result<BTreeMap<String, Vec<String>>, HeraclitusError> {
+        let bound = self.resolve_as_of_bound(as_of)?;
+        let ids = |e: &Episode| e.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if matches!(self.read_event(target)?, EventLookup::Unknown) {
+            for (_, e) in self.scan_range(0, bound)? {
+                if keep(&e) {
+                    parents.insert(e.id.to_string(), ids(&e));
+                }
+            }
+        } else {
+            let mut camada = vec![target.to_string()];
+            let mut vistos: BTreeSet<String> = camada.iter().cloned().collect();
+            // Um passo a mais do que o pedido, para saber que causas do último
+            // nível existem.
+            for _ in 0..=max_depth.saturating_add(1) {
+                let mut seguinte = Vec::new();
+                for id in camada {
+                    let EventLookup::Found(lsn, e) = self.read_event(&id)? else {
+                        continue;
+                    };
+                    if lsn >= bound || !keep(&e) {
+                        continue;
+                    }
+                    let causas = ids(&e);
+                    for c in &causas {
+                        if vistos.insert(c.clone()) {
+                            seguinte.push(c.clone());
+                        }
+                    }
+                    parents.insert(id, causas);
+                }
+                if vistos.len() > QUERY_SCAN_CAP {
+                    return Err(HeraclitusError::ResourceExhausted(format!(
+                        "a cadeia de causas passa de {QUERY_SCAN_CAP} eventos; limite a \
+                         profundidade, como em WHY(\"id\", 10)"
+                    )));
+                }
+                if seguinte.is_empty() {
+                    break;
+                }
+                camada = seguinte;
+            }
+        }
+        let presentes: BTreeSet<String> = parents.keys().cloned().collect();
+        for causas in parents.values_mut() {
+            causas.retain(|c| presentes.contains(c));
+        }
+        Ok(parents)
+    }
+
     fn why(
         &self,
         target: &str,
         max_depth: usize,
         as_of: Option<Lsn>,
     ) -> Result<Trace, HeraclitusError> {
-        let bound = self.resolve_as_of_bound(as_of)?;
-        let events = self.scan_range(0, bound)?;
-        let present: BTreeSet<String> = events.iter().map(|(_, e)| e.id.to_string()).collect();
-        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (_, e) in &events {
-            let ps: Vec<String> = e
-                .parents
-                .iter()
-                .map(|p| p.to_string())
-                .filter(|p| present.contains(p))
-                .collect();
-            parents.insert(e.id.to_string(), ps);
-        }
+        let parents = self.causal_parents(target, max_depth, as_of, &|_| true)?;
         Ok(trace_causes(&parents, target, max_depth))
     }
 
@@ -762,19 +827,7 @@ pub trait QueryBackend {
         cause: &str,
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError> {
-        let bound = self.resolve_as_of_bound(as_of)?;
-        let events = self.scan_range(0, bound)?;
-        let present: BTreeSet<String> = events.iter().map(|(_, e)| e.id.to_string()).collect();
-        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (_, e) in &events {
-            let ps: Vec<String> = e
-                .parents
-                .iter()
-                .map(|p| p.to_string())
-                .filter(|p| present.contains(p))
-                .collect();
-            parents.insert(e.id.to_string(), ps);
-        }
+        let parents = self.causal_parents(target, usize::MAX, as_of, &|_| true)?;
         Ok(trace_minimal_chain(&parents, target, cause))
     }
 
@@ -2312,6 +2365,9 @@ impl<'a> VirtualBackend<'a> {
 }
 
 impl QueryBackend for VirtualBackend<'_> {
+    fn read_event(&self, id: &str) -> Result<EventLookup, HeraclitusError> {
+        self.base.read_event(id)
+    }
     fn kind_lookup_lsns(
         &self,
         label: &str,

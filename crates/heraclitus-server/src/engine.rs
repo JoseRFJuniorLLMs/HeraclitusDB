@@ -206,6 +206,11 @@ pub const AUDIT_DENIED_KIND: &str = "AuditDenied";
 /// agente dedicado; o atributo genérico `audit` não, porque é um nome que
 /// clientes podem usar nos seus dados — em vez disso o relatório passa a
 /// exigir também o kind reservado.
+/// Rasto da auditoria: consultas, recusas e o diário administrativo.
+pub(crate) fn e_auditoria(e: &Episode) -> bool {
+    is_audit_reserved(e) || e.agent_id == "heraclitus-admin"
+}
+
 fn is_audit_reserved(episode: &Episode) -> bool {
     episode.agent_id == "heraclitus-audit"
         || matches!(
@@ -3148,6 +3153,27 @@ impl Engine {
         self.append_idempotent_validated(episode, key, false)
     }
 
+    /// [`Self::append_idempotent`] em nome de uma credencial, dentro do alcance
+    /// dela.
+    pub fn append_de(
+        &self,
+        principal: &crate::auth::Principal,
+        episode: Episode,
+        key: &str,
+    ) -> Result<(Lsn, bool, String), HeraclitusError> {
+        // As regras da chave valem para a que o cliente enviou, não para a que
+        // sai do alcance.
+        self.validar_append(&episode, key)?;
+        let propria = principal.autorizar_escrita(self, &episode, key)?;
+        self.append_idempotent(episode, &propria)
+            .map_err(|e| match e {
+                HeraclitusError::IdempotencyConflict { .. } => {
+                    HeraclitusError::IdempotencyConflict { key: key.into() }
+                }
+                e => e,
+            })
+    }
+
     /// O shard que serializa esta chave. Chaves diferentes que caiam no mesmo
     /// shard partilham lock — é contenção residual, não um erro: a correcção
     /// só precisa que a MESMA chave nunca corra em paralelo consigo própria.
@@ -3887,9 +3913,20 @@ impl Engine {
     /// menos `lsn`/`score` e RELIA cada candidato do log (auditoria
     /// 2026-09-05, A56). Aqui não muda nada: mesmos bytes de saída.
     pub fn recall(&self, text: &str, k: usize) -> Result<serde_json::Value, HeraclitusError> {
+        self.recall_visivel(text, k, &|_| true)
+    }
+
+    /// [`Self::recall`] só com os episódios que `ve` aceite.
+    pub fn recall_visivel(
+        &self,
+        text: &str,
+        k: usize,
+        ve: &dyn Fn(&Episode) -> bool,
+    ) -> Result<serde_json::Value, HeraclitusError> {
         let rows: Vec<serde_json::Value> = self
             .recall_hidratado(text, k.min(MAX_TOP_K))?
             .into_iter()
+            .filter(|(_, _, episodio, _)| episodio.as_ref().is_none_or(ve))
             .map(|(id, lsn, episodio, score)| match episodio {
                 Some(ep) => serde_json::json!({
                     "lsn": lsn,
@@ -4351,6 +4388,28 @@ impl QueryBackend for Engine {
         Ok(out)
     }
 
+    fn read_event(
+        &self,
+        id: &str,
+    ) -> Result<heraclitus_query::backend::EventLookup, HeraclitusError> {
+        use heraclitus_query::backend::EventLookup;
+        // Índice parcial (replay saltado, LOG_ONLY): a ausência não diz nada.
+        if self.attr_incompleto() {
+            return Ok(EventLookup::Unknown);
+        }
+        let Ok(id) = id.parse::<heraclitus_core::EventId>() else {
+            return Ok(EventLookup::Absent);
+        };
+        let lsn = self.graph.read().unwrap().lsn_of(&id);
+        Ok(match lsn {
+            Some(lsn) => match self.log.read(lsn)? {
+                Some((lsn, e)) => EventLookup::Found(lsn, Box::new(e)),
+                None => EventLookup::Absent,
+            },
+            None => EventLookup::Absent,
+        })
+    }
+
     fn provenance(&self, id: &str) -> Result<Vec<String>, HeraclitusError> {
         let parsed: Result<heraclitus_core::EventId, _> = id.parse();
         match parsed {
@@ -4512,12 +4571,7 @@ impl QueryBackend for Engine {
         };
         let mut attrs = HashMap::new();
         for (k, v) in props {
-            let s = match v {
-                GqlValue::Str(s) => s.clone(),
-                GqlValue::Num(n) => n.to_string(),
-                GqlValue::Int(n) => n.to_string(),
-            };
-            attrs.insert(k.clone(), s);
+            attrs.insert(k.clone(), v.as_text());
         }
         let mut e = Episode::new("gql", kind, Vec::new());
         e.attrs = attrs.into_iter().collect();

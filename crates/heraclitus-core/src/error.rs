@@ -38,6 +38,10 @@ pub enum HeraclitusError {
     #[error("idempotency conflict for key {key}")]
     IdempotencyConflict { key: String },
 
+    /// A credencial não chega para isto. O texto pode ir para quem pediu.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     /// A memória dos índices passou do `index_memory_budget_bytes` com a
     /// política `reject_writes`. Repetível: o append pode ser tentado de novo
     /// quando a memória voltar abaixo do teto.

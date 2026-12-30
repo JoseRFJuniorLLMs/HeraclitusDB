@@ -21,6 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use heraclitus_analytics::vectorized::{episodes_to_batches_sized, BATCH_ROWS};
 use heraclitus_core::{AccessRole, HeraclitusConfig, HeraclitusError};
 use heraclitus_log::EpisodeLog;
+use heraclitus_query::alcance::Alcance;
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -167,6 +168,9 @@ impl FlightService for HeraclitusFlight {
                     }
                     for row in rows {
                         cursor = row.0.saturating_add(1);
+                        if !principal.ve(&row.1) {
+                            continue;
+                        }
                         // `size` mede a RAM retida em `pending` (o Episode
                         // inteiro, com conteúdo), não a linha Arrow: o schema
                         // só exporta lsn/agent_id/kind/ts/content_len. Um

@@ -31,9 +31,10 @@ pub mod vm;
 pub use canonical::CanonicalKeyCodec;
 pub use capability::CapabilityCatalog;
 pub use config::{
-    AccessCredential, AccessRole, CursorPolicy, FsyncPolicy, HeraclitusConfig, IndexMemoryPolicy,
-    RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config, SentinelL2Config,
-    SentinelL3Config, SentinelMode, SentinelRecoveryConfig, SentinelThreatConfig, StorageFormat,
+    AccessCredential, AccessRole, AccessScope, CursorPolicy, FsyncPolicy, HeraclitusConfig,
+    IndexMemoryPolicy, RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config,
+    SentinelL2Config, SentinelL3Config, SentinelMode, SentinelRecoveryConfig, SentinelThreatConfig,
+    StorageFormat,
 };
 pub use consistency::IsolationLevel;
 pub use error::HeraclitusError;

@@ -336,6 +336,7 @@ impl PoliticaRest {
                     name: self.utilizador_legado.as_ref().clone(),
                     roles: Arc::new(vec![AccessRole::Admin]),
                     credencial: None,
+                    scopes: Default::default(),
                 });
             }
         }
@@ -367,6 +368,7 @@ impl PoliticaRest {
             name: "rest-sem-auth".into(),
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
+            scopes: Default::default(),
         })
     }
 }
@@ -521,6 +523,7 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                     name: "anonimo".into(),
                     roles: Arc::new(Vec::new()),
                     credencial: None,
+                    scopes: Default::default(),
                 }),
                 (Some(_), None) => {
                     let r = recusa_rest(&req, None);
@@ -530,6 +533,23 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                         .header(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")
                         .body("unauthorized".into())
                         .unwrap();
+                }
+                // Nenhuma rota do REST filtra por alcance: para uma credencial
+                // limitada, a porta é o gRPC.
+                (Some(_), Some(principal)) if !principal.scopes.is_empty() => {
+                    let r = recusa_rest(&req, Some(&principal));
+                    crate::recusas::registar(&engine, r).await;
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": format!(
+                                "a credencial '{}' tem alcance limitado e o REST não o aplica; \
+                                 use o gRPC",
+                                principal.name
+                            )
+                        })),
+                    )
+                        .into_response();
                 }
                 (Some(papel), Some(principal)) => {
                     if !principal.allows(papel) {
@@ -3343,6 +3363,7 @@ mod rbac_tests {
             principal: nome.to_owned(),
             token_blake3: blake3::hash(segredo.as_bytes()).to_hex().to_string(),
             roles: papeis,
+            scopes: None,
         };
         vec![
             cred("leitor", "s-leitor", vec![AccessRole::Reader]),
@@ -3617,11 +3638,13 @@ mod meta_auditoria_tests {
                     principal: "auditora".into(),
                     token_blake3: blake3::hash(b"s-auditora").to_hex().to_string(),
                     roles: vec![AccessRole::Auditor],
+                    scopes: None,
                 },
                 AccessCredential {
                     principal: "chefe".into(),
                     token_blake3: blake3::hash(b"s-chefe").to_hex().to_string(),
                     roles: vec![AccessRole::Admin],
+                    scopes: None,
                 },
             ],
             ..Default::default()

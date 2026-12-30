@@ -4,6 +4,7 @@ use crate::engine::Engine;
 use heraclitus_core::{AccessRole, Episode, EventKind, ProductPoint};
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
+use heraclitus_query::alcance::Alcance;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
@@ -56,6 +57,7 @@ fn status_do_append(e: heraclitus_core::HeraclitusError) -> Status {
         heraclitus_core::HeraclitusError::ResourceExhausted(_) => {
             Status::resource_exhausted(e.to_string())
         }
+        heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
         _ => internal(e),
     }
 }
@@ -206,7 +208,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // operação bloqueante dentro de um handler async.
         let engine = self.engine.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.append_idempotent(e, &idempotency_key))
+            tokio::task::spawn_blocking(move || engine.append_de(&principal, e, &idempotency_key))
                 .await
                 .map_err(internal)?
                 .map_err(status_do_append)?;
@@ -282,7 +284,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let resultado = tokio::task::spawn_blocking(move || {
             let mut out = Vec::with_capacity(episodios.len());
             for (i, (e, key)) in episodios.into_iter().enumerate() {
-                match engine.append_idempotent(e, &key) {
+                match engine.append_de(&principal, e, &key) {
                     Ok((lsn, deduplicated, event_id)) => out.push(pb::AppendResponse {
                         lsn,
                         deduplicated,
@@ -329,7 +331,11 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // não estagnar o reactor (mesmo motivo do `append`).
         let engine = self.engine.clone();
         let v = tokio::task::spawn_blocking(move || {
-            let result = heraclitus_query::execute(&gql, engine.as_ref());
+            let visto = heraclitus_query::alcance::ComAlcance {
+                be: engine.as_ref(),
+                alcance: &principal,
+            };
+            let result = heraclitus_query::execute(&gql, &visto);
             // Meta-auditoria (quando ligada por config): a execução — com sucesso
             // OU falha — vira um evento AuditQuery no log, antes de responder.
             // Uma leitura que não ficou registada não se entrega. Uma escrita já
@@ -338,7 +344,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
             if required == AccessRole::Reader {
                 auditada.map_err(|e| Status::unavailable(e.to_string()))?;
             }
-            result.map_err(|e| Status::invalid_argument(e.to_string()))
+            result.map_err(|e| match e {
+                heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+                e => Status::invalid_argument(e.to_string()),
+            })
         })
         .await
         .map_err(internal)??;
@@ -352,12 +361,17 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::RecallRequest>,
     ) -> Result<Response<pb::QueryResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        if principal.limitado() {
+            return Err(Status::permission_denied(
+                "o Recall não respeita o alcance desta credencial; use Query com MATCH",
+            ));
+        }
         let r = req.into_inner();
         // R11: hidratação lê do disco (log.read por hit) — fora do reactor.
         let engine = self.engine.clone();
         let v = tokio::task::spawn_blocking(move || {
             let k = r.k.max(1) as usize;
-            let result = engine.recall(&r.text, k);
+            let result = engine.recall_visivel(&r.text, k, &|e| principal.ve(e));
             // Auditoria recursiva 2026-10-03, iteração 2: o Recall devolve o
             // conteúdo hidratado e não deixava rasto, enquanto o MESMO `RECALL`
             // pelo Query (GQL), o Flight e o REST ficam auditados — e o
@@ -403,6 +417,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let mut live = engine.log.tail_subscribe();
         let autenticador = self.autenticador.clone();
+        let quem_le = principal.clone();
         let revogada = move || {
             autenticador
                 .as_ref()
@@ -460,6 +475,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     }
                     for (lsn, e) in &batch {
                         next = lsn + 1;
+                        if !quem_le.ve(e) {
+                            continue;
+                        }
                         let msg = pb::EventMessage {
                             lsn: *lsn,
                             episode_json: episode_json(*lsn, e),
@@ -490,6 +508,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                                 continue 'catchup;
                             }
                             next = lsn + 1;
+                            if !quem_le.ve(&e) {
+                                continue;
+                            }
                             let msg = pb::EventMessage {
                                 lsn,
                                 episode_json: episode_json(lsn, &e),
@@ -1432,6 +1453,7 @@ mod testes_dimensao_do_embedding {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
+            scopes: Default::default(),
         });
         req
     }
@@ -1442,6 +1464,7 @@ mod testes_dimensao_do_embedding {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
+            scopes: Default::default(),
         });
         req
     }
@@ -1464,6 +1487,7 @@ mod testes_dimensao_do_embedding {
             name: "chefe".into(),
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
+            scopes: Default::default(),
         });
         req
     }
@@ -1600,6 +1624,7 @@ mod testes_dimensao_do_embedding {
             name: "leitor".into(),
             roles: Arc::new(vec![AccessRole::Reader]),
             credencial: None,
+            scopes: Default::default(),
         };
 
         let mut req = Request::new(pb::RecallRequest {

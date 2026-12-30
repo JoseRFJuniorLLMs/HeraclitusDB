@@ -1,5 +1,6 @@
 use crate::error::HeraclitusError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Operational mode for the Heraclitus Sentinel security plane.
@@ -309,6 +310,65 @@ pub struct AccessCredential {
     pub principal: String,
     pub token_blake3: String,
     pub roles: Vec<AccessRole>,
+    /// Limita a credencial aos registos que caibam num destes alcances. Ausente
+    /// = sem limite além do papel. Só para `reader` e `writer`: quem audita ou
+    /// administra trabalha sobre a base inteira.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<AccessScope>>,
+}
+
+/// Um conjunto de atributos e os valores aceites em cada um. O registo cabe se
+/// tiver TODOS os atributos com um dos valores.
+///
+/// ```json
+/// {"orgao": "saude", "processo": ["2026-14", "2026-15"]}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccessScope(BTreeMap<String, UmOuVarios>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum UmOuVarios {
+    Um(String),
+    Varios(Vec<String>),
+}
+
+impl UmOuVarios {
+    fn valores(&self) -> &[String] {
+        match self {
+            UmOuVarios::Um(v) => std::slice::from_ref(v),
+            UmOuVarios::Varios(v) => v,
+        }
+    }
+}
+
+impl AccessScope {
+    pub fn new<K: Into<String>, V: Into<String>>(
+        campos: impl IntoIterator<Item = (K, Vec<V>)>,
+    ) -> Self {
+        Self(
+            campos
+                .into_iter()
+                .map(|(k, v)| {
+                    let v = v.into_iter().map(Into::into).collect();
+                    (k.into(), UmOuVarios::Varios(v))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, attrs: &BTreeMap<String, String>) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|(k, v)| attrs.get(k).is_some_and(|a| v.valores().contains(a)))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
 }
 
 /// Durability policy for the append path (§3.2).
@@ -894,6 +954,36 @@ fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), Heraclitu
                 "credencial RBAC inválida para {} (roles e token_blake3)",
                 cred.principal
             )));
+        }
+        if let Some(scopes) = &cred.scopes {
+            let quem = &cred.principal;
+            if cred
+                .roles
+                .iter()
+                .any(|r| matches!(r, AccessRole::Auditor | AccessRole::Admin))
+            {
+                return Err(invalid(format!(
+                    "a credencial {quem} tem scopes e papel de auditor ou admin; esses papéis \
+                     abrangem a base inteira"
+                )));
+            }
+            // Um alcance vazio não limitaria nada, ou limitaria tudo, conforme
+            // quem o lesse. Tem de se escrever o que se quer.
+            let vazio = |s: &AccessScope| {
+                s.0.is_empty()
+                    || s.0.iter().any(|(k, v)| {
+                        k.trim().is_empty()
+                            || k.starts_with("__heraclitus_")
+                            || v.valores().is_empty()
+                            || v.valores().iter().any(|v| v.trim().is_empty())
+                    })
+            };
+            if scopes.is_empty() || scopes.iter().any(vazio) {
+                return Err(invalid(format!(
+                    "a credencial {quem} tem scopes vazio ou incompleto; indique atributos e \
+                     valores, ou apague o campo para não limitar"
+                )));
+            }
         }
         if !token_hashes.insert(cred.token_blake3.to_ascii_lowercase()) {
             return Err(invalid(
@@ -1961,11 +2051,13 @@ max_graph_hops = 6
             principal: "operator".into(),
             token_blake3: "a".repeat(64),
             roles: vec![AccessRole::Admin],
+            scopes: None,
         });
         cfg.access_credentials.push(AccessCredential {
             principal: "forge".into(),
             token_blake3: "b".repeat(64),
             roles: vec![AccessRole::Writer],
+            scopes: None,
         });
         // O MODO manda, não o esquema do URL: `mode=http` com um URL `https://`
         // continua a ser o cliente em claro, e é recusado.

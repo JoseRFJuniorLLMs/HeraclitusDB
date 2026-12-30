@@ -49,7 +49,7 @@ pub struct AppendResult {
     pub event_id: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct AppendOptions {
     pub session_id: String,
     pub kind: String,

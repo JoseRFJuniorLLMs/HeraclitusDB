@@ -3,6 +3,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent_plane;
+pub mod alcance; // que registos cada credencial vê e grava
 mod auth;
 pub mod boot;
 #[cfg(feature = "replication")]

@@ -120,6 +120,7 @@ fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuar
             principal: "leitora".into(),
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),
             roles: vec![papel],
+            scopes: None,
         }],
         ..heraclitus_core::HeraclitusConfig::default()
     };

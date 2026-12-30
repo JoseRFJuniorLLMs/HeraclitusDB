@@ -1,4 +1,6 @@
-use heraclitus_core::{AccessCredential, AccessRole, HeraclitusConfig, HeraclitusError};
+use heraclitus_core::{
+    AccessCredential, AccessRole, AccessScope, HeraclitusConfig, HeraclitusError,
+};
 use std::sync::{Arc, RwLock};
 use tonic::{Request, Status};
 
@@ -9,6 +11,8 @@ pub struct Principal {
     /// BLAKE3 do token com que entrou, para se saber se ainda vale numa ligação
     /// longa. `None` quando não houve credencial.
     pub credencial: Option<[u8; 32]>,
+    /// Vazio = sem limite além do papel (ver `crate::alcance`).
+    pub scopes: Arc<Vec<AccessScope>>,
 }
 
 impl Principal {
@@ -49,6 +53,7 @@ impl Authenticator {
                     name: "legacy-admin".into(),
                     roles: Arc::new(vec![AccessRole::Admin]),
                     credencial: Some(digest),
+                    scopes: Default::default(),
                 },
                 digest,
             ));
@@ -88,7 +93,10 @@ impl Authenticator {
     pub fn ainda_vale(&self, p: &Principal, papel: AccessRole) -> bool {
         !self.auth_required
             || self.actuais().iter().any(|(actual, digest)| {
-                Some(*digest) == p.credencial && actual.name == p.name && actual.allows(papel)
+                Some(*digest) == p.credencial
+                    && actual.name == p.name
+                    && actual.allows(papel)
+                    && actual.scopes == p.scopes
             })
     }
 
@@ -114,6 +122,7 @@ impl Authenticator {
                 name: "local-loopback".into(),
                 roles: Arc::new(vec![AccessRole::Admin]),
                 credencial: None,
+                scopes: Default::default(),
             });
         }
         let segredo = segredo.filter(|s| !s.is_empty())?;
@@ -167,6 +176,7 @@ fn descodificar(
                 name: c.principal.clone(),
                 roles: Arc::new(c.roles.clone()),
                 credencial: Some(digest),
+                scopes: Arc::new(c.scopes.clone().unwrap_or_default()),
             };
             Ok((p, digest))
         })
@@ -280,6 +290,7 @@ mod tests {
             principal: "forge-ingestor".into(),
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),
             roles: vec![AccessRole::Writer],
+            scopes: None,
         });
         let auth = Authenticator::from_config(&cfg).unwrap();
         let mut req = Request::new(());

@@ -67,7 +67,7 @@ class Client:
         self,
         addr="127.0.0.1:7474",
         *,
-        tls=False,
+        tls=None,
         root_certificates=None,
         private_key=None,
         certificate_chain=None,
@@ -76,6 +76,13 @@ class Client:
         token=None,
         timeout=30.0,
     ):
+        # Quem entrega um certificado quer TLS. Com `tls=False` por omissão ele
+        # era ignorado e o token seguia em claro, sem aviso.
+        com_certificado = any((root_certificates, private_key, certificate_chain))
+        if tls is None:
+            tls = com_certificado
+        elif not tls and com_certificado:
+            raise ValueError("certificados indicados com tls=False: a ligação iria em claro")
         self.addr = addr
         self.timeout = float(timeout) if timeout is not None else None
         # Quando o servidor exige autenticação (config.auth_token), enviamos

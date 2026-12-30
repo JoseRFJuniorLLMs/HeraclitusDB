@@ -133,6 +133,10 @@ async fn recusas_ficam_no_log_e_a_revogacao_vale_sem_reinicio() {
     assert!(forjado.is_err());
 
     // Revogação: a chamada seguinte falha e a subscrição aberta fecha-se.
+    escritor
+        .append("a", b"x", AppendOptions::default())
+        .await
+        .unwrap();
     let mut aberta = leitor.subscribe(0).await.unwrap();
     aberta.message().await.unwrap().unwrap();
     gravar_credenciais(

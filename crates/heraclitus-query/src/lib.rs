@@ -5,6 +5,7 @@
 //! v0.1. `CREATE` lowers to a log append; reads carry an optional snapshot
 //! (`AS OF LSN n` / `AS OF TIMESTAMP t`).
 
+pub mod alcance;
 pub mod ast;
 pub mod backend;
 pub mod fusion;

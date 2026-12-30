@@ -205,6 +205,17 @@ pub enum Value {
     Str(String),
 }
 
+impl Value {
+    /// O texto com que o valor fica num atributo.
+    pub fn as_text(&self) -> String {
+        match self {
+            Value::Num(n) => n.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::Str(s) => s.clone(),
+        }
+    }
+}
+
 fn perr(msg: impl Into<String>) -> HeraclitusError {
     HeraclitusError::Query(msg.into())
 }
