@@ -29,12 +29,10 @@ services:
       # `docker compose exec heraclitus curl -s http://127.0.0.1:7475/healthz`.
       - "127.0.0.1:7474:7474"
     environment:
-      # `group_commit` e não `always`: com `always` cada append espera o seu
-      # próprio fsync. Medido a 2026-09-01 numa carga real de 8,6 M eventos,
-      # `always` deu 491 ev/s contra os 1760 ev/s do mesmo caminho com escrita
-      # agrupada. `always` só se justifica quando se aceita pagar 3,5x em débito
-      # por não perder a janela de 50 ms num corte de energia.
-      HERACLITUS_FSYNC: group_commit:50
+      # Cada gravação só é confirmada depois de estar no disco, e as que chegam ao
+      # mesmo tempo partilham o fsync. `group_commit:50` grava mais depressa com
+      # um só escritor e perde até 50 ms de registos num corte de energia.
+      HERACLITUS_FSYNC: shared
     volumes:
       - heraclitus-data:/var/lib/heraclitus
       - heraclitus-secrets:/var/lib/heraclitus-secrets

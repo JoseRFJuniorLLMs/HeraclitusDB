@@ -99,15 +99,15 @@ fn sem_comprovante(lsn: u64) -> impl Fn(heraclitus_core::HeraclitusError) -> Sta
 /// Antes de 1970 vale o mesmo que 1970, que é onde as consultas por validade
 /// começam.
 #[allow(clippy::result_large_err)]
-fn instante(campo: &str, texto: &str) -> Result<Option<u64>, Status> {
+fn instante(campo: &str, texto: &str, sem_fuso: data::Fuso) -> Result<Option<u64>, Status> {
     if texto.is_empty() {
         return Ok(None);
     }
     if let Ok(ms) = texto.parse::<u64>() {
         return Ok(Some(ms));
     }
-    data::ler_iso(texto, data::Fuso::UTC)
-        .map(|d| Some(u64::try_from(d.ms).unwrap_or(0)))
+    data::ler_iso(texto)
+        .map(|d| Some(u64::try_from(d.inicio(sem_fuso)).unwrap_or(0)))
         .ok_or_else(|| {
             Status::invalid_argument(format!(
                 "{campo} = '{texto}' não é uma data: use 2026-03-10, \
@@ -197,8 +197,9 @@ impl Service {
         };
         let mut e = Episode::new(r.agent_id, kind, r.content);
         e.session_id = r.session_id;
-        e.valid_from = instante("valid_from", &r.valid_from)?;
-        e.valid_to = instante("valid_to", &r.valid_to)?;
+        let fuso = heraclitus_query::backend::QueryBackend::fuso(self.engine.as_ref());
+        e.valid_from = instante("valid_from", &r.valid_from, fuso)?;
+        e.valid_to = instante("valid_to", &r.valid_to, fuso)?;
         if let (Some(de), Some(ate)) = (e.valid_from, e.valid_to) {
             if de > ate {
                 return Err(Status::invalid_argument(

@@ -739,6 +739,18 @@ pub trait QueryBackend {
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError>;
 
+    /// O fuso das datas escritas sem fuso.
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        heraclitus_core::data::Fuso::UTC
+    }
+
+    /// O pacote de evidência destes registos (`HISTORY ... WITH PROOF`).
+    fn evidence(&self, _lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        Err(HeraclitusError::Config(
+            "this backend cannot sign evidence".into(),
+        ))
+    }
+
     /// Um evento pelo seu id. `Unknown` = este backend não tem como saber sem
     /// varrer o log, e quem chama varre.
     fn read_event(&self, _id: &str) -> Result<EventLookup, HeraclitusError> {
@@ -2365,6 +2377,12 @@ impl<'a> VirtualBackend<'a> {
 }
 
 impl QueryBackend for VirtualBackend<'_> {
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        self.base.fuso()
+    }
+    fn evidence(&self, lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        self.base.evidence(lsns)
+    }
     fn read_event(&self, id: &str) -> Result<EventLookup, HeraclitusError> {
         self.base.read_event(id)
     }

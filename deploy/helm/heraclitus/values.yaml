@@ -39,11 +39,10 @@ persistence:
   accessMode: ReadWriteOnce
 
 config:
-  # fsync: "always" | "group_commit:<ms>".
-  # Medido a 2026-09-01 sobre 8,6 M eventos reais: `always` deu 491 ev/s onde a
-  # escrita agrupada dá ~1760 ev/s no mesmo caminho. `always` é a escolha certa
-  # quando não se pode perder a janela num corte de energia; é 3,5x mais lento.
-  fsync: "group_commit:50"
+  # fsync: "shared" | "always" | "group_commit:<ms>". Com `shared` cada gravação
+  # só é confirmada depois de estar no disco, e as que chegam ao mesmo tempo
+  # partilham o fsync. `group_commit` perde até <ms> num corte de energia.
+  fsync: "shared"
   encryptionAtRest: false
   auditQueries: false
   # Origens que podem falar com a API a partir de um browser. Vazio ⇒ CORS

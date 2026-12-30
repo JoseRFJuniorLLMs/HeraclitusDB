@@ -741,6 +741,10 @@ pub struct HeraclitusConfig {
     /// Quem consegue ler esta pasta consegue assinar como o servidor: num sistema
     /// a sério, ponha-a noutro disco, com outras permissões.
     pub signing_dir: Option<PathBuf>,
+    /// O fuso das datas escritas sem fuso, em consultas e em `valid_from`/
+    /// `valid_to`: `Z` (o default) ou um deslocamento como `-03:00`. Não segue o
+    /// horário de verão; onde ele existe, escreva o fuso em cada data.
+    pub default_utc_offset: String,
     /// SPEC-0045 Fase 0 — plano de segurança derivado, desligado por omissão.
     /// O host pode iniciar o Sentinel sem alterar o caminho de append.
     pub sentinel: SentinelConfig,
@@ -925,6 +929,7 @@ impl Default for HeraclitusConfig {
             replication: None,
             modules: Vec::new(),
             signing_dir: None,
+            default_utc_offset: "Z".into(),
             sentinel: SentinelConfig::default(),
         }
     }
@@ -1085,6 +1090,16 @@ fn oid_decimal_valido(value: &str) -> bool {
 }
 
 impl HeraclitusConfig {
+    /// Lê [`Self::default_utc_offset`](HeraclitusConfig#structfield.default_utc_offset).
+    pub fn fuso(&self) -> Result<crate::data::Fuso, HeraclitusError> {
+        crate::data::Fuso::ler(self.default_utc_offset.trim()).ok_or_else(|| {
+            HeraclitusError::Config(format!(
+                "default_utc_offset = {:?} não é um fuso: use Z ou um deslocamento como -03:00",
+                self.default_utc_offset
+            ))
+        })
+    }
+
     /// Ver [`Self::signing_dir`](HeraclitusConfig#structfield.signing_dir).
     pub fn signing_dir(&self) -> PathBuf {
         self.signing_dir
@@ -1222,9 +1237,11 @@ impl HeraclitusConfig {
                 ("always", _) => FsyncPolicy::Always,
                 ("shared", _) => FsyncPolicy::Shared,
                 (_, Some(interval_ms)) => FsyncPolicy::GroupCommit { interval_ms },
-                _ => return Err(HeraclitusError::Config(format!(
+                _ => {
+                    return Err(HeraclitusError::Config(format!(
                     "HERACLITUS_FSYNC deve ser shared, always ou group_commit:<ms>; recebido {v:?}"
-                ))),
+                )))
+                }
             };
         }
         if let Ok(v) = std::env::var("HERACLITUS_AUTH_TOKEN") {
@@ -1436,6 +1453,9 @@ impl HeraclitusConfig {
             }
         }
         self.apply_replication_env()?;
+        if let Some(fuso) = env_valor("HERACLITUS_DEFAULT_UTC_OFFSET") {
+            self.default_utc_offset = fuso;
+        }
         if let Some(dir) = env_valor("HERACLITUS_SIGNING_DIR") {
             self.signing_dir = Some(dir.into());
         }
@@ -1657,13 +1677,13 @@ impl HeraclitusConfig {
             // falta_fazer.md:197-202, conferido em 2026-10-02: a máquina de
             // estados do raft grava o `sm_meta` (com fsync) logo a seguir a
             // aplicar os episódios, ASSUMINDO que estes já estão em disco
-            // (heraclitus-raft consensus.rs, `apply`). Sob GroupCommit — o
-            // default — um crash na janela deixa o meta à frente do log e o nó
+            // (heraclitus-raft consensus.rs, `apply`). Sob GroupCommit um
+            // crash na janela deixa o meta à frente do log e o nó
             // recusa arrancar ("state-machine à frente do log"). Era uma
             // configuração aceite que só falhava no pior momento.
-            if !matches!(self.fsync, FsyncPolicy::Always) {
+            if matches!(self.fsync, FsyncPolicy::GroupCommit { .. }) {
                 return Err(invalid(
-                    "replicação (raft) exige fsync = always: a máquina de estados grava o \
+                    "replicação (raft) exige fsync = shared ou always: a máquina de estados grava o \
                      meta assumindo os episódios já em disco; com group_commit um crash \
                      deixa o nó sem arrancar"
                         .into(),
@@ -1705,8 +1725,8 @@ impl HeraclitusConfig {
         }
 
         if self.production_mode {
-            if !matches!(self.fsync, FsyncPolicy::Always) {
-                return Err(invalid("produção exige fsync = always".into()));
+            if matches!(self.fsync, FsyncPolicy::GroupCommit { .. }) {
+                return Err(invalid("produção exige fsync = shared ou always".into()));
             }
             if !self.encryption_at_rest || !self.audit_queries || !self.audit_admin {
                 return Err(invalid(
@@ -1932,6 +1952,7 @@ max_graph_hops = 6
         cfg.sentinel.l3.enabled = true;
         assert!(cfg.validate_security().is_err());
 
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.l3.max_graph_hops = 0;
@@ -1948,6 +1969,7 @@ max_graph_hops = 6
         cfg.sentinel.l2.enabled = true;
         assert!(cfg.validate_security().is_err());
 
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.l2.minimum_support = 0;
@@ -1972,6 +1994,7 @@ max_graph_hops = 6
         // oposto do que a §12 promete. O tecto aqui é a outra metade: transforma
         // o erro de configuração numa recusa que diz qual é o campo.
         let mut cfg = HeraclitusConfig::default();
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.threat.enabled = true;
@@ -1991,6 +2014,7 @@ max_graph_hops = 6
     #[test]
     fn autonomous_mode_is_not_a_configuration_bypass() {
         let mut cfg = HeraclitusConfig::default();
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Autonomous;
         let error = cfg.validate_security().unwrap_err().to_string();
@@ -2112,7 +2136,7 @@ max_graph_hops = 6
             ..Default::default()
         };
         let erro = cfg.validate_security().unwrap_err().to_string();
-        assert!(erro.contains("fsync = always"), "{erro}");
+        assert!(erro.contains("fsync = shared ou always"), "{erro}");
 
         cfg.fsync = FsyncPolicy::Always;
         cfg.validate_security().unwrap();

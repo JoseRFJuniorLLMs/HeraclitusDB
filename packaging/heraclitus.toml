@@ -42,10 +42,15 @@ rest_addr = "127.0.0.1:7475"
 
 # ── Durabilidade ─────────────────────────────────────────────────────────────
 #
-# `always` faz fsync por append. O default do binário é `group_commit`, que pode perder
-# os últimos milissegundos numa queda de energia; `always` é o que se quer numa base que
-# promete durabilidade; as alternativas trocam segurança por débito.
-fsync = { mode = "always" }
+# Quando é que uma gravação se confirma:
+#
+#   shared        depois de estar no disco; quem grava ao mesmo tempo partilha o
+#                 fsync. É o default.
+#   always        depois de um fsync só dela. A mesma garantia e, além disso,
+#                 ninguém lê um registo antes de ele estar no disco.
+#   group_commit  antes: um corte de energia pode levar os últimos `interval_ms`.
+#                 { mode = "group_commit", interval_ms = 50 }
+fsync = { mode = "shared" }
 
 # ── Módulos opcionais ────────────────────────────────────────────────────────
 #

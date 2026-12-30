@@ -4,9 +4,12 @@
 //! planner has statistics to feed on (§3.12).
 
 use crate::ast::*;
-use crate::backend::{materialize_virtual, EdgeRow, QueryBackend, VirtualBackend, QUERY_SCAN_CAP};
+use crate::backend::{
+    materialize_virtual, trace_causes, trace_minimal_chain, EdgeRow, QueryBackend, VirtualBackend,
+    QUERY_SCAN_CAP,
+};
 use crate::fusion::FusionWeights;
-use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
+use heraclitus_core::{data, Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_index_graph::decision::DecisionPolicy;
 use serde_json::{json, Value as Json};
 
@@ -16,7 +19,7 @@ pub enum Plan {
         var: String,
         label: Option<String>,
         conditions: Vec<(BoolOp, Condition)>,
-        valid_at: Option<u64>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
         order_by: Option<(OrderKey, bool)>,
         returns: Vec<RetItem>,
@@ -47,7 +50,7 @@ pub enum Plan {
         rel_var: String,
         rel_type: Option<String>,
         conditions: Vec<(BoolOp, Condition)>,
-        valid_at: Option<u64>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
         order_by: Option<(OrderKey, bool)>,
         returns: Vec<RetItem>,
@@ -88,7 +91,15 @@ pub enum Plan {
         target: String,
         max_depth: Option<u32>,
         until: Option<String>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
+    },
+    History {
+        valor: String,
+        atributo: String,
+        valid_at: Option<Tempo>,
+        as_of: Option<AsOf>,
+        proof: bool,
     },
     Community {
         node: String,
@@ -118,12 +129,17 @@ pub enum Plan {
     },
 }
 
+/// O instante de um `VALID AT`: um dia sem hora são as 00:00 dele.
+fn validade(t: &Option<Tempo>, be: &dyn QueryBackend) -> Option<u64> {
+    t.map(|t| t.inicio(be.fuso()))
+}
+
 /// Audit #4: AS OF TIMESTAMP is NOT an LSN. Resolution happens at
 /// execution time through `QueryBackend::lsn_for_timestamp`.
 fn resolve_as_of(a: &Option<AsOf>, be: &dyn QueryBackend) -> Result<Option<Lsn>, HeraclitusError> {
     Ok(match a {
         Some(AsOf::Lsn(n)) => Some(*n),
-        Some(AsOf::Timestamp(t)) => Some(be.lsn_for_timestamp(*t)?),
+        Some(AsOf::Timestamp(t)) => Some(be.lsn_for_timestamp(t.fim(be.fuso()))?),
         None => None,
     })
 }
@@ -228,12 +244,27 @@ pub fn plan(stmt: &Stmt) -> Plan {
             target,
             max_depth,
             until,
+            valid_at,
             as_of,
         } => Plan::Why {
             target: target.clone(),
             max_depth: *max_depth,
             until: until.clone(),
+            valid_at: *valid_at,
             as_of: *as_of,
+        },
+        Stmt::History {
+            valor,
+            atributo,
+            valid_at,
+            as_of,
+            proof,
+        } => Plan::History {
+            valor: valor.clone(),
+            atributo: atributo.clone(),
+            valid_at: *valid_at,
+            as_of: *as_of,
+            proof: *proof,
         },
         Stmt::Community {
             node,
@@ -292,7 +323,7 @@ pub fn render(plan: &Plan) -> String {
                 s += &format!("  cond[{op:?}] {:?} {:?} {:?}\n", c.lhs, c.cmp, c.rhs);
             }
             if let Some(t) = valid_at {
-                s += &format!("  ValidAt({t})\n");
+                s += &format!("  ValidAt({t:?})\n");
             }
             if let Some(a) = as_of {
                 s += &format!("  AsOf({a:?})\n");
@@ -353,7 +384,7 @@ pub fn render(plan: &Plan) -> String {
                 s += &format!("  cond[{op:?}] {:?} {:?} {:?}\n", c.lhs, c.cmp, c.rhs);
             }
             if let Some(t) = valid_at {
-                s += &format!("  ValidAt({t})\n");
+                s += &format!("  ValidAt({t:?})\n");
             }
             if let Some(a) = as_of {
                 s += &format!("  AsOf({a:?})\n");
@@ -390,8 +421,11 @@ pub fn render(plan: &Plan) -> String {
         Plan::Hypotheses { from, to, etype, as_of } => format!(
             "HypothesisGraph\n  edge = ({from})-[{etype}]->({to})\n  as_of = {as_of:?}\n"
         ),
-        Plan::Why { target, max_depth, until, as_of } => format!(
-            "CausalTrace(WHY)\n  target = {target}\n  max_depth = {max_depth:?}\n  until = {until:?}\n  as_of = {as_of:?}\n"
+        Plan::Why { target, max_depth, until, valid_at, as_of } => format!(
+            "CausalTrace(WHY)\n  target = {target}\n  max_depth = {max_depth:?}\n  until = {until:?}\n  valid_at = {valid_at:?}\n  as_of = {as_of:?}\n"
+        ),
+        Plan::History { valor, atributo, valid_at, as_of, proof } => format!(
+            "DocumentHistory\n  {atributo} = {valor}\n  valid_at = {valid_at:?}\n  as_of = {as_of:?}\n  proof = {proof}\n"
         ),
         Plan::Community { node, leiden, as_of } => {
             let algo = if *leiden { "Leiden" } else { "ConnectedComponents" };
@@ -531,6 +565,9 @@ fn episode_to_json(lsn: Lsn, e: &Episode) -> Json {
         "content": String::from_utf8_lossy(&e.content),
         "attrs": e.attrs,
         "ts_hlc": e.ts_hlc,
+        "recorded_at": data::iso_ms_utc((e.ts_hlc >> 16) as i64),
+        "valid_from": e.valid_from,
+        "valid_to": e.valid_to,
         // Provenance parents travel with the node so a windowed graph can draw
         // its edges with zero extra queries (the on-demand dashboard relies on
         // this: in-window edges are free, no per-node provenance lookup).
@@ -559,6 +596,9 @@ fn field_of(lsn: Lsn, e: &Episode, field: &str) -> Option<Json> {
         "kind" | "tipo" => Some(json!(kind_label(&e.kind))),
         "content" => Some(json!(String::from_utf8_lossy(&e.content))),
         "ts_hlc" => Some(json!(e.ts_hlc)),
+        "recorded_at" => Some(json!(data::iso_ms_utc((e.ts_hlc >> 16) as i64))),
+        "valid_from" if e.valid_from.is_some() => Some(json!(e.valid_from)),
+        "valid_to" if e.valid_to.is_some() => Some(json!(e.valid_to)),
         other => e.attrs.get(other).map(|v| json!(v)),
     }
 }
@@ -738,6 +778,81 @@ fn cmp_json(a: &Json, b: &Json, cmp: Cmp) -> bool {
     }
 }
 
+/// Todas as versões de um documento, da primeira à última.
+///
+/// A versão em vigor é a mais recente das que valem no instante pedido (ou a mais
+/// recente de todas, sem `VALID AT`): uma correção gravada depois substitui a
+/// anterior mesmo que fale do mesmo período.
+fn historico(
+    be: &dyn QueryBackend,
+    atributo: &str,
+    valor: &str,
+    valida: Option<u64>,
+    bound: Option<Lsn>,
+    proof: bool,
+) -> Result<Json, HeraclitusError> {
+    let limite = bound.unwrap_or(Lsn::MAX);
+    let tem = |e: &Episode| {
+        field_of(0, e, atributo).is_some_and(|v| v.as_str().is_some_and(|v| v.trim() == valor))
+    };
+    let mut versoes: Vec<(Lsn, Episode)> = match be.attr_lookup_lsns(atributo, valor, bound)? {
+        Some(lsns) => {
+            if lsns.len() > QUERY_SCAN_CAP {
+                return Err(HeraclitusError::ResourceExhausted(format!(
+                    "o documento tem mais de {QUERY_SCAN_CAP} versões"
+                )));
+            }
+            let mut v = Vec::with_capacity(lsns.len());
+            for lsn in lsns {
+                v.extend(be.read_lsn(lsn)?);
+            }
+            v
+        }
+        None => be.scan(bound)?,
+    };
+    versoes.retain(|(lsn, e)| *lsn < limite && tem(e));
+    versoes.sort_by_key(|(lsn, _)| *lsn);
+    let vale = |e: &Episode| valida.is_none_or(|t| valid_at_matches(e, t));
+    let em_vigor = versoes
+        .iter()
+        .rev()
+        .find(|(_, e)| vale(e))
+        .map(|(lsn, _)| *lsn);
+    let linhas: Vec<Json> = versoes
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, e))| vale(e))
+        .map(|(i, (lsn, e))| {
+            let mut j = episode_to_json(*lsn, e);
+            j["version"] = json!(i + 1);
+            j["replaces"] = json!(i.checked_sub(1).map(|a| versoes[a].0));
+            j["replaced_by"] = json!(versoes.get(i + 1).map(|p| p.0));
+            j["in_force"] = json!(Some(*lsn) == em_vigor);
+            j
+        })
+        .collect();
+    let mut out = json!({
+        "document": valor,
+        "attribute": atributo,
+        "total_versions": versoes.len(),
+        "in_force": em_vigor,
+        "versions": linhas,
+    });
+    if proof {
+        let lsns: Vec<Lsn> = versoes
+            .iter()
+            .filter(|(_, e)| vale(e))
+            .map(|(lsn, _)| *lsn)
+            .collect();
+        out["evidence"] = if lsns.is_empty() {
+            Json::Null
+        } else {
+            be.evidence(&lsns)?
+        };
+    }
+    Ok(out)
+}
+
 /// Bi-temporalidade (VALID AT t): o facto é válido em `t` se
 /// `valid_from <= t` (ausente = desde sempre) E `t < valid_to` (ausente =
 /// ainda válido). Intervalo meio-aberto `[from, to)` — a mesma convenção dos
@@ -770,6 +885,11 @@ fn valid_at_matches(e: &Episode, t: u64) -> bool {
             .ok()
             .map(Limite::Exacto)
             .or_else(|| s.parse::<f64>().ok().map(Limite::Aprox))
+            // Um atributo com uma data escrita: aqui não há quem diga o fuso.
+            .or_else(|| {
+                let d = data::ler_iso(s)?.inicio(data::Fuso::UTC);
+                Some(Limite::Exacto(u64::try_from(d).unwrap_or(0)))
+            })
     };
     let from_ok = match limite(e.valid_from, "valid_from") {
         None => true,
@@ -1549,6 +1669,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             returns,
             limit,
         } => {
+            let valid_at = validade(valid_at, be);
             let head = be.head()?;
             let bound = Some(resolve_as_of(as_of, be)?.unwrap_or(head).min(head));
             // ÍNDICE SECUNDÁRIO: se o WHERE (tudo AND) fixa `n.<campo> = "v"` num
@@ -1807,6 +1928,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                      filtre por rótulo num padrão de nó, `MATCH (n:{rotulo})`"
                 )));
             }
+            let valid_at = validade(valid_at, be);
             let bound = resolve_as_of(as_of, be)?;
             // Pattern variables constrained in WHERE become graph filters; the
             // inline `[r:type]` label is the default edge type (a WHERE
@@ -2053,13 +2175,20 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             target,
             max_depth,
             until,
+            valid_at,
             as_of,
         } => {
             let bound = resolve_as_of(as_of, be)?;
+            let valida = validade(valid_at, be);
+            let causas = |profundidade| {
+                be.causal_parents(target, profundidade, bound, &|e| {
+                    valida.is_none_or(|t| valid_at_matches(e, t)) || e.id.to_string() == *target
+                })
+            };
             // SPEC-014: `UNTIL "cause"` → minimal causal chain (shortest path in
             // the parent DAG) instead of the ancestor trace.
             if let Some(cause) = until {
-                let chain = be.why_chain(target, cause, bound)?;
+                let chain = trace_minimal_chain(&causas(usize::MAX)?, target, cause);
                 return Ok(json!({
                     "target": target,
                     "cause": cause,
@@ -2067,7 +2196,8 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     "linked": !chain.is_empty(),
                 }));
             }
-            let trace = be.why(target, max_depth.unwrap_or(64) as usize, bound)?;
+            let profundidade = max_depth.unwrap_or(64) as usize;
+            let trace = trace_causes(&causas(profundidade)?, target, profundidade);
             Ok(json!({
                 "target": trace.target,
                 "roots": trace.roots,
@@ -2077,6 +2207,16 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     "causes": s.causes,
                 })).collect::<Vec<_>>(),
             }))
+        }
+        Plan::History {
+            valor,
+            atributo,
+            valid_at,
+            as_of,
+            proof,
+        } => {
+            let bound = resolve_as_of(as_of, be)?;
+            historico(be, atributo, valor, validade(valid_at, be), bound, *proof)
         }
         Plan::Hypotheses {
             from,

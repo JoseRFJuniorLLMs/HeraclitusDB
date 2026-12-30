@@ -354,6 +354,8 @@ pub struct Engine {
     replication: std::sync::OnceLock<Arc<dyn ReplRouter>>,
     /// Quem assina o estado do log. `None` no formato antigo, que não tem árvore.
     notario: Option<gravacao::Notario>,
+    /// O fuso das datas que chegam sem fuso.
+    fuso: heraclitus_core::data::Fuso,
     /// R16: serializa o par (ler head → append) das escritas H-VM, para que
     /// dois upserts concorrentes nunca carimbem o mesmo lsn na VmInstruction.
     hvm_lock: Mutex<()>,
@@ -917,6 +919,7 @@ impl Engine {
             audit_queries: config.audit_queries,
             audit_admin: config.audit_admin,
             notario,
+            fuso: config.fuso()?,
             replication: std::sync::OnceLock::new(),
             hvm_lock: Mutex::new(()),
             hvm_cache: Mutex::new(None),
@@ -3796,6 +3799,13 @@ fn kind_fora_do_indice_attr(kind: &str) -> bool {
 /// The engine IS the real `QueryBackend` for the GQL layer: HNSW for
 /// NEAREST, two-stage for RECALL, graph index for PROVENANCE.
 impl QueryBackend for Engine {
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        self.fuso
+    }
+    fn evidence(&self, lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        serde_json::from_str(&self.evidencia(lsns)?)
+            .map_err(|e| HeraclitusError::Serialization(e.to_string()))
+    }
     fn kind_lookup_lsns(
         &self,
         label: &str,

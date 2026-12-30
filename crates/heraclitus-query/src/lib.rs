@@ -2070,7 +2070,7 @@ mod tests {
 
         // EXPLAIN mostra a fase de valid time.
         let s = explain("MATCH (n) VALID AT 1700 RETURN n").unwrap();
-        assert!(s.contains("ValidAt(1700)"), "{s}");
+        assert!(s.contains("ValidAt(Numero(1700))"), "{s}");
     }
 
     #[test]

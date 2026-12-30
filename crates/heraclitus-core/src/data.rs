@@ -12,7 +12,8 @@
 //! | `2026-03-10T14:30`, `...:05`, `...:05.250` | o instante (também com espaço em vez de `T`) |
 //! | qualquer das anteriores com `Z`, `-03:00`, `-0300` ou `-03` | nesse fuso |
 //!
-//! Sem fuso vale [`Fuso::UTC`], ou o que quem chama indicar. Nomes de fuso
+//! Sem fuso vale o que o servidor tiver configurado (`default_utc_offset`), que
+//! por omissão é UTC. Nomes de fuso
 //! (`America/Sao_Paulo`) não se aceitam: a mesma hora local acontece duas vezes
 //! quando o horário de verão acaba, e só o deslocamento diz qual delas.
 
@@ -49,17 +50,24 @@ impl Fuso {
 /// Uma data lida, com a precisão com que foi escrita.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Data {
-    /// O instante; para um dia sem hora, as 00:00 dele.
-    pub ms: i64,
+    /// Milissegundos desde 1970 da hora escrita, como se fosse UTC.
+    local: i64,
+    /// O fuso escrito, se veio algum.
+    fuso: Option<Fuso>,
     /// Foi escrita só como dia.
     pub so_dia: bool,
 }
 
 impl Data {
-    /// O primeiro instante depois do que foi escrito: o fim do dia para um dia
-    /// sem hora, o próprio instante mais 1 ms para uma hora.
-    pub fn fim(&self) -> i64 {
-        self.ms + if self.so_dia { 86_400_000 } else { 1 }
+    /// O instante; para um dia sem hora, as 00:00 dele.
+    pub fn inicio(&self, sem_fuso: Fuso) -> i64 {
+        self.local - i64::from(self.fuso.unwrap_or(sem_fuso).0) * 60_000
+    }
+
+    /// O último milissegundo do que foi escrito: o fim do dia para um dia sem
+    /// hora, o próprio instante para uma hora.
+    pub fn fim(&self, sem_fuso: Fuso) -> i64 {
+        self.inicio(sem_fuso) + if self.so_dia { 86_399_999 } else { 0 }
     }
 }
 
@@ -70,7 +78,7 @@ fn digitos(s: &str) -> Option<u32> {
 }
 
 /// Lê uma data ISO 8601. `None` se não for uma data que exista.
-pub fn ler_iso(s: &str, sem_fuso: Fuso) -> Option<Data> {
+pub fn ler_iso(s: &str) -> Option<Data> {
     let s = s.trim();
     if !s.is_ascii() || s.len() < 10 {
         return None;
@@ -90,24 +98,25 @@ pub fn ler_iso(s: &str, sem_fuso: Fuso) -> Option<Data> {
     }
     let dia_ms = dias_desde_1970(a, m, d) * 86_400_000;
     let (hora_ms, fuso, so_dia) = match resto.as_bytes().first() {
-        None => (0, sem_fuso, true),
+        None => (0, None, true),
         Some(b'T' | b't' | b' ') => {
-            let (hora, fuso) = separar_fuso(&resto[1..], sem_fuso)?;
+            let (hora, fuso) = separar_fuso(&resto[1..])?;
             (hora_em_ms(hora)?, fuso, false)
         }
         // `2026-03-10-03:00` e `2026-03-10Z`: o dia, nesse fuso.
-        Some(_) => (0, Fuso::ler(resto)?, true),
+        Some(_) => (0, Some(Fuso::ler(resto)?), true),
     };
     Some(Data {
-        ms: dia_ms + hora_ms - i64::from(fuso.0) * 60_000,
+        local: dia_ms + hora_ms,
+        fuso,
         so_dia,
     })
 }
 
-fn separar_fuso(s: &str, sem_fuso: Fuso) -> Option<(&str, Fuso)> {
+fn separar_fuso(s: &str) -> Option<(&str, Option<Fuso>)> {
     match s.find(['Z', 'z', '+', '-']) {
-        Some(i) => Some((&s[..i], Fuso::ler(&s[i..])?)),
-        None => Some((s, sem_fuso)),
+        Some(i) => Some((&s[..i], Some(Fuso::ler(&s[i..])?))),
+        None => Some((s, None)),
     }
 }
 
@@ -204,7 +213,7 @@ mod tests {
     use super::*;
 
     fn ms(s: &str) -> Option<i64> {
-        ler_iso(s, Fuso::UTC).map(|d| d.ms)
+        ler_iso(s).map(|d| d.inicio(Fuso::UTC))
     }
 
     #[test]
@@ -228,15 +237,15 @@ mod tests {
         // O fuso por omissão só vale quando a data não traz o seu.
         let aqui = Fuso::ler("-03:00").unwrap();
         assert_eq!(
-            ler_iso("2024-02-01T00:00", aqui).unwrap().ms,
+            ler_iso("2024-02-01T00:00").unwrap().inicio(aqui),
             ms("2024-02-01T03:00Z").unwrap()
         );
         assert_eq!(
-            ler_iso("2024-02-01T00:00Z", aqui).unwrap().ms,
+            ler_iso("2024-02-01T00:00Z").unwrap().inicio(aqui),
             ms("2024-02-01").unwrap()
         );
         assert_eq!(
-            ler_iso("2024-02-01", aqui).unwrap().ms,
+            ler_iso("2024-02-01").unwrap().inicio(aqui),
             ms("2024-02-01-03:00").unwrap()
         );
     }
@@ -274,13 +283,13 @@ mod tests {
     }
 
     #[test]
-    fn o_fim_de_um_dia_e_o_comeco_do_seguinte() {
-        let d = ler_iso("2026-03-10", Fuso::UTC).unwrap();
+    fn um_dia_acaba_antes_de_o_seguinte_comecar() {
+        let d = ler_iso("2026-03-10").unwrap();
         assert!(d.so_dia);
-        assert_eq!(Some(d.fim()), ms("2026-03-11"));
-        let h = ler_iso("2026-03-10T00:00", Fuso::UTC).unwrap();
+        assert_eq!(Some(d.fim(Fuso::UTC) + 1), ms("2026-03-11"));
+        let h = ler_iso("2026-03-10T00:00").unwrap();
         assert!(!h.so_dia);
-        assert_eq!(h.fim(), h.ms + 1);
+        assert_eq!(h.fim(Fuso::UTC), h.inicio(Fuso::UTC));
     }
 
     /// A hora local 23:30 de 17/02/2018 aconteceu duas vezes em São Paulo: antes

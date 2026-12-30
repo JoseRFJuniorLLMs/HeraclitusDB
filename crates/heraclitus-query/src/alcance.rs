@@ -51,6 +51,17 @@ impl ComAlcance<'_> {
 }
 
 impl QueryBackend for ComAlcance<'_> {
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        self.be.fuso()
+    }
+    fn evidence(&self, lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        for lsn in lsns {
+            if self.read_lsn(*lsn)?.is_none() {
+                return Err(HeraclitusError::Query(format!("o LSN {lsn} não existe")));
+            }
+        }
+        self.be.evidence(lsns)
+    }
     fn scan(&self, as_of: Option<Lsn>) -> Result<Linhas, HeraclitusError> {
         self.be.scan(as_of).map(|l| self.filtrar(l))
     }
