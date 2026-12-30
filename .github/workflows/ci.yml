@@ -162,6 +162,8 @@ jobs:
               "crates/heraclitus-compliance/src/signer.rs": "SoftKeySigner",
               "crates/heraclitus-compliance/src/tsa.rs": "LocalTsa",
               "crates/heraclitus-compliance/src/test_pki.rs": None,
+              # Certificados do teste de TLS: `tests/` não entra em binário nenhum.
+              "crates/heraclitus-client/tests/rede_cifrada.rs": None,
           }
           curve = re.compile(r"\b(p256|p384|p521|k256|elliptic_curve|ecdsa)\b")
           private = re.compile(r"\b(SigningKey|SecretKey|NonZeroScalar|ecdh)\b")
