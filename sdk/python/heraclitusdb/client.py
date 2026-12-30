@@ -18,6 +18,7 @@ Exemplo:
 
 import json
 import os
+import re
 
 import grpc
 
@@ -26,7 +27,29 @@ from . import heraclitus_pb2_grpc as rpc
 
 
 class HeraclitusError(RuntimeError):
-    """Erro de comunicação/execução com o HeraclitusDB."""
+    """Erro de comunicação/execução com o HeraclitusDB.
+
+    `code` é o nome do estado gRPC ("UNAVAILABLE", "ALREADY_EXISTS", ...), ou None
+    se o erro não veio do servidor. `retryable` diz se repetir o MESMO pedido faz
+    sentido; num `append`, só é seguro com `idempotency_key`.
+    """
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
+    @property
+    def retryable(self):
+        return self.code in ("UNAVAILABLE", "DEADLINE_EXCEEDED", "RESOURCE_EXHAUSTED", "ABORTED")
+
+
+def _erro(operacao, e):
+    code = getattr(e, "code", None)
+    code = code() if callable(code) else code
+    nome = getattr(code, "name", None)
+    detalhe = e.details() if callable(getattr(e, "details", None)) else str(e)
+    prefixo = f" [{nome}]" if nome else ""
+    return HeraclitusError(f"{operacao} falhou{prefixo}: {detalhe}", code=nome)
 
 
 def _loads(text):
@@ -142,19 +165,19 @@ class Client:
                 }
             return response.lsn
         except grpc.RpcError as e:
-            raise HeraclitusError(f"Append falhou: {e.details()}") from e
+            raise _erro("Append", e) from e
 
     # ── leitura ──────────────────────────────────────────────────────────
     def query(self, gql, *, as_of=None):
         """Executa GQL/Cypher. `as_of=<lsn>` reconstrói o estado naquele ponto do passado."""
-        if as_of is not None and "AS OF" not in gql.upper():
+        if as_of is not None:
             gql = self._inject_as_of(gql, as_of)
         try:
             resp = self._stub.Query(
                 pb.QueryRequest(gql=gql), metadata=self._md, timeout=self.timeout
             )
         except grpc.RpcError as e:
-            raise HeraclitusError(f"Query falhou: {e.details()}") from e
+            raise _erro("Query", e) from e
         return _loads(resp.json)
 
     def query_df(self, gql, *, as_of=None):
@@ -181,7 +204,7 @@ class Client:
                 timeout=self.timeout,
             )
         except grpc.RpcError as e:
-            raise HeraclitusError(f"Recall falhou: {e.details()}") from e
+            raise _erro("Recall", e) from e
         return _loads(resp.json)
 
     def subscribe(self, from_lsn=0, *, timeout=None):
@@ -192,13 +215,16 @@ class Client:
             ):
                 yield {"lsn": ev.lsn, "episode": _loads(ev.episode_json)}
         except grpc.RpcError as e:
-            raise HeraclitusError(f"Subscribe falhou: {e.details()}") from e
+            raise _erro("Subscribe", e) from e
 
     def head(self):
         """LSN da cabeça do log (último evento)."""
-        return self._stub.Snapshot(
-            pb.SnapshotRequest(), metadata=self._md, timeout=self.timeout
-        ).lsn
+        try:
+            return self._stub.Snapshot(
+                pb.SnapshotRequest(), metadata=self._md, timeout=self.timeout
+            ).lsn
+        except grpc.RpcError as e:
+            raise _erro("Snapshot", e) from e
 
     # ── admin / integridade ──────────────────────────────────────────────
     def admin(self, op, arg=""):
@@ -208,7 +234,7 @@ class Client:
             )
             return {"ok": resp.ok, "message": resp.message}
         except grpc.RpcError as e:
-            raise HeraclitusError(f"Admin falhou: {e.details()}") from e
+            raise _erro("Admin", e) from e
 
     def shred(self, agent_id):
         """Crypto-shredding (§3.10): destrói a chave do agente -> o conteúdo
@@ -235,10 +261,15 @@ class Client:
     # ── helpers ──────────────────────────────────────────────────────────
     @staticmethod
     def _inject_as_of(gql, lsn):
-        # injeta 'AS OF LSN <n>' antes do RETURN (sintaxe: MATCH ... AS OF LSN n RETURN ...)
-        idx = gql.upper().rfind("RETURN")
+        # Injeta 'AS OF LSN <n>' antes do RETURN (sintaxe: MATCH ... AS OF LSN n RETURN ...).
+        # Procura fora dos literais: um valor "sem retorno RETURN" ou "as of"
+        # dentro de aspas é dado, não sintaxe.
+        fora = re.sub(r'"[^"]*"', lambda m: "_" * len(m.group()), gql)
+        if re.search(r"\bAS\s+OF\b", fora, re.IGNORECASE):
+            return gql
         clause = f" AS OF LSN {int(lsn)} "
-        return (gql.rstrip() + clause) if idx == -1 else (gql[:idx] + clause + gql[idx:])
+        ret = re.search(r"\bRETURN\b", fora, re.IGNORECASE)
+        return gql.rstrip() + clause if ret is None else gql[: ret.start()] + clause + gql[ret.start() :]
 
     def close(self):
         self._channel.close()
