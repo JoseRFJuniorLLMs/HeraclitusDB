@@ -126,7 +126,7 @@ pub use doctor::{doctor_storage, DoctorFinding, DoctorSeverity, StorageDoctorRep
 pub(crate) use engine::bytes_canonicos;
 pub use engine::{
     persisted_record_hash, Abertura, GcRunOptions, HrkiBuildOutcome, LakehousePending,
-    PackedGenerationSource, Provado, RegistoPersistido, V6Log, V6MetricsSnapshot,
+    PackedGenerationSource, Passagem, Provado, RegistoPersistido, V6Log, V6MetricsSnapshot,
 };
 pub use error::V6Result;
 pub use footer::FooterV6;

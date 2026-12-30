@@ -193,6 +193,8 @@ const AUDIT_KINDS: &[&str] = &["AuditQuery", "AuditAdmin"];
 /// Um pedido recusado (ver [`crate::recusas`]). Fora de `AUDIT_KINDS`: não houve
 /// acesso, e o relatório do titular lista acessos.
 pub const AUDIT_DENIED_KIND: &str = "AuditDenied";
+/// Uma falha que o vigia encontrou no disco (ver [`crate::vigia`]).
+pub const INTEGRITY_ALERT_KIND: &str = "IntegrityAlert";
 
 /// O mesmo contrato de `is_sentinel_reserved`, para a meta-auditoria.
 ///
@@ -215,12 +217,14 @@ fn is_audit_reserved(episode: &Episode) -> bool {
         || matches!(
             &episode.kind,
             EventKind::Custom(kind)
-                if AUDIT_KINDS.contains(&kind.as_str()) || kind == AUDIT_DENIED_KIND
+                if AUDIT_KINDS.contains(&kind.as_str())
+                    || kind == AUDIT_DENIED_KIND
+                    || kind == INTEGRITY_ALERT_KIND
         )
 }
 
 const AUDIT_RESERVADO: &str =
-    "os kinds AuditQuery/AuditAdmin/AuditDenied e o agente heraclitus-audit são reservados à meta-auditoria";
+    "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
@@ -426,6 +430,7 @@ pub struct Engine {
     /// Protocolo de administração confiável em duas fases (SPEC-0089).
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
+    vigia: crate::vigia::Vigia,
 }
 
 /// Módulo `graph`: o grafo temporal de relações e a resolução de entidades.
@@ -932,6 +937,7 @@ impl Engine {
             regulatory_cache: Arc::new(heraclitus_compliance::RegulatoryStateCache::default()),
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
             limite_de_recusas: Default::default(),
+            vigia: Default::default(),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "tier")]
@@ -1215,6 +1221,27 @@ impl Engine {
         if let Err(erro) = self.append_internal(e) {
             self.limite_de_recusas.devolver(r, suprimidas);
             tracing::error!(%erro, operacao = %r.operacao, "recusa não registada no log");
+        }
+    }
+
+    pub fn vigia(&self) -> &crate::vigia::Vigia {
+        &self.vigia
+    }
+
+    /// Deixa na base o que o vigia encontrou. Num seguidor de um cluster não se
+    /// consegue: a falha é do disco dele, e fica no log do processo e nas métricas.
+    pub(crate) fn avisar_integridade(&self, de: Lsn, ate: Lsn, motivo: &str) {
+        let mut e = Episode::new(
+            "heraclitus-audit",
+            EventKind::Custom(INTEGRITY_ALERT_KIND.into()),
+            motivo.as_bytes().to_vec(),
+        );
+        e.attrs.insert("audit".into(), "integrity".into());
+        e.attrs.insert("ok".into(), "false".into());
+        e.attrs.insert("from_lsn".into(), de.to_string());
+        e.attrs.insert("to_lsn".into(), ate.to_string());
+        if let Err(erro) = self.append_internal(e) {
+            tracing::warn!(%erro, "a falha de integridade não ficou registada na base");
         }
     }
 
@@ -3445,6 +3472,7 @@ impl Engine {
             serde_json::json!(self.views.lock().unwrap().view_names()),
         );
         s.insert("storage_metrics".into(), self.storage_metrics());
+        s.insert("scrub".into(), serde_json::json!(self.vigia.resumo()));
         serde_json::Value::Object(s)
     }
 
@@ -3558,6 +3586,7 @@ impl Engine {
             log.hlc_skew_ms(),
             u8::from(log.degradado().is_some()),
         );
+        texto.push_str(&self.vigia.prometheus());
         if let Some(memoria) = self.memoria_dos_indices() {
             texto.push_str(&memoria.prometheus());
         }

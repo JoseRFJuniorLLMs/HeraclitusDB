@@ -72,6 +72,10 @@ v6_packing_interval_secs = 30
 # Idade máxima de um registo por selar: sem segmento selado não há prova.
 v6_seal_interval_secs = 3600
 v6_gc_interval_secs = 300
+# O vigia relê a base inteira a cada tantos segundos, a ritmo limitado, e avisa se
+# algum registo mudou no disco. Zero desliga.
+scrub_interval_secs = 86400
+scrub_records_per_sec = 20000
 
 # Checkpoint periódico das views. Limita a cauda que um arranque pós-crash tem
 # de replayar — sem isto só há checkpoint no arranque e no encerramento limpo.

@@ -24,6 +24,7 @@ pub mod rest;
 #[cfg(feature = "soc")]
 pub mod telemetry_probe;
 pub mod trusted_admin;
+pub mod vigia; // relê a base aos poucos e avisa se o disco mudou
 
 pub use embedded::Embedded;
 pub use engine::Engine;
@@ -615,6 +616,21 @@ async fn serve_inner(
     } else {
         None
     };
+
+    let ritmo = (config.scrub_interval_secs > 0).then(|| vigia::Ritmo {
+        intervalo: std::time::Duration::from_secs(config.scrub_interval_secs),
+        por_segundo: config.scrub_records_per_sec,
+    });
+    let ronda = vigia::lancar(&engine, ritmo);
+    if ritmo.is_some() && ronda.is_some() {
+        boot.ok_line(
+            "Vigia do disco",
+            &format!(
+                "uma volta à base a cada {}s, até {} registos/s",
+                config.scrub_interval_secs, config.scrub_records_per_sec
+            ),
+        );
+    }
 
     // SPEC-0050 Fase 2 — packing RAW→PACKED em background. A implementação
     // desloca compressão/fsync para `spawn_blocking` e só toma o mutex do
@@ -1351,6 +1367,7 @@ async fn serve_inner(
         }
     }
     rest_task.abort();
+    let _ = tokio::task::spawn_blocking(move || drop(ronda)).await;
     if let Some(t) = compliance_task {
         t.abort();
     }

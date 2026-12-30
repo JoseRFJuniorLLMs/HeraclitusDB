@@ -500,6 +500,11 @@ pub struct HeraclitusConfig {
     /// cedo e mais segmentos pequenos; um segmento sem registos nunca é
     /// criado. Ignorado no formato legado.
     pub v6_seal_interval_secs: u64,
+    /// De quanto em quanto tempo o vigia começa uma volta à base inteira, a
+    /// conferir cada registo com a árvore de histórico. `0` desliga.
+    pub scrub_interval_secs: u64,
+    /// O tecto de registos que o vigia relê por segundo.
+    pub scrub_records_per_sec: u64,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
     ///
     /// **Ligado por omissão (300 s), e a escolha merece justificação.** O
@@ -891,6 +896,8 @@ impl Default for HeraclitusConfig {
             v6_lakehouse_export_batch_rows: 8_192,
             v6_packing_interval_secs: 30,
             v6_seal_interval_secs: 3_600,
+            scrub_interval_secs: 86_400,
+            scrub_records_per_sec: 20_000,
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
             v6_hrki_interval_secs: 45,
@@ -1410,6 +1417,11 @@ impl HeraclitusConfig {
         env_num(
             "HERACLITUS_V6_SEAL_INTERVAL",
             &mut self.v6_seal_interval_secs,
+        )?;
+        env_num("HERACLITUS_SCRUB_INTERVAL", &mut self.scrub_interval_secs)?;
+        env_num(
+            "HERACLITUS_SCRUB_RECORDS_PER_SEC",
+            &mut self.scrub_records_per_sec,
         )?;
         env_num("HERACLITUS_V6_GC_INTERVAL", &mut self.v6_gc_interval_secs)?;
         env_num(

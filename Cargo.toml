@@ -25,6 +25,7 @@ members = [
     "crates/heraclitus-server",
     "crates/heraclitus-cli",
     "crates/heraclitus-client",
+    "crates/heraclitus-auditor",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
     "tools/heraclitus-qualifier",

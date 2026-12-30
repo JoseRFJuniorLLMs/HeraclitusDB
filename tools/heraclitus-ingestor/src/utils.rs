@@ -172,6 +172,10 @@ async fn enviar_com_retry(
             attrs: opts.attrs.clone(),
             parents: opts.parents.clone(),
             idempotency_key: opts.idempotency_key.clone(),
+            receipt: opts.receipt,
+            expect: opts.expect.clone(),
+            valid_from: opts.valid_from.clone(),
+            valid_to: opts.valid_to.clone(),
         };
         match cli.append(agente, content, o).await {
             Ok(lsn) => return Ok(lsn),

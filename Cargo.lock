@@ -3318,6 +3318,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-auditor"
+version = "3.1.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "heraclitus-btree"
 version = "3.1.0"
 dependencies = [

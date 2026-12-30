@@ -55,7 +55,7 @@ use super::verify::{verify_segment as verify_segment_file, IntegrityLevel, Verif
 
 mod historico;
 pub(crate) use historico::bytes_canonicos;
-pub use historico::{Abertura, Provado, RegistoPersistido};
+pub use historico::{Abertura, Passagem, Provado, RegistoPersistido};
 
 const SEGMENTS_DIR: &str = "segments";
 const MANIFESTS_DIR: &str = "manifests";

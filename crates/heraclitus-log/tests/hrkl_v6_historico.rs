@@ -2,7 +2,7 @@
 
 use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusError};
 use heraclitus_crypto::{assinatura::ChaveDeEstado, KeyStore};
-use heraclitus_log::v6::{EstadoDaArvore, V6Log};
+use heraclitus_log::v6::{EstadoDaArvore, Passagem, V6Log};
 use heraclitus_log::{posicao_no_lote, COMPROMISSO_ATTR, LOTE_ATTR};
 use heraclitus_proof::{arvore, registo, Estado};
 use std::sync::Arc;
@@ -224,8 +224,13 @@ fn registo_trocado_no_disco_nao_se_prova() {
     let dir = tempfile::tempdir().unwrap();
     let log = abrir(dir.path(), 1 << 20, false, FsyncPolicy::Always);
     (0..4).for_each(|i| drop(log.append(ev(i)).unwrap()));
-    assert_eq!(log.conferir_com_a_arvore(0, 99, 99).unwrap(), (4, None));
     let e = log.estado_duravel().unwrap();
+    let mut p = Passagem::nova(e.base);
+    assert_eq!(log.conferir_com_a_arvore(&mut p, 3).unwrap(), 3);
+    assert_eq!(log.conferir_com_a_arvore(&mut p, 99).unwrap(), 1);
+    assert_eq!(log.conferir_com_a_arvore(&mut p, 99).unwrap(), 0);
+    assert!(p.trocados().is_empty());
+    assert_eq!(p.raiz(), Some(e.raiz));
     assert!(matches!(
         log.provar(&[4], &e),
         Err(HeraclitusError::Query(_))

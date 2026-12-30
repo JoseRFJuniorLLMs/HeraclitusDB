@@ -87,6 +87,54 @@ fn guardar(state: &Mutex<V6State>, arvore: &Mutex<Arvore>) -> Result<(), Heracli
     checkpoint.map_or(Ok(()), |c| c.gravar())
 }
 
+/// Uma volta à base com [`V6Log::conferir_com_a_arvore`].
+#[derive(Debug)]
+pub struct Passagem {
+    proximo: Lsn,
+    picos: crate::v6::arvore::Picos,
+    trocados: Vec<Lsn>,
+    /// Sem saltos nem registos trocados, a raiz do que se leu é a da árvore.
+    inteira: bool,
+    nos_estragados: bool,
+}
+
+impl Passagem {
+    pub fn nova(base: Lsn) -> Self {
+        Self {
+            proximo: base,
+            picos: Default::default(),
+            trocados: Vec::new(),
+            inteira: true,
+            nos_estragados: false,
+        }
+    }
+
+    pub fn proximo(&self) -> Lsn {
+        self.proximo
+    }
+
+    /// Passa por cima de registos que não se conseguem ler.
+    pub fn saltar(&mut self, n: u64) {
+        self.proximo += n;
+        self.inteira = false;
+    }
+
+    /// Os registos que não conferiam, desde a última vez que se perguntou.
+    pub fn trocados(&mut self) -> Vec<Lsn> {
+        std::mem::take(&mut self.trocados)
+    }
+
+    /// A raiz refeita a partir do que se leu, se se leu tudo.
+    pub fn raiz(&self) -> Option<Hash> {
+        self.inteira.then(|| self.picos.raiz())
+    }
+
+    /// Os registos conferem, mas nós da árvore por cima deles não.
+    pub fn nos_estragados(&self) -> bool {
+        self.nos_estragados
+    }
+}
+
 impl V6Log {
     fn arvore(&self) -> Result<std::sync::MutexGuard<'_, Arvore>, HeraclitusError> {
         self.arvore
@@ -174,23 +222,41 @@ impl V6Log {
             .collect()
     }
 
-    /// Compara com a árvore os registos de `[de, ate)`; devolve o primeiro que
-    /// não confere. É a conferência do vigia.
+    /// Relê até `max` registos a seguir aos que `p` já leu e compara-os com a
+    /// árvore. Devolve quantos leu. É a conferência do vigia.
     pub fn conferir_com_a_arvore(
         &self,
-        de: Lsn,
-        ate: Lsn,
+        p: &mut Passagem,
         max: usize,
-    ) -> Result<(usize, Option<Lsn>), HeraclitusError> {
-        let ate = ate.min(self.arvore()?.proximo_lsn());
-        let (hashes, _) = self.varrer(de, ate, max, |lsn, hlc, p| persisted_hasher(lsn, hlc, p))?;
+    ) -> Result<usize, HeraclitusError> {
+        let ate = self.arvore()?.proximo_lsn();
+        let (hashes, _) = self.varrer(p.proximo, ate, max, |lsn, hlc, p| {
+            persisted_hasher(lsn, hlc, p)
+        })?;
         let arvore = self.arvore()?;
         for (lsn, hash) in &hashes {
-            if !arvore.confere(*lsn, hash)? {
-                return Ok((hashes.len(), Some(*lsn)));
+            let folha = arvore.confere(*lsn, hash)?;
+            if !folha {
+                p.trocados.push(*lsn);
             }
+            p.inteira &= folha;
+            if p.inteira {
+                p.nos_estragados |= !arvore.conferir_nos(&mut p.picos, hash)?;
+            }
+            p.proximo = lsn + 1;
         }
-        Ok((hashes.len(), None))
+        Ok(hashes.len())
+    }
+
+    /// O primeiro LSN a seguir ao segmento que tem `lsn`.
+    pub fn fim_do_segmento(&self, lsn: Lsn) -> Result<Lsn, HeraclitusError> {
+        let state = self.lock_state()?;
+        let segmento = state.manifest.segments_for_lsn_range(lsn, lsn);
+        let fim = segmento
+            .into_iter()
+            .map(|d| d.first_lsn.saturating_add(d.record_count))
+            .find(|fim| *fim > lsn);
+        Ok(fim.unwrap_or(state.next_lsn))
     }
 
     /// O registo `lsn` nos bytes canónicos em que foi gravado.

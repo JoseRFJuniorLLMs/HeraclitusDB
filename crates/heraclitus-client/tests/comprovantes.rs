@@ -3,17 +3,12 @@
 
 mod comum;
 
-use comum::{cred, Servidor};
+use comum::{chave, cred, refazer, Servidor};
 use heraclitus_client::{AppendOptions, Expect};
 use heraclitus_core::{AccessRole, AccessScope, FsyncPolicy, HeraclitusConfig};
 use heraclitus_proof::{avancar, conferir, ChavePublica, Conteudo, Erro};
 use std::path::Path;
 use tonic::Code;
-
-fn chave(dir: &Path) -> ChavePublica {
-    ChavePublica::ler(&std::fs::read_to_string(dir.join("data/signing/state.pub")).unwrap())
-        .unwrap()
-}
 
 fn doc(id: &str, ultimo: Option<Option<u64>>) -> AppendOptions {
     AppendOptions {
@@ -147,39 +142,6 @@ async fn quem_guarda_o_estado_percebe_se_o_historico_mudou() {
 
 fn heraclitus_crypto_trocar(dir: &Path, nome: &str) -> (String, String) {
     heraclitus_crypto::assinatura::ChaveDeEstado::trocar(dir, nome, "2026-01-01T00:00:00Z").unwrap()
-}
-
-/// Troca os registos todos mantendo o identificador da base: guarda o catálogo e
-/// substitui o resto por um log novo com esse identificador.
-fn refazer(log: &Path, n: u32) {
-    use heraclitus_log::v6::V6Log;
-    let ns = V6Log::open(log, 1 << 20, FsyncPolicy::Always)
-        .unwrap()
-        .manifest()
-        .storage_namespace_id;
-    std::fs::remove_dir_all(log).unwrap();
-    std::fs::create_dir_all(log.join("segments")).unwrap();
-    heraclitus_log::v6::RawSegmentWriter::create(
-        &log.join("segments/00000000000000000000.active.hrkl"),
-        heraclitus_log::v6::SegmentInit {
-            segment_id: 0,
-            created_hlc: 1,
-            first_lsn: 0,
-            writer_epoch: 1,
-            storage_namespace_id: ns,
-        },
-    )
-    .unwrap();
-    let novo = V6Log::open(log, 1 << 20, FsyncPolicy::Always).unwrap();
-    assert_eq!(novo.manifest().storage_namespace_id, ns);
-    for i in 0..n {
-        novo.append(heraclitus_core::Episode::new(
-            "a",
-            heraclitus_core::EventKind::Observation,
-            format!("falso {i}").into_bytes(),
-        ))
-        .unwrap();
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

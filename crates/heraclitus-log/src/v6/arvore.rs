@@ -449,6 +449,54 @@ impl Arvore {
             _ => false,
         })
     }
+
+    /// Junta uma folha relida do log a `picos` e diz se os nós que ela fecha são
+    /// os que estão no ficheiro.
+    pub fn conferir_nos(&self, picos: &mut Picos, record_hash: &Hash) -> V6Result<bool> {
+        self.sa()?;
+        let mut iguais = true;
+        picos.acrescentar(record_hash, |l, k, h| {
+            iguais &= self.ler(l, k)? == *h;
+            Ok(())
+        })?;
+        Ok(iguais)
+    }
+}
+
+/// A raiz de uma sequência de folhas que se vão lendo, sem guardar os nós.
+#[derive(Debug, Default)]
+pub struct Picos {
+    n: u64,
+    picos: Vec<Hash>,
+}
+
+impl Picos {
+    /// `no_fechado` recebe `(nível, índice, hash)` de cada nó que a folha fecha.
+    fn acrescentar(
+        &mut self,
+        record_hash: &Hash,
+        mut no_fechado: impl FnMut(u32, u64, &Hash) -> V6Result<()>,
+    ) -> V6Result<()> {
+        let mut h = folha(record_hash);
+        for l in 1..=self.n.trailing_ones() {
+            if let Some(esquerda) = self.picos.pop() {
+                h = no(&esquerda, &h);
+                no_fechado(l, self.n >> l, &h)?;
+            }
+        }
+        self.picos.push(h);
+        self.n += 1;
+        Ok(())
+    }
+
+    pub fn raiz(&self) -> Hash {
+        let juntar = |direita: Hash, esquerda: &Hash| no(esquerda, &direita);
+        let mut v = self.picos.iter().rev();
+        match v.next() {
+            Some(ultimo) => v.fold(*ultimo, juntar),
+            None => raiz_vazia(),
+        }
+    }
 }
 
 /// Um checkpoint preparado, por gravar.

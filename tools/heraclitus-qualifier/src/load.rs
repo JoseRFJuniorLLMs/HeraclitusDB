@@ -276,8 +276,8 @@ pub(crate) async fn execute_operation(
                             (((key >> 8) % 20) as f32) / 100.0,
                         ],
                         attrs,
-                        parents: Vec::new(),
                         idempotency_key: format!("qualifier-{seed}-{sequence}"),
+                        ..Default::default()
                     },
                 )
                 .await

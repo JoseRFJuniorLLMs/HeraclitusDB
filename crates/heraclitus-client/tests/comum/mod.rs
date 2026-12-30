@@ -2,7 +2,10 @@
 #![allow(dead_code)]
 
 use heraclitus_client::Client;
-use heraclitus_core::{AccessCredential, AccessRole, AccessScope, HeraclitusConfig};
+use heraclitus_core::{
+    AccessCredential, AccessRole, AccessScope, Episode, EventKind, FsyncPolicy, HeraclitusConfig,
+};
+use heraclitus_proof::ChavePublica;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -73,5 +76,43 @@ impl Servidor {
     pub async fn parar(mut self) {
         let _ = self.fim.take().unwrap().send(());
         self.tarefa.await.unwrap();
+    }
+}
+
+pub fn chave(dir: &Path) -> ChavePublica {
+    ChavePublica::ler(&std::fs::read_to_string(dir.join("data/signing/state.pub")).unwrap())
+        .unwrap()
+}
+
+/// Troca os registos todos mantendo o identificador da base: guarda o catálogo e
+/// substitui o resto por um log novo com esse identificador.
+pub fn refazer(log: &Path, n: u32) {
+    use heraclitus_log::v6::V6Log;
+    let ns = V6Log::open(log, 1 << 20, FsyncPolicy::Always)
+        .unwrap()
+        .manifest()
+        .storage_namespace_id;
+    std::fs::remove_dir_all(log).unwrap();
+    std::fs::create_dir_all(log.join("segments")).unwrap();
+    heraclitus_log::v6::RawSegmentWriter::create(
+        &log.join("segments/00000000000000000000.active.hrkl"),
+        heraclitus_log::v6::SegmentInit {
+            segment_id: 0,
+            created_hlc: 1,
+            first_lsn: 0,
+            writer_epoch: 1,
+            storage_namespace_id: ns,
+        },
+    )
+    .unwrap();
+    let novo = V6Log::open(log, 1 << 20, FsyncPolicy::Always).unwrap();
+    assert_eq!(novo.manifest().storage_namespace_id, ns);
+    for i in 0..n {
+        novo.append(heraclitus_core::Episode::new(
+            "a",
+            heraclitus_core::EventKind::Observation,
+            format!("falso {i}").into_bytes(),
+        ))
+        .unwrap();
     }
 }

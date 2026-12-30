@@ -1,0 +1,394 @@
+//! O vigia: relê a base aos poucos e avisa se o disco mudou.
+//!
+//! Uma avaria num registo antigo só se descobria no dia em que alguém o pedisse.
+//! O vigia percorre a base inteira a ritmo limitado, confere cada registo com a
+//! árvore de histórico, e no fim de cada passagem refaz a raiz a partir do que
+//! leu. Uma falha vai para o log do processo, para as métricas e, uma vez, para a
+//! própria base.
+//!
+//! Lê pelo sistema de ficheiros: um bloco que o sistema operativo ainda tenha em
+//! memória só é lido do disco quando sair de lá.
+
+use crate::engine::Engine;
+use heraclitus_core::{Lsn, StorageFormat};
+use heraclitus_log::v6::{Passagem, V6Log};
+use serde::Serialize;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Registos por leitura. Um segmento por empacotar lê-se desde o início de cada
+/// vez, por isso pedaços pequenos sairiam caros.
+const PEDACO: usize = 10_000;
+/// Quantas falhas diferentes se gravam na base por arranque.
+const MAX_GRAVADAS: usize = 100;
+
+/// O que o vigia viu desde o arranque.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Resumo {
+    pub enabled: bool,
+    /// Passagens completas pela base.
+    pub passes: u64,
+    /// Registos relidos.
+    pub records: u64,
+    /// Até onde vai a passagem em curso.
+    pub position: Lsn,
+    /// Falhas diferentes encontradas. Tem de ser zero.
+    pub failures: u64,
+    pub last_failure: Option<String>,
+    /// Fim da última passagem, em milissegundos desde 1970.
+    pub last_pass_ms: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct Vigia {
+    resumo: Mutex<Resumo>,
+    vistas: Mutex<std::collections::BTreeSet<(Lsn, Lsn)>>,
+}
+
+/// Enquanto viver, o vigia corre; ao cair, pára.
+pub struct Ronda {
+    parar: Option<Sender<()>>,
+    fio: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Ronda {
+    fn drop(&mut self) {
+        self.parar.take();
+        if let Some(f) = self.fio.take() {
+            let _ = f.join();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Ritmo {
+    pub intervalo: Duration,
+    pub por_segundo: u64,
+}
+
+impl Vigia {
+    pub fn resumo(&self) -> Resumo {
+        self.resumo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn mudar(&self, f: impl FnOnce(&mut Resumo)) {
+        f(&mut self.resumo.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    pub fn prometheus(&self) -> String {
+        let r = self.resumo();
+        format!(
+            "heraclitus_scrub_passes_total {}\n\
+             heraclitus_scrub_records_total {}\n\
+             heraclitus_scrub_failures {}\n\
+             heraclitus_scrub_last_pass_timestamp_seconds {}\n",
+            r.passes,
+            r.records,
+            r.failures,
+            r.last_pass_ms.unwrap_or(0) / 1000,
+        )
+    }
+
+    /// Uma falha em `[de, ate)`. Repete-se no log do processo a cada passagem; na
+    /// base grava-se uma vez.
+    fn falha(&self, engine: &Engine, de: Lsn, ate: Lsn, motivo: &str) {
+        tracing::error!(
+            from = de,
+            to = ate,
+            motivo,
+            "o vigia encontrou uma falha de integridade"
+        );
+        let nova = {
+            let mut v = self.vistas.lock().unwrap_or_else(|e| e.into_inner());
+            v.len() < MAX_GRAVADAS && v.insert((de, ate))
+        };
+        self.mudar(|r| {
+            r.failures += u64::from(nova);
+            r.last_failure = Some(format!("[{de}, {ate}): {motivo}"));
+        });
+        if nova {
+            engine.avisar_integridade(de, ate, motivo);
+        }
+    }
+}
+
+/// Lança o fio do vigia. Com `ritmo` vazio só acaba de construir a árvore de uma
+/// base que ainda não a tinha.
+pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
+    if engine.log.format() != StorageFormat::V6 {
+        return None;
+    }
+    let log = engine.log.v6_arc()?;
+    engine.vigia().mudar(|r| r.enabled = ritmo.is_some());
+    let engine = engine.clone();
+    let (parar, ordem) = std::sync::mpsc::channel();
+    let fio = std::thread::Builder::new()
+        .name("heraclitus-scrub".into())
+        .spawn(move || {
+            if !construir_arvore(&log, &ordem) {
+                return;
+            }
+            let Some(ritmo) = ritmo else { return };
+            loop {
+                let inicio = Instant::now();
+                if !passagem(&engine, &log, ritmo, &ordem)
+                    || !esperar(&ordem, ritmo.intervalo.saturating_sub(inicio.elapsed()))
+                {
+                    return;
+                }
+            }
+        })
+        .map_err(|e| tracing::error!(error = %e, "o vigia não arrancou"))
+        .ok()?;
+    Some(Ronda {
+        parar: Some(parar),
+        fio: Some(fio),
+    })
+}
+
+/// `false`: mandaram parar.
+fn esperar(ordem: &Receiver<()>, quanto: Duration) -> bool {
+    ordem.recv_timeout(quanto) == Err(RecvTimeoutError::Timeout)
+}
+
+fn construir_arvore(log: &V6Log, ordem: &Receiver<()>) -> bool {
+    let mut antes = u64::MAX;
+    loop {
+        match log.adiantar_arvore(50_000) {
+            Ok(0) => return true,
+            Ok(falta) if falta < antes => {
+                if antes == u64::MAX || antes / 1_000_000 != falta / 1_000_000 {
+                    tracing::info!(falta, "a construir a árvore de histórico");
+                }
+                antes = falta;
+            }
+            // Não avança: está avariada, e quem pedir uma prova lê o porquê.
+            Ok(falta) => {
+                tracing::error!(falta, "a árvore de histórico não avança");
+                return true;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "não foi possível construir a árvore de histórico");
+                return true;
+            }
+        }
+        if !esperar(ordem, Duration::from_millis(20)) {
+            return false;
+        }
+    }
+}
+
+/// Uma volta à base. `false`: mandaram parar.
+fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) -> bool {
+    let vigia = engine.vigia();
+    let estado = match log.estado_duravel() {
+        Ok(e) => e,
+        Err(e) => {
+            // Uma árvore que não responde é, ela mesma, o que há a dizer.
+            vigia.falha(engine, 0, 0, &e.to_string());
+            return true;
+        }
+    };
+    let fim = estado.base + estado.tamanho;
+    let mut p = Passagem::nova(estado.base);
+    let mut pedaco = PEDACO;
+    while p.proximo() < fim {
+        let (de, inicio) = (p.proximo(), Instant::now());
+        let max = pedaco.min((fim - de) as usize);
+        let lidos = match log.conferir_com_a_arvore(&mut p, max) {
+            Ok(0) => {
+                vigia.falha(engine, de, fim, "faltam registos no disco");
+                break;
+            }
+            Ok(n) => n,
+            // Parte o pedaço até chegar ao primeiro registo que não se lê.
+            Err(_) if max > 1 => {
+                pedaco = max / 2;
+                max
+            }
+            // Daí para a frente o segmento não se consegue seguir.
+            Err(e) => {
+                let ate = log.fim_do_segmento(de).unwrap_or(de + 1).min(fim);
+                vigia.falha(engine, de, ate, &e.to_string());
+                p.saltar(ate - de);
+                pedaco = PEDACO;
+                1
+            }
+        };
+        for lsn in p.trocados() {
+            vigia.falha(
+                engine,
+                lsn,
+                lsn + 1,
+                "o registo não confere com a árvore de histórico",
+            );
+        }
+        vigia.mudar(|r| {
+            r.records += lidos as u64;
+            r.position = p.proximo();
+        });
+        let devido = Duration::from_secs_f64(lidos as f64 / ritmo.por_segundo.max(1) as f64);
+        if !esperar(ordem, devido.saturating_sub(inicio.elapsed())) {
+            return false;
+        }
+    }
+    if p.nos_estragados() || p.raiz().is_some_and(|raiz| raiz != estado.raiz) {
+        vigia.falha(
+            engine,
+            estado.base,
+            fim,
+            "os registos estão certos, mas o ficheiro da árvore de histórico não",
+        );
+    }
+    vigia.mudar(|r| {
+        r.passes += 1;
+        r.last_pass_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_millis() as u64);
+    });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heraclitus_core::{Episode, EventKind, HeraclitusConfig};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+
+    const DEPRESSA: Ritmo = Ritmo {
+        intervalo: Duration::from_secs(3600),
+        por_segundo: u64::MAX,
+    };
+
+    fn abrir(dir: &Path) -> Arc<Engine> {
+        let cfg = HeraclitusConfig {
+            data_dir: dir.into(),
+            ..Default::default()
+        };
+        Arc::new(Engine::open(&cfg).unwrap())
+    }
+
+    fn encher(engine: &Engine, n: usize) {
+        for i in 0..n {
+            let texto = format!("conteúdo fictício número {i}");
+            let e = Episode::new("a", EventKind::Observation, texto.into_bytes());
+            engine.append(e).unwrap();
+        }
+    }
+
+    fn uma_volta(engine: &Engine) {
+        let (_vivo, ordem) = std::sync::mpsc::channel();
+        assert!(passagem(
+            engine,
+            &engine.log.v6_arc().unwrap(),
+            DEPRESSA,
+            &ordem
+        ));
+    }
+
+    fn trocar(ficheiro: &Path, onde: impl Fn(&[u8]) -> usize) {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(ficheiro)
+            .unwrap();
+        let mut b = Vec::new();
+        f.read_to_end(&mut b).unwrap();
+        let i = onde(&b);
+        f.seek(SeekFrom::Start(i as u64)).unwrap();
+        f.write_all(&[b[i] ^ 1]).unwrap();
+    }
+
+    fn avisos(engine: &Engine) -> usize {
+        let v = engine.log.scan(0, engine.log.head()).unwrap_or_default();
+        let e_aviso = |k: &EventKind| matches!(k, EventKind::Custom(k) if k == "IntegrityAlert");
+        v.iter().filter(|(_, e)| e_aviso(&e.kind)).count()
+    }
+
+    #[test]
+    fn base_sa_da_a_volta_sem_avisos() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        uma_volta(&engine);
+        encher(&engine, 25);
+        uma_volta(&engine);
+        let r = engine.vigia().resumo();
+        assert_eq!((r.passes, r.records, r.failures), (2, 25, 0), "{r:?}");
+        assert_eq!(r.position, 25);
+        assert_eq!(avisos(&engine), 0);
+    }
+
+    #[test]
+    fn um_byte_trocado_no_disco_e_descoberto() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        encher(&engine, 25);
+        let log = engine.log.v6_arc().unwrap();
+        log.selar_se_mais_antigo(Duration::ZERO).unwrap().unwrap();
+        let alvo = "número 13".as_bytes();
+        let segmento = std::fs::read_dir(dir.path().join("log"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .chain(
+                std::fs::read_dir(dir.path().join("log/segments"))
+                    .into_iter()
+                    .flatten()
+                    .map(|e| e.unwrap().path()),
+            )
+            .find(|p| p.is_file() && std::fs::read(p).unwrap().windows(10).any(|w| w == alvo))
+            .expect("o segmento");
+        trocar(&segmento, |b| {
+            b.windows(10).position(|w| w == alvo).unwrap() + 9
+        });
+        uma_volta(&engine);
+        uma_volta(&engine);
+        let r = engine.vigia().resumo();
+        assert_eq!(r.failures, 1, "{r:?}");
+        // Diz onde começa, e o que vem depois do segmento continua conferido.
+        assert!(r.last_failure.unwrap().starts_with("[13, 25)"));
+        assert_eq!(r.position, 26);
+        let ultimo = engine.log.read(25).unwrap().unwrap();
+        assert!(matches!(ultimo.1.kind, EventKind::Custom(k) if k == "IntegrityAlert"));
+        assert_eq!(engine.log.head(), 26, "um aviso só, e não um por volta");
+        assert!(engine
+            .prometheus_metrics()
+            .unwrap()
+            .contains("heraclitus_scrub_failures 1"));
+    }
+
+    #[test]
+    fn a_arvore_estragada_tambem_e_descoberta() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        encher(&engine, 25);
+        drop(engine);
+        let engine = abrir(dir.path());
+        // Depois do cabeçalho vêm as folhas 0 e 1, e o nó por cima delas.
+        trocar(&dir.path().join("log/tree.hrkt"), |_| 64 + 2 * 32);
+        uma_volta(&engine);
+        let r = engine.vigia().resumo();
+        assert_eq!(r.failures, 1);
+        assert!(r.last_failure.unwrap().contains("o ficheiro da árvore"));
+    }
+
+    #[test]
+    fn o_fio_corre_e_para_quando_o_largam() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        encher(&engine, 5);
+        let ronda = lancar(&engine, Some(DEPRESSA)).unwrap();
+        let ate = Instant::now() + Duration::from_secs(10);
+        while engine.vigia().resumo().passes == 0 && Instant::now() < ate {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(engine.vigia().resumo().passes, 1);
+        drop(ronda);
+        assert_eq!(Arc::strong_count(&engine), 1);
+    }
+}

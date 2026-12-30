@@ -184,8 +184,8 @@ async fn appender(
                     kind: "authentication".to_owned(),
                     hyp: vec![0.1, 0.1],
                     attrs,
-                    parents: Vec::new(),
                     idempotency_key: format!("crash-{seed}-{cycle}-{worker}-{sequence}"),
+                    ..Default::default()
                 },
             )
             .await

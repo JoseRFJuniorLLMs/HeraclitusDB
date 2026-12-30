@@ -112,10 +112,9 @@ fn opts(
     heraclitus_client::AppendOptions {
         session_id: session,
         kind: kind.to_string(),
-        hyp: vec![],
         attrs,
-        parents: vec![],
         idempotency_key: idem,
+        ..Default::default()
     }
 }
 
