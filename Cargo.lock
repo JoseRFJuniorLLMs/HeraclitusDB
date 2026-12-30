@@ -3345,6 +3345,7 @@ version = "3.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "heraclitus-cli",
  "heraclitus-client",
  "heraclitus-core",
  "heraclitus-log",

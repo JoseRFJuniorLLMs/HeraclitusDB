@@ -264,3 +264,32 @@ async fn a_vigiar_avisa_do_silencio_uma_vez_e_de_quando_volta() {
     assert_eq!(receber().await, "recovered");
     s.parar().await;
 }
+
+/// Trocar a chave com o comando não incomoda quem já confiava na antiga.
+#[tokio::test(flavor = "multi_thread")]
+async fn segue_a_troca_de_chave() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let s = Servidor::em(dir, config()).await;
+    guardar_chave(dir);
+    gravar(&s, 3).await;
+    assert_eq!(correr(dir, &s.addr, &["check"]).await.0, 0);
+    let dados = dir.join("data");
+    let trocar = || heraclitus_cli::trocar_chave_de_estado(&dados, None);
+    assert!(trocar().unwrap_err().contains("já está aberto"));
+    s.parar().await;
+    let antiga = heraclitus_cli::chave_de_estado(&dados, None).unwrap();
+    let texto = trocar().unwrap();
+    let nova = heraclitus_cli::chave_de_estado(&dados, None).unwrap();
+    assert!(texto.contains(&nova) && antiga != nova);
+    trocar().unwrap();
+    let s = Servidor::em(dir, config()).await;
+    gravar(&s, 1).await;
+    let (c, t) = correr(dir, &s.addr, &["check"]).await;
+    assert_eq!(c, 0, "{t}");
+    assert!(t.contains("agora são 4"), "{t}");
+    // Quem começa agora com a chave antiga também a segue.
+    let (c, t) = correr(dir, &s.addr, &["check", "--state", "novo.json"]).await;
+    assert_eq!(c, 0, "{t}");
+    s.parar().await;
+}

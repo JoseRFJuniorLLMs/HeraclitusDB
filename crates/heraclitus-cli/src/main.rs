@@ -80,6 +80,11 @@ enum Cmd {
         #[command(subcommand)]
         command: BackupCmd,
     },
+    /// The key that signs the state of the database.
+    Signing {
+        #[command(subcommand)]
+        command: SigningCmd,
+    },
     /// Storage diagnostics that never repair or mutate the inspected database.
     Storage {
         #[command(subcommand)]
@@ -405,6 +410,24 @@ enum BackupCmd {
 }
 
 #[derive(Subcommand)]
+enum SigningCmd {
+    /// Print the public key, to hand to auditors and clients by another channel.
+    Show {
+        data_dir: PathBuf,
+        /// Where the key is, when `signing_dir` is configured.
+        #[arg(long)]
+        signing_dir: Option<PathBuf>,
+    },
+    /// Replace the key, with the server stopped. The change is signed by both
+    /// keys, so whoever trusts the old one follows it to the new one.
+    Rotate {
+        data_dir: PathBuf,
+        #[arg(long)]
+        signing_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum StorageCmd {
     /// Compare HRKM, physical generations and HRKI sidecars read-only.
     Doctor { dir: PathBuf },
@@ -599,6 +622,16 @@ fn main() {
             target,
             accept_loss,
         } => heraclitus_cli::recuperar_cauda(&target, accept_loss).map_err(|e| e.to_string()),
+        Cmd::Signing { command } => match command {
+            SigningCmd::Show {
+                data_dir,
+                signing_dir,
+            } => heraclitus_cli::chave_de_estado(&data_dir, signing_dir.as_deref()),
+            SigningCmd::Rotate {
+                data_dir,
+                signing_dir,
+            } => heraclitus_cli::trocar_chave_de_estado(&data_dir, signing_dir.as_deref()),
+        },
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,

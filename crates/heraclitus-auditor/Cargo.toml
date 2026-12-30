@@ -27,3 +27,4 @@ heraclitus-core = { workspace = true }
 tempfile = { workspace = true }
 heraclitus-log = { workspace = true }
 blake3 = { workspace = true }
+heraclitus-cli = { path = "../heraclitus-cli" }

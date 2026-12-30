@@ -275,6 +275,53 @@ pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::Heraclit
     ))
 }
 
+/// A chave pública com que a base assina o seu estado.
+pub fn chave_de_estado(
+    dados: &std::path::Path,
+    pasta: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let p = pasta
+        .map_or_else(|| dados.join("signing"), Into::into)
+        .join("state.pub");
+    std::fs::read_to_string(&p)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| {
+            format!(
+                "{}: {e}. O servidor cria a chave na primeira vez que arranca",
+                p.display()
+            )
+        })
+}
+
+/// Troca a chave de assinatura. O servidor tem de estar parado: guarda a chave em
+/// memória e continuaria a assinar com a antiga.
+pub fn trocar_chave_de_estado(
+    dados: &std::path::Path,
+    pasta: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let actual = chave_de_estado(dados, pasta)?;
+    let nome = heraclitus_proof::ChavePublica::ler(&actual)
+        .map_err(|e| e.to_string())?
+        .nome;
+    let _trava = heraclitus_log::trava::TravaDoLog::adquirir(&dados.join("log"))
+        .map_err(|e| e.to_string())?;
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let pasta = pasta.map_or_else(|| dados.join("signing"), Into::into);
+    let (antiga, nova) = heraclitus_crypto::assinatura::ChaveDeEstado::trocar(
+        &pasta,
+        &nome,
+        &heraclitus_core::data::rfc3339_utc(agora),
+    )
+    .map_err(|e| format!("{}: {e}", pasta.display()))?;
+    Ok(format!(
+        "chave trocada\nantiga: {antiga}\nnova:   {nova}\n\nQuem confia na antiga segue \
+         sozinho para a nova. Entregue a nova a quem começar agora, e refaça a cópia das chaves \
+         com `heraclitus backup keys`"
+    ))
+}
+
 /// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
 fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
     let a = auditar_raiz(raiz)?;
