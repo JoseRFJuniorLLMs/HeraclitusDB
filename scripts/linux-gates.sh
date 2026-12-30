@@ -49,6 +49,8 @@ rest_addr = "127.0.0.1:$REST_PORT"
 grpc_addr = "127.0.0.1:$GRPC_PORT"
 fsync = { mode = "always" }
 
+modules = ["soc"]
+
 [sentinel]
 enabled = true
 mode = "observe"
@@ -158,7 +160,7 @@ esperar_catchup() {
 
 gate "L0 — build release"
 if [[ -z "$BIN" ]]; then
-  if (cd "$RAIZ" && cargo build --release -p heraclitus-server --locked); then
+  if (cd "$RAIZ" && cargo build --release -p heraclitus-server --features full --locked); then
     BIN="$RAIZ/target/release/heraclitus-server"
     ok "servidor compilado"
   else

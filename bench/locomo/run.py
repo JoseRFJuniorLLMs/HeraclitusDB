@@ -113,7 +113,8 @@ def load_conversations(path):
 # ── ephemeral server ─────────────────────────────────────────────────────────
 def start_server(data_dir):
     env = dict(os.environ)
-    env.update(HERACLITUS_DATA_DIR=data_dir, HERACLITUS_GRPC_ADDR=GRPC_ADDR,
+    env.update(HERACLITUS_DATA_DIR=data_dir, HERACLITUS_MODULES="search,graph",
+               HERACLITUS_GRPC_ADDR=GRPC_ADDR,
                HERACLITUS_REST_ADDR=REST_ADDR)
     proc = subprocess.Popen([SERVER], env=env, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
@@ -228,7 +229,7 @@ def main():
     ds_path = sys.argv[1] if len(sys.argv) > 1 else (
         default if os.path.exists(default) else os.path.join(_HERE, "sample_locomo.json"))
     if not os.path.exists(SERVER):
-        sys.exit(f"server binary not found: {SERVER}\nbuild: cargo build --release -p heraclitus-server")
+        sys.exit(f"server binary not found: {SERVER}\nbuild: cargo build --release -p heraclitus-server --features full")
     convs = load_conversations(ds_path)
     print(f"dataset: {os.path.basename(ds_path)} | {len(convs)} conversation(s)")
 

@@ -51,6 +51,8 @@ rest_addr = "127.0.0.1:$REST_PORT"
 grpc_addr = "127.0.0.1:$GRPC_PORT"
 fsync = { mode = "group_commit", interval_ms = 5 }
 
+modules = ["soc"]
+
 [sentinel]
 enabled = true
 mode = "observe"
@@ -127,9 +129,9 @@ medir() {
 # ── builds ───────────────────────────────────────────────────────────────────
 
 echo "=== A construir os dois perfis ==="
-(cd "$RAIZ" && cargo build --release -p heraclitus-server --locked) || exit 1
+(cd "$RAIZ" && cargo build --release -p heraclitus-server --features full --locked) || exit 1
 cp "$RAIZ/target/release/heraclitus-server" "$TRABALHO/servidor-system"
-(cd "$RAIZ" && cargo build --release -p heraclitus-server --features linux-jemalloc --locked) || exit 1
+(cd "$RAIZ" && cargo build --release -p heraclitus-server --features full,linux-jemalloc --locked) || exit 1
 cp "$RAIZ/target/release/heraclitus-server" "$TRABALHO/servidor-jemalloc"
 (cd "$RAIZ" && cargo build --release --bin probe_grpc --locked) || exit 1
 SONDA="$RAIZ/target/release/probe_grpc"

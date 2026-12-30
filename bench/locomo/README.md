@@ -19,7 +19,7 @@ can answer; so retrieval is the floor the whole stack stands on.
 ## Run
 
 ```powershell
-# Needs the release server binary (cargo build --release -p heraclitus-server).
+# Needs the release server binary (cargo build --release -p heraclitus-server --features full).
 $py = "python"
 & $py bench\locomo\run.py                       # representative sample
 & $py bench\locomo\run.py path\to\locomo.json   # official dataset (same schema)

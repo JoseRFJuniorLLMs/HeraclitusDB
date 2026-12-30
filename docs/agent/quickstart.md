@@ -157,7 +157,7 @@ exit=3
 ## Sem Docker, sem rede, sem chave de API
 
 ```bash
-cargo run --release -p heraclitus-cli -- agent demo ./data
+cargo run --release -p heraclitus-cli --features agent -- agent demo ./data
 ```
 
 ```text
