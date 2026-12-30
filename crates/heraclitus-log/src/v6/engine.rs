@@ -1098,11 +1098,7 @@ impl V6Log {
                 // `read_raw_record_at` confere o LSN no offset; se não conferir,
                 // ou se não houver offsets (restart, cache cheia), o percurso
                 // completo, que é a definição.
-                let offset = self
-                    .offsets_raw_selados
-                    .lock()
-                    .ok()
-                    .and_then(|cache| cache.offset(&path, lsn));
+                let offset = self.offset_em_raw_selado(&path, lsn);
                 let directo = match offset {
                     Some(o) => super::raw::read_raw_record_at(&path, o, lsn)?,
                     None => None,
@@ -1154,6 +1150,43 @@ impl V6Log {
 
     pub fn scan(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         self.scan_capped(from, to, usize::MAX)
+    }
+
+    /// O offset de `lsn` num RAW selado. Depois de um restart a cache está
+    /// vazia: a primeira leitura percorre o segmento uma vez e guarda os
+    /// offsets, em vez de cada leitura o percorrer de novo (medido: 0,36 ms por
+    /// linha com segmentos de 8 MiB, contra 20 µs com o offset).
+    fn offset_em_raw_selado(&self, path: &Path, lsn: Lsn) -> Option<u64> {
+        {
+            let cache = self.offsets_raw_selados.lock().ok()?;
+            if cache.por_caminho.contains_key(path) {
+                return cache.offset(path, lsn);
+            }
+        }
+        // Fora do lock: outro leitor pode fazer o mesmo trabalho, e é inócuo.
+        #[cfg(test)]
+        PERCURSOS_RAW_SELADO.with(|c| c.set(c.get() + 1));
+        let mut primeiro = None;
+        let mut offsets = Vec::new();
+        let mut aqui = super::header::FILE_HEADER_LEN as u64;
+        let percurso = super::raw::percorrer_raw_segmento(path, |l, _, payload| {
+            let base = *primeiro.get_or_insert(l);
+            if l != base + offsets.len() as u64 {
+                return Ok(ControloVarredura::Parar);
+            }
+            offsets.push(aqui);
+            aqui += super::raw::RAW_RECORD_HEADER_LEN as u64 + payload.len() as u64;
+            Ok(ControloVarredura::Continuar)
+        })
+        .ok()?;
+        // Um segmento danificado não entra na cache: cada leitura volta ao
+        // percurso completo, que é quem sabe dizer o que falta.
+        if !matches!(percurso.fim, FimPercurso::Footer { .. }) {
+            return None;
+        }
+        let mut cache = self.offsets_raw_selados.lock().ok()?;
+        cache.guardar(path.to_path_buf(), primeiro?, offsets);
+        cache.offset(path, lsn)
     }
 
     fn packed_reader(&self, path: &Path) -> V6Result<SharedPackedReader> {
@@ -4058,8 +4091,14 @@ mod tests {
 
         let reaberto = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
         PERCURSOS_RAW_SELADO.with(|c| c.set(0));
-        ler(&reaberto, 199);
-        assert_eq!(PERCURSOS_RAW_SELADO.with(|c| c.get()), 1);
+        for lsn in [199, 0, 100, 42] {
+            ler(&reaberto, lsn);
+        }
+        assert_eq!(
+            PERCURSOS_RAW_SELADO.with(|c| c.get()),
+            1,
+            "só a primeira leitura percorre o segmento"
+        );
     }
 
     /// Um offset que não confere (cache de outro ficheiro, por exemplo) nunca

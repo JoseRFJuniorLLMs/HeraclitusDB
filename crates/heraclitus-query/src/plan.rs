@@ -1655,6 +1655,11 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             let mut acc = Acumulador::novo(topk);
             match fonte {
                 Some(Fonte::Lsns(mut lsns)) => {
+                    // `n.lsn` no WHERE limita a lista antes de se ler o log: sem
+                    // isto, `WHERE n.lsn >= 5000 LIMIT 300` lia os 5000 primeiros
+                    // só para os deitar fora no pós-filtro.
+                    let (lo, hi) = lsn_window(conditions, bound);
+                    lsns.retain(|l| (lo..hi).contains(l));
                     if inverter {
                         lsns.reverse();
                     }
@@ -2467,14 +2472,14 @@ mod testes_rotulo_indice {
             vec![999, 998, 997]
         );
         assert_eq!(be.leituras.get(), 3);
-        // Um pos-filtro que rejeita: continua-se a ler ate encher — o corte
-        // e sobre linhas que PASSAM, nunca sobre candidatos.
+        // `n.lsn` no WHERE corta a lista antes de se ler o log. (O pos-filtro
+        // que rejeita linhas lidas esta em `audit_selective_limit_...`.)
         be.leituras.set(0);
         assert_eq!(
             lsns("MATCH (n) WHERE n.cor = \"azul\" AND n.lsn >= 10 RETURN n LIMIT 2"),
             vec![10, 11]
         );
-        assert_eq!(be.leituras.get(), 12);
+        assert_eq!(be.leituras.get(), 2);
         // Outro ORDER BY precisa do conjunto inteiro: hidrata tudo, como sempre.
         be.leituras.set(0);
         let v = lsns("MATCH (n) WHERE n.cor = \"azul\" RETURN n ORDER BY n.agent_id ASC LIMIT 2");

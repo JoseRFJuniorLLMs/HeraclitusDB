@@ -419,7 +419,13 @@ pub struct PackedSegmentReader<S: BlockSource> {
     pub footer: FooterV6,
     pub directory: BlockDirectory,
     max_block_bytes: usize,
+    /// O último bloco que uma leitura pontual abriu. Quem hidrata uma lista de
+    /// LSN lê registos vizinhos: sem isto, cada linha descomprimia o bloco
+    /// inteiro outra vez. Um bloco por segmento, e a geração é imutável.
+    ultimo: std::sync::Mutex<Option<BlocoAberto>>,
 }
+
+type BlocoAberto = (usize, std::sync::Arc<(BlockHeaderV1, Vec<u8>)>);
 
 impl<S: BlockSource> PackedSegmentReader<S> {
     /// Abre o segmento lendo apenas header, footer e directório — nunca os
@@ -470,6 +476,7 @@ impl<S: BlockSource> PackedSegmentReader<S> {
             footer,
             directory,
             max_block_bytes,
+            ultimo: std::sync::Mutex::new(None),
         })
     }
 
@@ -548,8 +555,23 @@ impl<S: BlockSource> PackedSegmentReader<S> {
         counters.bytes_pruned += self
             .all_block_physical_bytes()
             .saturating_sub(self.block_physical_bytes(index));
-        let (header, body) = self.read_block(index, counters)?;
-        Ok(find_record_in_block(&header, &body, lsn)?.map(|r| (r.hlc, r.payload.to_vec())))
+        let guardado = self.ultimo.lock().ok().and_then(|u| {
+            u.as_ref()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, b)| b.clone())
+        });
+        let bloco = match guardado {
+            Some(bloco) => bloco,
+            None => {
+                let bloco = std::sync::Arc::new(self.read_block(index, counters)?);
+                if let Ok(mut u) = self.ultimo.lock() {
+                    *u = Some((index, bloco.clone()));
+                }
+                bloco
+            }
+        };
+        let (header, body) = &*bloco;
+        Ok(find_record_in_block(header, body, lsn)?.map(|r| (r.hlc, r.payload.to_vec())))
     }
 
     /// Varre `[lo, hi]` lendo apenas os blocos que sobreviveram ao pruning.
