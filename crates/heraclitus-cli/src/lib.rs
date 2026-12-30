@@ -77,12 +77,12 @@ pub fn init_credentials(
     let admin = make_token(&admin_path)?;
     let credentials = serde_json::json!([
         {
-            "principal": "forge-writer",
+            "principal": "writer",
             "token_blake3": blake3::hash(writer.as_bytes()).to_hex().to_string(),
             "roles": ["writer"]
         },
         {
-            "principal": "security-admin",
+            "principal": "admin",
             "token_blake3": blake3::hash(admin.as_bytes()).to_hex().to_string(),
             "roles": ["admin", "auditor"]
         }

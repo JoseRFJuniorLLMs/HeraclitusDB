@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evento {
-    /// Quem fala: a pessoa, o sistema ou o titular dos dados.
+    /// Quem fala: a pessoa, o sistema ou o titular dos dados. Obrigatório: é por
+    /// ele que se escolhe a chave da cifra, e que se apaga alguém.
+    #[serde(default)]
     pub agent_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
@@ -81,7 +83,9 @@ fn simples(campo: &str, v: &Value) -> Result<String, String> {
 impl Evento {
     pub fn pedido(self) -> Result<AppendRequest, String> {
         if self.agent_id.is_empty() {
-            return Err("falta agent_id".into());
+            return Err(
+                "falta agent_id: a pessoa, o sistema ou o titular a quem o registo pertence".into(),
+            );
         }
         let content = match (self.content, self.content_base64) {
             (Some(_), Some(_)) => return Err("use content ou content_base64, não os dois".into()),

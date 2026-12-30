@@ -36,6 +36,7 @@ db.recall("empresa de fachada que venceu licitacao", k=10)
 r = db.append(
     "Oficio",
     "texto da primeira versão",
+    agent_id="protocolo",
     attrs={"doc_id": "of-12"},
     valid_from="2026-03-01",
     expect=("of-12", heraclitusdb.NEW),

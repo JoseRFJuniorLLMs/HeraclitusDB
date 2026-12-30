@@ -1,91 +1,77 @@
 # Backup
 
-## A regra que governa este runbook
+Um backup só vale depois de um restore testado. Este runbook termina em
+[restore.md](restore.md).
 
-**PQ7 — um backup só é válido depois de um restore testado.** Um `.tar.gz` que
-nunca foi reposto é esperança comprimida, não uma cópia de segurança. Este
-runbook termina obrigatoriamente em [restore.md](restore.md).
+## Duas cópias, em dois sítios
 
-## O que entra na cópia
-
-| caminho | entra | porquê |
+| cópia | comando | o que leva |
 |---|---|---|
-| `$DATA/log/` | **sim** | é a fonte canónica; tudo o resto reconstrói-se a partir daqui |
-| `$DATA/manifests/` (HRKM) | **sim** | gerações, filas e watermark |
-| `$DATA/*.hrki` | opcional | sidecars de índice; reconstruíveis com `rebuild-index` |
-| `$DATA/views/` | opcional | estado derivado; reconstrói por replay |
-| `$DATA/receipts/` | **sim** | recibos de compliance; **não** são reconstruíveis |
-| `$DATA/keys/` | **NÃO** | ver abaixo |
+| os dados | `heraclitus backup create` | o log, os catálogos, os recibos |
+| as chaves | `heraclitus backup keys` | a cifra de cada titular e a assinatura da base |
 
-### A keystore fica de fora, e é deliberado
+Nunca vão juntas, e o programa recusa pô-las na mesma pasta. Quem tem as duas lê
+o conteúdo todo. E uma chave destruída a pedido de um titular voltaria com a
+cópia dos dados, o que desfazia o apagamento.
 
-Guardar `data/keys/` dentro do backup cifrado destrói o objetivo da cifra: quem
-obtiver o backup obtém as chaves que o decifram. Este bug existiu e foi
-corrigido (PR #13, commit `5b3bb0b`) — era grave precisamente por ser
-silencioso: o backup parecia completo e continuava a proteger nada.
+Ficam de fora os índices e o estado do consenso, que se refazem.
 
-A keystore faz um **percurso separado**: cofre de chaves ou HSM, com o seu
-próprio ciclo de rotação e o seu próprio controlo de acesso. Um restore precisa
-das duas metades, e é suposto precisar.
+## Fazer
 
-## Executar
+Com o servidor ligado ou parado; as gravações não esperam pela cópia.
 
-```powershell
-./windows/heraclitus-backup.ps1 backup -Source $DATA -BackupRoot D:\backups   # ESCREVE
+```bash
+heraclitus backup create $DATA --to /copias/dados --incremental   # ESCREVE
+heraclitus backup keys   $DATA --to /cofre/chaves                 # ESCREVE
 ```
 
-O script produz um diretório com data e hora e um manifesto com o digest de
-cada ficheiro (§60).
+Cada execução cria uma pasta nova, com data e hora, e um manifesto com o resumo
+de cada ficheiro. Com `--incremental`, os ficheiros que não mudaram ocupam disco
+uma vez só, por ligações do sistema de ficheiros: cada cópia continua completa, e
+apagar uma antiga não estraga as novas. Exige que as cópias fiquem no mesmo volume.
 
-## Verificar — não é opcional
+Num cluster, copie um nó de cada vez; qualquer um serve.
 
-```powershell
-./windows/heraclitus-backup.ps1 verify -BackupPath D:\backups\<carimbo>
+## Conferir
+
+```bash
+heraclitus backup verify /copias/dados/<cópia>
 ```
 
-Isto confere manifesto, hashes, tamanhos e presença dos ficheiros obrigatórios
-(§61). Um backup que não verifica é lixo que ocupa espaço e dá falsa segurança;
-apague-o e volte a correr.
+Confere os resumos e relê o log copiado, registo a registo. Uma cópia que não
+passa não serve: deite-a fora e repita. Se a mandar para outro sítio, confira
+outra vez lá.
 
-## Tipos suportados
+## Guardar também um estado assinado
 
-- **full** — o que o script acima faz.
-- **cópia offline/remota** — sincronize o diretório verificado para o segundo
-  sítio. Verifique **outra vez no destino**: a corrupção acontece em trânsito.
-- **incremental / baseado em snapshot** — não implementado. Está declarado como
-  limitação conhecida em vez de sugerido, porque §59 manda documentar o que
-  realmente existe.
+O estado assinado diz quantos registos havia e a raiz deles. Guardado fora do
+servidor, é o que mostra, meses depois, que a cópia reposta não perdeu nem trocou
+nada. O `heraclitus-auditor` já o guarda no seu `heraclitus-auditor.json`.
 
-## Cadência e drills
+## Quando
 
-§71: um ambiente produtivo tem de ter uma rotina de **restore drill**, e a
-existência de backups sem drill deve gerar alerta operacional.
-
-Cadência mínima recomendada:
-
-| ação | frequência |
+| o quê | de quanto em quanto tempo |
 |---|---|
-| backup completo | diário |
-| `verify` do backup | a cada backup |
-| **restore drill completo** | mensal |
-| drill de DR entre sítios | trimestral |
+| cópia dos dados, incremental | todos os dias, ou de hora a hora |
+| cópia das chaves | todos os dias, e depois de cada apagamento |
+| `backup verify` | em cada cópia |
+| restore de ensaio, até responder a uma consulta | todos os meses |
 
-Registe cada drill: data, quem executou, RPO medido, RTO medido. "Medido", não
-"configurado" (§66, §67) — o número que interessa é o que o cronómetro mostrou,
-não o que o documento de política prometeu.
+Linux, com o `cron`:
 
-## Alerta de backup obsoleto
+```text
+0 2 * * *  root  heraclitus backup create /var/lib/heraclitusdb --to /copias/dados --incremental
+```
 
-§136 pede que o servidor exponha `backup_age` e `last_restore_test` entre as
-métricas de auto-saúde, e §137 quer que um backup obsoleto produza um
-`HeraclitusHealthIncident`.
+Windows, com o Agendador de Tarefas:
 
-**Isso ainda não está implementado.** O `/stats` de hoje devolve o estado do
-armazenamento (`head`, `storage_format`, contadores HRKL), não o estado do
-backup. Até estar, o alarme tem de vir de fora: uma tarefa agendada que olha
-para a data da pasta de backup mais recente e para o registo do último drill, e
-dispara quando passam 24 h e 30 dias respetivamente.
+```powershell
+$h = "$env:ProgramFiles\HeraclitusDB\heraclitus.exe"
+$a = New-ScheduledTaskAction -Execute $h -Argument "backup create `"$env:ProgramData\HeraclitusDB\data`" --to E:\copias\dados --incremental"
+Register-ScheduledTask HeraclitusBackup -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 2am) -User SYSTEM
+```
 
-Registar isto como lacuna em vez de descrever o comportamento desejado é
-deliberado — um runbook que manda ler uma métrica inexistente é pior do que um
-que não a menciona.
+## O que ainda não existe
+
+O servidor não mede a idade da última cópia. O aviso de cópia atrasada tem de vir
+de fora: uma tarefa que olhe para a data da pasta mais recente.

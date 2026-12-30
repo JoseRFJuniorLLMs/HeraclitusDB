@@ -84,6 +84,57 @@ pub async fn serve_with(
     }
 }
 
+/// Recusa a configuração que pede o que este binário não traz. Ignorá-la seria
+/// pior: um nó com `[replication]` e sem o código dela servia sozinho, e as
+/// gravações que o operador julgava em três máquinas ficavam numa.
+fn exigir_no_binario(config: &HeraclitusConfig) -> Result<(), HeraclitusError> {
+    for (pedido, traz, chave, feature) in [
+        (
+            config.replication.is_some(),
+            cfg!(feature = "replication"),
+            "[replication]",
+            "replication",
+        ),
+        (
+            config.flight_addr.is_some(),
+            cfg!(feature = "analytics"),
+            "flight_addr",
+            "analytics",
+        ),
+        (
+            config.v6_lakehouse_interval_secs > 0,
+            cfg!(feature = "tier"),
+            "v6_lakehouse_interval_secs",
+            "tier",
+        ),
+        (
+            config.tier_compaction_interval_secs > 0,
+            cfg!(feature = "tier"),
+            "tier_compaction_interval_secs",
+            "tier",
+        ),
+        (
+            config.distill_interval_secs > 0,
+            cfg!(feature = "distill"),
+            "distill_interval_secs",
+            "distill",
+        ),
+    ] {
+        if pedido && !traz {
+            return Err(HeraclitusError::Config(format!(
+                "a configuração define {chave}, que este servidor não traz; use um compilado com \
+                 --features {feature}{}, ou tire a chave",
+                if feature == "replication" {
+                    " (a edição completa já o é)"
+                } else {
+                    ""
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Readiness fires after engine recovery and all listeners have bound.
 pub async fn serve_with_readiness(
     config: HeraclitusConfig,
@@ -111,6 +162,7 @@ async fn serve_inner(
     // `HeraclitusConfig` também pode ser construído diretamente por embedding
     // (sem `load`); os gates de segurança precisam valer nos dois caminhos.
     config.validate_security()?;
+    exigir_no_binario(&config)?;
     // O provider do rustls escolhe-se aqui e não por omissão: com dois na árvore
     // (basta uma feature opcional trazer o segundo) o TLS do tonic entra em
     // pânico. `Err` é já haver um instalado por quem embebe o servidor.

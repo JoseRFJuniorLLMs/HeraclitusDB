@@ -39,7 +39,7 @@ pub enum IndexMemoryPolicy {
 /// Configuration for the deterministic L1 rule plane.  The path is explicit:
 /// no globbing or implicit rules are loaded by the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL1Config {
     pub enabled: bool,
     pub rules_path: Option<PathBuf>,
@@ -77,7 +77,7 @@ impl Default for SentinelL1Config {
 /// scoring remains owned by `heraclitus-sentinel`; core only carries the
 /// bounded, serializable controls needed by hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL2Config {
     pub enabled: bool,
     /// Number of trusted observations required before an active profile can
@@ -109,7 +109,7 @@ impl Default for SentinelL2Config {
 /// independently opt-in so existing Sentinel deployments do not start
 /// retaining graph/incident state merely because L0 or L1 is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL3Config {
     pub enabled: bool,
     /// Maximum directed graph traversal depth used while correlating signals.
@@ -135,7 +135,7 @@ impl Default for SentinelL3Config {
 /// política da fonte vive aqui e não no ficheiro do feed: quem decide a
 /// confiança é o operador, não quem publica os indicadores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelThreatConfig {
     pub enabled: bool,
     /// Directório de onde os bundles STIX 2.1 (`*.json`) são carregados no
@@ -174,7 +174,7 @@ impl Default for SentinelThreatConfig {
 /// runtime.  The core owns only serializable host controls; detector and graph
 /// implementations remain in `heraclitus-sentinel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelConfig {
     /// Starts the subscriber and workers when true.  `false` means no
     /// subscriber is attached and no background thread is created.
@@ -275,7 +275,7 @@ pub enum CursorPolicy {
 
 /// SPEC-0072 §17 — `[sentinel.recovery]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelRecoveryConfig {
     pub cursor_policy: CursorPolicy,
 }
@@ -306,6 +306,7 @@ impl AccessRole {
 /// Credencial sem segredo em claro. `token_blake3` é o BLAKE3 hexadecimal de
 /// um token aleatório de pelo menos 32 bytes. O token real só existe no cliente.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessCredential {
     pub principal: String,
     pub token_blake3: String,
@@ -456,7 +457,7 @@ impl StorageFormat {
 /// Single config struct for the whole system. Loadable from TOML with
 /// `HERACLITUS_*` environment overrides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HeraclitusConfig {
     pub data_dir: PathBuf,
     /// On-disk log format. Defaults to [`StorageFormat::V6`]; changing it
@@ -849,7 +850,7 @@ pub enum RaftTransport {
 
 /// Configuração de um nó no cluster de consenso (SPEC-015/021).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReplicationConfig {
     /// Id deste nó (único no cluster).
     pub node_id: u64,
@@ -860,6 +861,7 @@ pub struct ReplicationConfig {
     /// `validate_security` recusa a combinação insegura.
     pub raft_addr: String,
     /// Todos os membros do cluster (incluindo este): `node_id -> raft_addr`.
+    #[serde(deserialize_with = "membros")]
     pub peers: std::collections::BTreeMap<u64, String>,
     /// Se `true`, este nó inicializa o cluster (semente). Exatamente UM nó deve
     /// ter `bootstrap = true` num arranque de raiz; os outros esperam para serem
@@ -881,6 +883,19 @@ pub struct ReplicationConfig {
     /// Nome DNS/SAN esperado nos certificados dos pares. Vazio usa o host do
     /// endereço anunciado pelo membro.
     pub tls_server_name: String,
+}
+
+/// Em TOML a chave de uma tabela é sempre texto, e um id numérico não se lia: a
+/// secção `[replication]` só se conseguia escrever por variáveis de ambiente.
+fn membros<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, String>, D::Error> {
+    BTreeMap::<String, String>::deserialize(d)?
+        .into_iter()
+        .map(|(id, addr)| {
+            id.parse()
+                .map(|id| (id, addr))
+                .map_err(|_| serde::de::Error::custom(format!("{id:?} não é o id de um nó")))
+        })
+        .collect()
 }
 
 impl Default for ReplicationConfig {
@@ -1146,12 +1161,43 @@ impl HeraclitusConfig {
             .unwrap_or_else(|| self.data_dir.join("signing"))
     }
 
+    /// Uma chave que não existe é recusada: `encryption_at_rst = true` passava em
+    /// silêncio e a base ficava em claro.
+    fn ler_toml(raw: &str) -> Result<Self, String> {
+        // Lidas pelo módulo de agentes, com os tipos dele, do mesmo ficheiro.
+        #[derive(Deserialize)]
+        struct DoModuloDeAgentes {
+            agent_black_box: Option<toml::Value>,
+            agent_gateway: Option<toml::Value>,
+        }
+        let erro = |e: toml::de::Error| {
+            // A lista das chaves todas não ajuda ninguém numa mensagem.
+            let t = e.to_string();
+            let corte = t.find(", expected one of").unwrap_or(t.len());
+            let mut t = t[..corte].to_string();
+            if t.contains("unknown field") {
+                t.push_str("; as chaves que existem estão em config.toml.example");
+            }
+            t
+        };
+        let outras: DoModuloDeAgentes = toml::from_str(raw).map_err(erro)?;
+        if outras.agent_black_box.is_none() && outras.agent_gateway.is_none() {
+            // Do texto, para o erro dizer a linha.
+            return toml::from_str(raw).map_err(erro);
+        }
+        let mut tabela: toml::Table = toml::from_str(raw).map_err(erro)?;
+        tabela.remove("agent_black_box");
+        tabela.remove("agent_gateway");
+        tabela.try_into().map_err(erro)
+    }
+
     /// Load from a TOML file, then apply environment overrides.
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, HeraclitusError> {
         let mut cfg = match path {
             Some(p) => {
                 let raw = std::fs::read_to_string(p)?;
-                toml::from_str(&raw).map_err(|e| HeraclitusError::Config(e.to_string()))?
+                Self::ler_toml(&raw)
+                    .map_err(|e| HeraclitusError::Config(format!("{}: {e}", p.display())))?
             }
             None => Self::default(),
         };
@@ -2311,32 +2357,92 @@ max_graph_hops = 6
 
 #[cfg(test)]
 mod testes_config_de_referencia {
-    /// A configuracao de referencia que o repositorio DISTRIBUI tem de parsear.
-    ///
-    /// Descoberto pelo gate operacional de Linux (SPEC-0072 §31), que arrancou
-    /// um servidor a serio com uma config escrita a partir do exemplo e recebeu:
-    ///
-    ///   invalid type: string "always", expected internally tagged enum FsyncPolicy
-    ///
-    /// O `packaging/heraclitus.toml` tinha `fsync = "always"`. O `FsyncPolicy` e
-    /// `#[serde(tag = "mode")]`, portanto a forma correcta e uma tabela. O
-    /// ficheiro estava errado desde que foi escrito, e nada o lia: nenhum teste
-    /// carregava o exemplo, e a unit do systemd nem sequer passa um ficheiro de
-    /// configuracao ao servidor. Um exemplo que nao parseia e pior do que
-    /// nenhum — quem o copia perde tempo a descobrir que a culpa nao e dele.
-    #[test]
-    fn o_exemplo_distribuido_parseia() {
-        let caminho = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packaging/heraclitus.toml");
-        let texto = std::fs::read_to_string(&caminho)
-            .unwrap_or_else(|e| panic!("{}: {e}", caminho.display()));
-        match toml::from_str::<crate::config::HeraclitusConfig>(&texto) {
-            Ok(_) => {}
-            Err(erro) => panic!(
-                "packaging/heraclitus.toml nao parseia: {erro}\n\
-                 Um exemplo que nao carrega e pior do que nenhum."
-            ),
+    use super::HeraclitusConfig;
+
+    fn do_repositorio(f: &str) -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(f);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    fn chaves(t: &toml::Table, antes: &str, todas: &mut std::collections::BTreeSet<String>) {
+        for (k, v) in t {
+            todas.insert(format!("{antes}{k}"));
+            if let toml::Value::Table(t) = v {
+                chaves(t, &format!("{antes}{k}."), todas);
+            }
         }
+    }
+
+    /// O `packaging/heraclitus.toml` chegou a ter um valor que não se lia, e
+    /// ninguém dava por isso.
+    #[test]
+    fn as_configuracoes_distribuidas_leem_se() {
+        let c = HeraclitusConfig::ler_toml(&do_repositorio("packaging/heraclitus.toml")).unwrap();
+        assert!(c.encryption_at_rest && !c.panel && c.credentials_file.is_some());
+        HeraclitusConfig::ler_toml(&do_repositorio("heraclitus.test.toml")).unwrap();
+        HeraclitusConfig::ler_toml(&do_repositorio(
+            "qa/qualification/configs/reference-loopback.toml",
+        ))
+        .unwrap();
+    }
+
+    /// O exemplo diz que traz todas as chaves com o valor por omissão: tem de ser
+    /// verdade, e as que não têm valor por omissão têm de ser válidas também.
+    #[test]
+    fn o_exemplo_tem_todas_as_chaves_e_os_valores_por_omissao() {
+        let texto = do_repositorio("config.toml.example");
+        let como_esta = HeraclitusConfig::ler_toml(&texto).unwrap();
+        let omissao = toml::Table::try_from(HeraclitusConfig::default()).unwrap();
+        let lida: toml::Table = toml::from_str(&texto).unwrap();
+        assert_eq!(toml::Table::try_from(como_esta).unwrap(), omissao);
+        let (mut na_base, mut no_exemplo) = Default::default();
+        chaves(&omissao, "", &mut na_base);
+        chaves(&lida, "", &mut no_exemplo);
+        assert_eq!(no_exemplo, na_base);
+
+        // `# chave = valor` é uma chave sem valor por omissão; o resto é texto.
+        let descomentado: String = texto
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(r)
+                    if r.starts_with('[')
+                        || r.split_once(" = ").is_some_and(|(k, _)| {
+                            !k.is_empty()
+                                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) =>
+                {
+                    format!("{r}\n")
+                }
+                _ => format!("{l}\n"),
+            })
+            .collect();
+        let tudo = HeraclitusConfig::ler_toml(&descomentado).unwrap();
+        let com_tudo = format!("{tudo:?}");
+        assert!(
+            !com_tudo.contains(": None"),
+            "falta uma chave opcional: {com_tudo}"
+        );
+    }
+
+    #[test]
+    fn uma_chave_que_nao_existe_impede_o_arranque() {
+        for (mau, diz) in [
+            ("encryption_at_rst = true", "encryption_at_rst"),
+            ("[client_limits]\nmax = 1", "max"),
+            ("[replication]\nnode = 1", "node"),
+            ("[sentinel.l1]\nregras = 1", "regras"),
+            ("[agent_gateway]\nenabled = false\n[outra]\nx = 1", "outra"),
+            (
+                "[[access_credentials]]\nprincipal = \"a\"\ntoken_blake3 = \"x\"\nroles = []\nscope = []",
+                "scope",
+            ),
+        ] {
+            let e = HeraclitusConfig::ler_toml(mau).unwrap_err();
+            assert!(e.contains(diz) && !e.contains("expected one of"), "{e}");
+        }
+        HeraclitusConfig::ler_toml("panel = true\n[agent_gateway]\nenabled = false").unwrap();
     }
 
     /// `HERACLITUS_ENCRYPTION=sim` deixava a cifra desligada sem dizer nada.

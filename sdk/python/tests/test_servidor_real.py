@@ -6,6 +6,7 @@ HERACLITUS_TEST_ADDR=127.0.0.1:7474 pytest sdk/python/tests/test_servidor_real.p
 import json
 import os
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +18,8 @@ pytestmark = pytest.mark.skipif(not ADDR, reason="sem HERACLITUS_TEST_ADDR")
 
 @pytest.fixture
 def db():
-    with heraclitusdb.connect(ADDR) as c:
+    ca = os.environ.get("HERACLITUS_TEST_CA")
+    with heraclitusdb.connect(ADDR, root_certificates=Path(ca).read_bytes() if ca else None) as c:
         yield c
 
 

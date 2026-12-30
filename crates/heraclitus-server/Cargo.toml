@@ -68,9 +68,11 @@ heraclitus-forensic = { workspace = true }
 [features]
 # A edição de núcleo, o default, não leva módulos opcionais: grava, consulta,
 # prova, responde a WHY e AS OF. `full` é a edição completa: leva o código dos
-# módulos, e a lista `modules` da configuração (vazia por omissão) liga-os.
+# módulos, que a lista `modules` da configuração (vazia por omissão) liga, e a
+# replicação entre servidores, que `[replication]` liga. O que arrasta muito
+# peso (analytics, tier, distill, gpu) pede-se à parte.
 default = []
-full = ["search", "graph", "soc", "agent"]
+full = ["search", "graph", "soc", "agent", "replication"]
 # RECALL, NEAREST, FUSE: texto, vetores e ativação.
 search = [
     "dep:heraclitus-memtable",

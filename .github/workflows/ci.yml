@@ -226,46 +226,69 @@ jobs:
       - name: dependency audit
         run: pip-audit --strict ./sdk/python
 
-  windows-ops:
-    runs-on: windows-latest
-    timeout-minutes: 10
+  # O que se entrega a quem instala: o pacote com o serviço, e a imagem com TLS e
+  # credenciais, com o cliente Python a gravar e a provar contra ela.
+  instalacao:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: backup, verify and restore on Windows PowerShell 5.1
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable action
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: pacote — instala, atualiza e remove, numa pasta e como serviço
+        env:
+          DESCARTAVEL: "1"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-qualifier
+          v="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "heraclitus-server") | .version')"
+          bash packaging/test_instalar.sh "$(bash packaging/montar-pacote.sh target/debug "$v" "" "$RUNNER_TEMP/dist")"
+      - name: imagem — TLS, credenciais e cliente Python
+        run: |
+          set -euo pipefail
+          docker compose -f deploy/compose.yaml up --build --detach --wait --wait-timeout 300
+          python3 -m pip install --quiet ./sdk/python pytest
+          docker compose -f deploy/compose.yaml cp heraclitus:/var/lib/heraclitus-secrets/tls/server.crt ca.crt
+          HERACLITUS_TOKEN="$(docker compose -f deploy/compose.yaml exec -T heraclitus cat /var/lib/heraclitus-secrets/credentials/admin.token)" \
+            HERACLITUS_TEST_ADDR=localhost:7474 HERACLITUS_TEST_CA=ca.crt \
+            python3 -m pytest -q sdk/python/tests/test_servidor_real.py
+          docker compose -f deploy/compose.yaml restart
+          docker compose -f deploy/compose.yaml up --detach --wait --wait-timeout 300
+          docker compose -f deploy/compose.yaml down
+      - name: helm — lint e render
+        run: |
+          helm lint deploy/helm/heraclitus
+          helm template h deploy/helm/heraclitus >/dev/null
+
+  # O produto corre em Windows, com bloqueio de ficheiros, ligações duras e
+  # renomeações diferentes das do Linux, e com o seu próprio serviço e instalador.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable action
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: tests — armazenamento, cópia, servidor e auditor
+        run: cargo test --locked --no-fail-fast -p heraclitus-core -p heraclitus-log -p heraclitus-crypto -p heraclitus-cli -p heraclitus-server -p heraclitus-client -p heraclitus-auditor -p heraclitus-intake
+      - name: programas
+        run: cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake
+      - name: instalador — serviço, atualização, cópia ligada e remoção (PowerShell 5.1)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = Join-Path $env:RUNNER_TEMP 'heraclitus-backup-smoke'
-          $source = Join-Path $root 'source'
-          $backups = Join-Path $root 'backups'
-          $restore = Join-Path $root 'restore'
-          New-Item -ItemType Directory -Path (Join-Path $source 'log') -Force | Out-Null
-          New-Item -ItemType Directory -Path (Join-Path $source 'views') -Force | Out-Null
-          Set-Content -LiteralPath (Join-Path $source 'log\segment.bin') -Value 'segment-test' -Encoding UTF8
-          Set-Content -LiteralPath (Join-Path $source 'views\state.chk') -Value 'view-test' -Encoding UTF8
-
-          & .\windows\heraclitus-backup.ps1 backup -Source $source -BackupRoot $backups -Offline
-          $found = @(Get-ChildItem -LiteralPath $backups -Directory)
-          if ($found.Count -ne 1) { throw "esperado um backup; encontrados=$($found.Count)" }
-          $backup = $found[0]
-          & .\windows\heraclitus-backup.ps1 verify -BackupPath $backup.FullName -Offline
-          & .\windows\heraclitus-backup.ps1 restore -BackupPath $backup.FullName -Destination $restore -Offline
-
-          # O log tem de voltar byte a byte.
-          foreach ($relative in @('log\segment.bin')) {
-              $expected = (Get-FileHash -LiteralPath (Join-Path $source $relative) -Algorithm SHA256).Hash
-              $actual = (Get-FileHash -LiteralPath (Join-Path $restore $relative) -Algorithm SHA256).Hash
-              if ($expected -ne $actual) { throw "restore divergiu: $relative" }
-          }
-
-          # As views NAO voltam, e e isso que se quer: sao estado derivado com
-          # atributos em claro e reconstroem-se do log por replay determinista.
-          # O passo exigia `views\state.chk` restaurado, o que contradizia a
-          # politica do proprio script (heraclitus-backup.ps1: $excluded).
-          # Passar a exigir a AUSENCIA prova a exclusao em vez de a negar.
-          if (Test-Path -LiteralPath (Join-Path $restore 'views\state.chk')) {
-              throw 'views restaurado: a exclusao de estado derivado deixou de valer'
-          }
+          $v = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'heraclitus-server' | Select-Object -ExpandProperty version
+          $zip = .\windows\montar-pacote.ps1 -Programas target\debug -Versao $v -Saida dist
+          .\windows\test_instalar.ps1 -Pacote $zip
 
   # SPEC-0072 §29-§36 — qualificação OPERACIONAL do arranque em Linux.
   #

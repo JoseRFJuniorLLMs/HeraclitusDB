@@ -4,7 +4,7 @@
 
 1. Capture source head, counts, sample hashes, release digest and keystore
    custody reference.
-2. Run `windows/heraclitus-backup.ps1 backup` and then `verify`.
+2. Run `heraclitus backup create`, `backup keys` and then `backup verify`.
 3. Provision a clean destination that contains neither HeraclitusDB nor source
    data. Start the RTO clock at the declared incident point.
 4. Use `Invoke-Q6Restore.ps1` to restore into a new path, run canonical verify

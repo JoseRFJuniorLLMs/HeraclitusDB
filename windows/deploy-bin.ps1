@@ -20,10 +20,6 @@
 #                         lateral de uma tarefa de 2026-08-18.
 #   deploy-v6-base-nova   trocava o binario e APAGAVA A BASE.
 #
-# Os que ficaram tem dono e referencias: heraclitus-{service,production,
-# backup}.ps1 sao usados pelo CI, pelos runbooks e pelo bundle offline, e o
-# deploy-local-homologation.ps1 e outra coisa (homologacao, nao producao).
-#
 # E reversivel: o binario antigo fica guardado com data e hora, e o script
 # repoe-o sozinho se o servico nao subir.
 
