@@ -482,6 +482,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
                     Status::failed_precondition(e.to_string())
                 }
+                e @ heraclitus_core::HeraclitusError::NotReady(_) => {
+                    Status::unavailable(e.to_string())
+                }
                 e => Status::invalid_argument(e.to_string()),
             })
         })

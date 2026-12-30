@@ -9,6 +9,10 @@ description = "Protobuf definitions and generated gRPC types"
 [dependencies]
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
+# O formato JSON dos eventos (`json`).
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.22"
 prost = { workspace = true }
 
 [build-dependencies]

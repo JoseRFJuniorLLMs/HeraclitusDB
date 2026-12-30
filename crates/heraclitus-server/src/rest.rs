@@ -18,6 +18,7 @@ use tonic::codegen::Service;
 
 #[cfg(feature = "soc")]
 mod soc;
+mod v1;
 
 /// Se `POST /titular/:id/eliminar` esta autorizado. Vem da config
 /// (`rest_allow_erasure`), `false` por omissao.
@@ -124,6 +125,7 @@ pub fn router_with_sentinel(
         .route("/hvm/upsert", axum::routing::post(hvm_upsert))
         .route("/hvm/delete", axum::routing::post(hvm_delete))
         .route("/hvm/checkpoint", axum::routing::post(hvm_checkpoint));
+    let routes = routes.merge(v1::rotas(engine.clone()));
     #[cfg(feature = "soc")]
     let routes = soc::rotas(routes);
     // SPEC-016 (feature `analytics`): data plane Flight — o log inteiro como um
@@ -220,6 +222,9 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
     );
     match segmentos.as_slice() {
         ["healthz"] => None,
+        // O serviço por trás de `/v1` volta a exigir o papel que cada pedido pede.
+        ["v1", "events"] => Some(AccessRole::Writer),
+        ["v1", "query" | "prove" | "state"] => Some(AccessRole::Reader),
         // Leituras — o mesmo conjunto que o gRPC classifica como Auditor.
         ["metrics"] | ["stats"] | ["state"] | ["atributos"] | ["diff"] | ["sql"] => {
             Some(AccessRole::Auditor)
@@ -350,6 +355,10 @@ impl PoliticaRest {
             // via aberta. O token legado usa o principal `legacy-admin`.
             // Com autenticacao configurada ou a credencial e
             // valida, ou recusa-se.
+            // `Bearer <token>`, como no gRPC: o nome sai da própria credencial.
+            if let Some(token) = cabecalho.and_then(|c| c.strip_prefix("Bearer ")) {
+                return auth.resolver(Some(token.trim()));
+            }
             return cabecalho
                 .and_then(basic_partes)
                 .and_then(|(utilizador, segredo)| {
@@ -391,6 +400,8 @@ fn classe_auditoria(metodo: &Method, caminho: &str) -> Option<bool> {
     let papel = papel_exigido(metodo, caminho)?;
     let segmentos: Vec<&str> = caminho.split('/').filter(|s| !s.is_empty()).collect();
     match segmentos.as_slice() {
+        // O serviço que as atende já se audita.
+        ["v1", ..] => None,
         ["metrics"] | ["stats"] | ["state"] | ["telemetry", "health"] => None,
         ["compliance", "status"] | ["sentinel", "status"] | ["sentinel", "dashboard"] => None,
         ["verify", ..] | ["sql"] => None,
@@ -627,9 +638,10 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                         .body("unauthorized".into())
                         .unwrap();
                 }
-                // Nenhuma rota do REST filtra por alcance: para uma credencial
-                // limitada, a porta é o gRPC.
-                (Some(_), Some(principal)) if !principal.scopes.is_empty() => {
+                // Das rotas do REST só as `/v1` filtram por alcance.
+                (Some(_), Some(principal))
+                    if !principal.scopes.is_empty() && !req.uri().path().starts_with("/v1/") =>
+                {
                     let r = recusa_rest(&req, Some(&principal));
                     crate::recusas::registar(&engine, r).await;
                     return (
@@ -637,7 +649,7 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                         Json(serde_json::json!({
                             "error": format!(
                                 "a credencial '{}' tem alcance limitado e o REST não o aplica; \
-                                 use o gRPC",
+                                 use /v1 ou o gRPC",
                                 principal.name
                             )
                         })),
