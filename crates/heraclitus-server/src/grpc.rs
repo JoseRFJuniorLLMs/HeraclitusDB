@@ -11,6 +11,7 @@ use tonic::{Request, Response, Status};
 pub struct Service {
     engine: Arc<Engine>,
     sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
+    autenticador: Option<Arc<crate::auth::Authenticator>>,
 }
 
 impl Service {
@@ -18,6 +19,7 @@ impl Service {
         Self {
             engine,
             sentinel: None,
+            autenticador: None,
         }
     }
 
@@ -25,7 +27,17 @@ impl Service {
         engine: Arc<Engine>,
         sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
     ) -> Self {
-        Self { engine, sentinel }
+        Self {
+            engine,
+            sentinel,
+            autenticador: None,
+        }
+    }
+
+    /// Para as subscrições abertas se fecharem quando a credencial é revogada.
+    pub fn com_autenticador(mut self, a: Arc<crate::auth::Authenticator>) -> Self {
+        self.autenticador = Some(a);
+        self
     }
 }
 
@@ -84,10 +96,14 @@ fn episode_json(lsn: u64, e: &Episode) -> String {
         "lsn": lsn,
         "id": e.id.to_string(),
         "agent_id": e.agent_id,
+        "session_id": e.session_id,
         "kind": kind,
         "content": crate::rest::bytes_str(&e.content),
         "attrs": e.attrs,
+        "parents": e.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "ts_hlc": e.ts_hlc,
+        "valid_from": e.valid_from,
+        "valid_to": e.valid_to,
     })
     .to_string()
 }
@@ -164,10 +180,8 @@ impl Service {
             ));
         }
         e.attrs = r.attrs.into_iter().collect();
-        e.attrs.insert(
-            "__heraclitus_authenticated_principal".into(),
-            principal.to_owned(),
-        );
+        e.attrs
+            .insert(crate::engine::PRINCIPAL_ATTR.into(), principal.to_owned());
         for p in r.parents {
             e.parents.push(
                 p.parse()
@@ -376,24 +390,34 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // stream (o append é bloqueante, daí a pool bloqueante) para o
         // registo preceder a entrega.
         let audit_engine = engine.clone();
+        let quem = principal.name.clone();
         tokio::task::spawn_blocking(move || {
-            audit_engine.audit_query(
-                &format!("gRPC Subscribe from_lsn={from}"),
-                true,
-                &principal.name,
-            )
+            audit_engine.audit_query(&format!("gRPC Subscribe from_lsn={from}"), true, &quem)
         })
         .await
         .map_err(internal)?;
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let mut live = engine.log.tail_subscribe();
+        let autenticador = self.autenticador.clone();
+        let revogada = move || {
+            autenticador
+                .as_ref()
+                .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
+        };
+        const REVOGADA: &str = "a credencial desta subscrição foi revogada";
         tokio::spawn(async move {
+            let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
+            conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // History first, then bridge the live tail. Audit #6: when the
             // broadcast lags (slow consumer during a burst), we fall back to
             // re-reading history by LSN — gap-free, never silent drops.
             let mut next = from;
             'catchup: loop {
                 loop {
+                    if revogada() {
+                        let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
+                        return;
+                    }
                     // `log.scan` é BLOQUEANTE (abre e lê ficheiros de segmento).
                     // Chamá-lo direto aqui estagnava um worker do reactor durante
                     // todo o catch-up de histórico de um subscritor (milhares de
@@ -442,7 +466,17 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     }
                 }
                 loop {
-                    match live.recv().await {
+                    let recebido = tokio::select! {
+                        r = live.recv() => r,
+                        _ = conferir.tick() => {
+                            if revogada() {
+                                let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    match recebido {
                         Ok((lsn, e)) => {
                             if lsn < next {
                                 continue;
@@ -1393,6 +1427,7 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(Principal {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
+            credencial: None,
         });
         req
     }
@@ -1402,6 +1437,7 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(Principal {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
+            credencial: None,
         });
         req
     }
@@ -1423,6 +1459,7 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(Principal {
             name: "chefe".into(),
             roles: Arc::new(vec![AccessRole::Admin]),
+            credencial: None,
         });
         req
     }
@@ -1558,6 +1595,7 @@ mod testes_dimensao_do_embedding {
         let leitor = Principal {
             name: "leitor".into(),
             roles: Arc::new(vec![AccessRole::Reader]),
+            credencial: None,
         };
 
         let mut req = Request::new(pb::RecallRequest {

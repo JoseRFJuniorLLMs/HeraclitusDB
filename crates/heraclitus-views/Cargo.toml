@@ -9,6 +9,7 @@ description = "Materialized view engine: replay, watermarks, deterministic rebui
 [dependencies]
 heraclitus-core = { workspace = true }
 heraclitus-log = { workspace = true }
+heraclitus-crypto = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 bincode = { workspace = true }

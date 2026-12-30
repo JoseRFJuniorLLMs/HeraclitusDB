@@ -51,6 +51,10 @@ const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
 pub const ENCRYPTED_FIELDS_ATTR: &str = "__heraclitus_encrypted_fields_v1";
 const SHREDDED_ATTR: &str = "__heraclitus_shredded";
 
+/// Marca de um registo cuja chave não está na keystore, sem registo de ter sido
+/// destruída (ver [`heraclitus_crypto::KEY_MISSING`]).
+pub const KEY_MISSING_ATTR: &str = "__heraclitus_key_missing";
+
 /// Compromisso `H(sal || hash da evidência)` de uma evidência de agente.
 ///
 /// Fica em claro mesmo com cifra em repouso, e portanto dentro da folha do
@@ -71,7 +75,11 @@ struct SensitiveFields {
 fn is_public_technical_attr(name: &str) -> bool {
     matches!(
         name,
-        "__heraclitus_idempotency_key" | "__heraclitus_idempotency_hash" | EVIDENCE_COMMITMENT_ATTR
+        // A chave e o hash de idempotência eram gravados em claro e
+        // sobreviviam ao crypto-shred. O hash cobre o conteúdo sem sal: bastava
+        // para confirmar um palpite sobre um registo "apagado". Os registos
+        // antigos continuam a ler-se; os novos cifram-nos com o resto.
+        EVIDENCE_COMMITMENT_ATTR
     )
 }
 
@@ -602,6 +610,12 @@ pub fn decrypt_storage_episode_in_place(
     let Some(key) = ks.try_get(&ep.agent_id)? else {
         // Ausência é a semântica normal de crypto-shredding, não corrupção.
         apply_shredded_tombstone(ep);
+        if !ks.was_shredded(&ep.agent_id) {
+            // Mas só é um apagamento se houve um: sem a marca, a chave falta.
+            ep.content = heraclitus_crypto::KEY_MISSING.to_vec();
+            ep.attrs.remove(SHREDDED_ATTR);
+            ep.attrs.insert(KEY_MISSING_ATTR.into(), "true".into());
+        }
         return Ok(());
     };
 

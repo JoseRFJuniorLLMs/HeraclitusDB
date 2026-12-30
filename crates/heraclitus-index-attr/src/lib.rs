@@ -937,11 +937,19 @@ impl AttrIndex {
         // v7 exige replay dos formatos anteriores: estes podem conter
         // postings de _agent/_kind forjados por atributos do cliente.
         // CRC e descodificação continuam em streaming.
-        match Self::abrir_corrente_em_streaming(&path) {
+        let chave = heraclitus_views::ckpt::chave_de(dir.as_ref());
+        let selado = heraclitus_views::ckpt::esta_selado(&path);
+        let lido = match (selado, &chave) {
+            (true, Some(chave)) => Self::abrir_selado(&path, chave),
+            (true, None) => Ok(Some(None)),
+            (false, _) => Self::abrir_corrente_em_streaming(&path),
+        };
+        match lido {
             Ok(Some(Some(inner))) => (
                 AttrIndex {
                     inner,
-                    dirty: Default::default(),
+                    // Em claro numa base que cifra: regravar no próximo save.
+                    dirty: (chave.is_some() && !selado).into(),
                 },
                 AberturaCheckpoint::Carregado,
             ),
@@ -1321,6 +1329,34 @@ impl AttrIndex {
         ))
     }
 
+    /// O mesmo snapshot, selado (ver [`heraclitus_views::ckpt`]). A tag faz as
+    /// vezes do CRC.
+    #[allow(clippy::type_complexity)]
+    fn abrir_selado(
+        path: &Path,
+        chave: &[u8; 32],
+    ) -> std::io::Result<Option<Option<ResidentSnapshot>>> {
+        use std::io::Read;
+        let f = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+        let Ok(mut r) = heraclitus_views::ckpt::SealedReader::new(f, chave, SNAPSHOT_FILE) else {
+            return Ok(Some(None));
+        };
+        let mut versao = [0u8; 2];
+        if r.read_exact(&mut versao).is_err() || u16::from_le_bytes(versao) != FORMAT_CURRENT {
+            return Ok(Some(None));
+        }
+        let snapshot =
+            bincode::serde::decode_from_std_read::<CompressedSnapshot, _, _>(&mut r, BINCODE_CFG)
+                .ok();
+        // Ler até ao fim confere a marca do último pedaço.
+        let inteiro = std::io::copy(&mut r, &mut std::io::sink()).is_ok_and(|n| n == 0);
+        Ok(Some(
+            snapshot
+                .filter(|_| inteiro)
+                .and_then(|snapshot| snapshot.expand()),
+        ))
+    }
+
     /// `true` se houve `apply`/`reset` desde o último `save` bem-sucedido.
     pub fn is_dirty(&self) -> bool {
         self.dirty.load(std::sync::atomic::Ordering::Acquire)
@@ -1356,7 +1392,18 @@ impl AttrIndex {
         let cabeca = FORMAT_CURRENT.to_le_bytes();
         let dst = dir.as_ref().join(SNAPSHOT_FILE);
         let tmp = dir.as_ref().join(format!("{SNAPSHOT_FILE}.tmp"));
-        {
+        if let Some(chave) = heraclitus_views::ckpt::chave_de(dir.as_ref()) {
+            use std::io::Write;
+            let f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp)?);
+            let mut w = heraclitus_views::ckpt::SealedWriter::new(f, &chave, SNAPSHOT_FILE)?;
+            w.write_all(&cabeca)?;
+            bincode::serde::encode_into_std_write(&comprimido, &mut w, BINCODE_CFG)
+                .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+            w.terminar()?
+                .into_inner()
+                .map_err(|e| HeraclitusError::from(e.into_error()))?
+                .sync_all()?;
+        } else {
             use std::io::{Seek, SeekFrom, Write};
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(MAGIC_V2)?;

@@ -98,6 +98,7 @@ const KNOWN_KEYS: &[&str] = &[
     "distill_interval_secs",
     "auth_token",
     "access_credentials",
+    "credentials_file",
     "tls_cert_path",
     "tls_key_path",
     "tls_client_ca_path",

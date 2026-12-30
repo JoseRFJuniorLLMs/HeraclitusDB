@@ -15,6 +15,7 @@ pub mod flight_grpc; // SPEC-016: protocolo Arrow Flight real (gRPC, tonic 0.14)
 pub mod grpc;
 #[cfg(feature = "agent")]
 pub mod platform_source; // SPEC-0074/0075/0076: o plano de evidência de agentes
+pub mod recusas; // quem foi impedido, no log
 pub mod rest;
 pub mod telemetry_probe;
 pub mod trusted_admin;
@@ -384,6 +385,7 @@ async fn serve_inner(
         );
     }
     let autenticador_rest = authenticator.clone();
+    let autenticador_grpc = authenticator.clone();
     let auth = move |req| authenticator.authenticate(req);
     // O cliente (heraclitus-client/src/lib.rs:102) e o transporte do raft
     // (heraclitus-raft/src/grpc.rs:145) assumem 256 MiB nos dois sentidos, mas
@@ -401,14 +403,19 @@ async fn serve_inner(
     // planner, não por este número.
     const MAX_MSG: usize = 256 * 1024 * 1024;
     let svc = tonic::service::interceptor::InterceptedService::new(
-        HeraclitusServer::new(grpc::Service::new_with_sentinel(
-            engine.clone(),
-            sentinel_runtime.clone(),
-        ))
+        HeraclitusServer::new(
+            grpc::Service::new_with_sentinel(engine.clone(), sentinel_runtime.clone())
+                .com_autenticador(autenticador_grpc.clone()),
+        )
         .max_decoding_message_size(grpc::MAX_REQUEST_BYTES)
         .max_encoding_message_size(MAX_MSG),
         auth,
     );
+    let svc = recusas::ComRecusas::new(svc, engine.clone(), autenticador_grpc.clone(), "gRPC");
+    let credenciais_task = config
+        .credentials_file
+        .clone()
+        .map(|f| vigiar_credenciais(f, autenticador_grpc, engine.clone()));
     // As tres linhas dizem tres coisas DIFERENTES de proposito. Antes havia so
     // "HTTP Basic EXIGIDO", que ao lado da linha do gRPC ("Bearer + RBAC
     // EXIGIDO · N principal(is)") levava o operador a concluir que as duas
@@ -453,6 +460,7 @@ async fn serve_inner(
     let rest_listener = tokio::net::TcpListener::bind(rest_addr).await?;
     boot.ok_line("Servidor REST (axum)", &format!("http://{rest_addr}"));
     let rest_task = tokio::spawn(async move {
+        let rest = rest.into_make_service_with_connect_info::<std::net::SocketAddr>();
         let _ = axum::serve(rest_listener, rest).await;
     });
 
@@ -1336,6 +1344,9 @@ async fn serve_inner(
     if let Some(t) = v6_packing_task {
         t.abort();
     }
+    if let Some(t) = credenciais_task {
+        t.abort();
+    }
     if let Some(t) = v6_seal_task {
         t.abort();
     }
@@ -1493,6 +1504,42 @@ pub(crate) fn incoming_sem_nagle(
     listener: tokio::net::TcpListener,
 ) -> tonic::transport::server::TcpIncoming {
     tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true))
+}
+
+/// Relê o ficheiro de credenciais quando ele muda. Um ficheiro inválido não
+/// derruba nem abre nada: ficam as credenciais anteriores, com erro no diário do
+/// processo e no log do banco.
+fn vigiar_credenciais(
+    ficheiro: std::path::PathBuf,
+    autenticador: Arc<auth::Authenticator>,
+    engine: Arc<Engine>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let ler = |f: &std::path::Path| std::fs::read(f).ok();
+        let mut visto = ler(&ficheiro);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let agora = ler(&ficheiro);
+            if agora == visto {
+                continue;
+            }
+            visto = agora;
+            let resultado = heraclitus_core::config::ler_credenciais(&ficheiro)
+                .and_then(|novas| autenticador.recarregar(&novas));
+            match &resultado {
+                Ok(()) => tracing::warn!("credenciais recarregadas"),
+                Err(erro) => tracing::error!(%erro, "credenciais NÃO recarregadas"),
+            }
+            let engine = engine.clone();
+            let ok = resultado.is_ok();
+            let _ = tokio::task::spawn_blocking(move || {
+                engine.audit_admin("credentials-reload", ok, "servidor")
+            })
+            .await;
+        }
+    })
 }
 
 #[cfg(test)]

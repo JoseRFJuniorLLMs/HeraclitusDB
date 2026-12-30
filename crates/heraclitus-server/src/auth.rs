@@ -1,11 +1,14 @@
 use heraclitus_core::{AccessCredential, AccessRole, HeraclitusConfig, HeraclitusError};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tonic::{Request, Status};
 
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub name: String,
     pub roles: Arc<Vec<AccessRole>>,
+    /// BLAKE3 do token com que entrou, para se saber se ainda vale numa ligação
+    /// longa. `None` quando não houve credencial.
+    pub credencial: Option<[u8; 32]>,
 }
 
 impl Principal {
@@ -14,9 +17,14 @@ impl Principal {
     }
 }
 
-#[derive(Clone)]
+type Credenciais = Arc<Vec<(Principal, [u8; 32])>>;
+
 pub struct Authenticator {
-    credentials: Arc<Vec<(Principal, [u8; 32])>>,
+    /// Trocáveis em marcha ([`Authenticator::recarregar`]): uma credencial
+    /// revogada só deixava de valer no reinício seguinte.
+    credentials: RwLock<Credenciais>,
+    /// Os hashes que vêm da configuração (`auth_token`) e não do ficheiro.
+    fixas: Vec<(Principal, [u8; 32])>,
     auth_required: bool,
     /// Ha credenciais que carregam PAPEIS (`access_credentials`), por oposicao
     /// ao `auth_token` unico legado, que e sempre Admin.
@@ -30,34 +38,58 @@ pub struct Authenticator {
 
 impl Authenticator {
     pub fn from_config(config: &HeraclitusConfig) -> Result<Self, HeraclitusError> {
-        let mut credentials = Vec::new();
-        for credential in &config.access_credentials {
-            credentials.push((
-                principal(credential),
-                decode_digest(&credential.token_blake3).map_err(|e| {
-                    HeraclitusError::Config(format!(
-                        "token_blake3 inválido para {}: {e}",
-                        credential.principal
-                    ))
-                })?,
-            ));
-        }
+        let mut credentials = descodificar(&config.access_credentials)?;
+        let mut fixas = Vec::new();
         // Compatibilidade de transição: o token único antigo conserva poder de
         // admin, mas production_mode o proíbe na validação de configuração.
         if let Some(token) = &config.auth_token {
-            credentials.push((
+            let digest = *blake3::hash(token.as_bytes()).as_bytes();
+            fixas.push((
                 Principal {
                     name: "legacy-admin".into(),
                     roles: Arc::new(vec![AccessRole::Admin]),
+                    credencial: Some(digest),
                 },
-                *blake3::hash(token.as_bytes()).as_bytes(),
+                digest,
             ));
+            credentials.extend(fixas.iter().cloned());
         }
         Ok(Self {
             auth_required: !credentials.is_empty(),
             com_papeis: !config.access_credentials.is_empty(),
-            credentials: Arc::new(credentials),
+            credentials: RwLock::new(Arc::new(credentials)),
+            fixas,
         })
+    }
+
+    /// Substitui as credenciais com papéis. Uma lista vazia é recusada: abriria
+    /// o servidor a toda a gente, e o mais provável é ser um ficheiro truncado.
+    pub fn recarregar(&self, novas: &[AccessCredential]) -> Result<(), HeraclitusError> {
+        if novas.is_empty() {
+            return Err(HeraclitusError::Config(
+                "a lista de credenciais ficou vazia; mantêm-se as anteriores".into(),
+            ));
+        }
+        let mut credentials = descodificar(novas)?;
+        credentials.extend(self.fixas.iter().cloned());
+        *self.credentials.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(credentials);
+        Ok(())
+    }
+
+    fn actuais(&self) -> Credenciais {
+        self.credentials
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `true` se a credencial com que `p` entrou ainda existe e ainda lhe dá
+    /// `papel`. Para as ligações longas, que só se autenticam ao abrir.
+    pub fn ainda_vale(&self, p: &Principal, papel: AccessRole) -> bool {
+        !self.auth_required
+            || self.actuais().iter().any(|(actual, digest)| {
+                Some(*digest) == p.credencial && actual.name == p.name && actual.allows(papel)
+            })
     }
 
     pub fn is_required(&self) -> bool {
@@ -81,11 +113,12 @@ impl Authenticator {
             return Some(Principal {
                 name: "local-loopback".into(),
                 roles: Arc::new(vec![AccessRole::Admin]),
+                credencial: None,
             });
         }
         let segredo = segredo.filter(|s| !s.is_empty())?;
         let got = blake3::hash(segredo.as_bytes());
-        self.credentials
+        self.actuais()
             .iter()
             .find(|(_, expected)| crate::rest::ct_eq(got.as_bytes(), expected))
             .map(|(principal, _)| principal.clone())
@@ -121,11 +154,23 @@ impl Authenticator {
     }
 }
 
-fn principal(credential: &AccessCredential) -> Principal {
-    Principal {
-        name: credential.principal.clone(),
-        roles: Arc::new(credential.roles.clone()),
-    }
+fn descodificar(
+    credenciais: &[AccessCredential],
+) -> Result<Vec<(Principal, [u8; 32])>, HeraclitusError> {
+    credenciais
+        .iter()
+        .map(|c| {
+            let digest = decode_digest(&c.token_blake3).map_err(|e| {
+                HeraclitusError::Config(format!("token_blake3 inválido para {}: {e}", c.principal))
+            })?;
+            let p = Principal {
+                name: c.principal.clone(),
+                roles: Arc::new(c.roles.clone()),
+                credencial: Some(digest),
+            };
+            Ok((p, digest))
+        })
+        .collect()
 }
 
 fn decode_digest(hex: &str) -> Result<[u8; 32], &'static str> {

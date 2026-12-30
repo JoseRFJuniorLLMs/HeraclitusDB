@@ -171,14 +171,19 @@ pub struct ConsoleConfig {
     /// aprovação — em vez de deixar alguém supor que tem RBAC a sério. Para
     /// identidade por pessoa, é `[agent_gateway.identity] mode = "oidc"`.
     pub basic_auth: String,
+    /// Aceita a Consola fora do loopback sem credencial nenhuma. Existe para um
+    /// contentor cujo porto só é publicado no loopback do anfitrião; fora disso
+    /// é dar todos os papéis a quem alcançar o porto.
+    pub allow_anonymous: bool,
 }
 
 impl Default for ConsoleConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            addr: "0.0.0.0:8080".to_string(),
+            addr: "127.0.0.1:8080".to_string(),
             basic_auth: String::new(),
+            allow_anonymous: false,
         }
     }
 }
@@ -382,6 +387,19 @@ impl AgentBlackBoxConfig {
                  com o módulo de agentes desligado: use um endereço loopback, \
                  configure agent_black_box.console.basic_auth (ou identity OIDC) \
                  ou desligue-a com agent_black_box.console.enabled = false",
+                self.console.addr
+            )));
+        }
+        if self.console.enabled
+            && !self.console.addr.is_empty()
+            && !is_loopback(&self.console.addr)
+            && !auth_configured
+            && !self.console.allow_anonymous
+        {
+            return Err(ConfigError::Invalid(format!(
+                "console.addr = `{}` não é loopback e não há credencial: qualquer pessoa na \
+                 rede teria todos os papéis. Configure agent_black_box.console.basic_auth \
+                 (HERACLITUS_AGENT_CONSOLE_BASIC_AUTH) ou identity OIDC, ou use 127.0.0.1",
                 self.console.addr
             )));
         }
@@ -602,16 +620,29 @@ mod tests {
     /// o módulo desligado, por isso o gate de produção do `console.addr` não
     /// pode depender de `enabled`. Antes, o default (`0.0.0.0:8080`, sem
     /// credencial) passava em produção só porque o módulo estava desligado.
+    /// Desde então o default passou a loopback e o gate da credencial vale
+    /// também fora de produção.
     #[test]
-    fn producao_gateia_a_consola_mesmo_com_o_modulo_desligado() {
+    fn a_consola_na_rede_exige_credencial_mesmo_com_o_modulo_desligado() {
         let mut c = AgentBlackBoxConfig::default();
+        assert_eq!(c.console.addr, "127.0.0.1:8080");
+        assert!(c.validate(false, false, false).is_ok());
+        c.console.addr = "0.0.0.0:8080".into();
         assert!(!c.enabled, "o pressuposto do teste é o default desligado");
         let err = c.validate(true, false, false).unwrap_err().to_string();
         assert!(err.contains("console.addr"), "{err}");
         assert!(c.validate(true, true, false).is_err(), "TLS sem auth");
         assert!(c.validate(true, false, true).is_err(), "auth sem TLS");
         assert!(c.validate(true, true, true).is_ok());
-        assert!(c.validate(false, false, false).is_ok(), "dev não é gateado");
+        assert!(c.validate(false, false, false).is_err(), "dev sem auth");
+        assert!(c.validate(false, false, true).is_ok(), "dev com auth");
+        c.console.allow_anonymous = true;
+        assert!(c.validate(false, false, false).is_ok(), "opt-in explícito");
+        assert!(
+            c.validate(true, false, false).is_err(),
+            "o opt-in não vale em produção"
+        );
+        c.console.allow_anonymous = false;
 
         c.console.addr = "127.0.0.1:8080".into();
         assert!(c.validate(true, false, false).is_ok(), "loopback é aceite");

@@ -72,7 +72,9 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
     assert!(!shredded.attrs.contains_key("actor_name"));
     assert!(!shredded.attrs.contains_key("source_ip"));
     assert!(shredded.embedding.is_none());
-    assert!(shredded.attrs.contains_key("__heraclitus_idempotency_key"));
+    // A chave de idempotência é escolhida pelo cliente e costuma levar dados
+    // dele (um CPF, um número de processo): vai com o resto.
+    assert!(!shredded.attrs.contains_key("__heraclitus_idempotency_key"));
 
     drop(log);
     let reopened = Log::open_with_keystore(

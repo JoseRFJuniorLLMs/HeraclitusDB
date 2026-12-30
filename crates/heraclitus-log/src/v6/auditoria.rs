@@ -62,6 +62,22 @@ pub fn auditar_raiz(raiz: &Path) -> V6Result<AuditoriaDaRaiz> {
     }
 }
 
+/// `true` se `raiz` é uma base que ainda não selou segmento nenhum: há
+/// `segments/`, sem ficheiros selados, e nunca se escreveu um catálogo. É o
+/// estado normal de uma base nova, e não um catálogo perdido.
+pub fn sem_segmentos_selados(raiz: &Path) -> V6Result<bool> {
+    let segmentos = raiz.join("segments");
+    if !segmentos.is_dir() {
+        return Ok(false);
+    }
+    let inventario = discover(&segmentos)?;
+    let store = ManifestStore::open_read_only(raiz.join("manifests"))?;
+    Ok(inventario.raw.is_empty()
+        && inventario.packed.is_empty()
+        && store.generations()?.is_empty()
+        && !store.current_path().exists())
+}
+
 fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRaiz> {
     let segmentos = raiz.join("segments");
     if !segmentos.is_dir() {

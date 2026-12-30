@@ -23,7 +23,9 @@
 //! global ao processo, por isso este é o ÚNICO teste do binário.
 
 use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
+use heraclitus_crypto::{stream::SealedReader, KeyStore};
 use heraclitus_server::engine::Engine;
+use std::io::Read;
 
 /// O prefixo é o que o keystore por agente usa para derivar a chave da titular.
 const TITULAR: &str = "titular:hmac-sha256:carlos";
@@ -52,40 +54,35 @@ fn config(dir: &std::path::Path) -> HeraclitusConfig {
 /// chama `ckpt::save` incondicionalmente (mesmo com estado vazio), portanto o
 /// snapshot existe em TODOS os pontos de observação: exigi-lo aqui não é uma
 /// exigência a mais, é o invariante que dá sentido às asserções.
-fn bytes_do_snapshot(dir: &std::path::Path) -> Vec<u8> {
+fn abrir_snapshot(dir: &std::path::Path, chave: &[u8; 32]) -> std::io::Result<Vec<u8>> {
     let p = dir.join("views").join("text.ckpt");
-    std::fs::read(&p)
-        .unwrap_or_else(|e| panic!("{} tinha de existir neste ponto: {e}", p.display()))
+    let f = std::fs::File::open(&p)
+        .unwrap_or_else(|e| panic!("{} tinha de existir neste ponto: {e}", p.display()));
+    let mut claro = Vec::new();
+    SealedReader::new(f, chave, "text")?.read_to_end(&mut claro)?;
+    Ok(claro)
 }
 
-/// A asserção é sobre os BYTES em disco, não sobre o que o índice responde em
-/// RAM: o que o crypto-shred promete é que o plaintext derivado deixa de
-/// existir em DISCO. O snapshot do índice de texto é um `bincode` sem
-/// compressão de `HashMap<String, ...>` — os termos aparecem literais lá
-/// dentro, e é esse o dado que não pode sobreviver à destruição da chave.
-///
-/// Auditoria 2026-09-05, vaga 2 (R124): a varredura é a TODOS os ficheiros
-/// regulares de `views/`, e não só ao `text.ckpt` de hoje, para que o
-/// plaintext não possa escapar para um ficheiro irmão (um `.tmp` órfão, uma
-/// rotação de backup, um formato segmentado futuro) e continuar a dar o teste
-/// por verde.
-fn plaintext_nas_views(dir: &std::path::Path) -> bool {
-    // Impõe primeiro a existência do snapshot canónico: sem isto a varredura
-    // de um directório vazio responderia "sem plaintext" com toda a calma.
-    let _ = bytes_do_snapshot(dir);
-    std::fs::read_dir(dir.join("views"))
+fn chave_derivada(dir: &std::path::Path) -> [u8; 32] {
+    KeyStore::open(dir.join("keys"))
         .unwrap()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .any(|e| {
-            // `unwrap_or_default` é legítimo AQUI: varredura best-effort de
-            // ficheiros que podem desaparecer sob concorrência, e o invariante
-            // de existência já foi imposto acima.
-            let bytes = std::fs::read(e.path()).unwrap_or_default();
-            bytes
-                .windows(SEGREDO.len())
-                .any(|janela| janela == SEGREDO.as_bytes())
-        })
+        .derived_state_key()
+        .unwrap()
+}
+
+/// O que o crypto-shred promete é que o plaintext derivado deixa de se poder
+/// LER do disco. Desde que os snapshots vão selados (auditoria 2026-12-30),
+/// procurar os termos nos bytes crus passa sempre; procura-se no que a chave
+/// guardada na pasta de dados abre, que é o que um perito com o disco teria.
+fn plaintext_nas_views(dir: &std::path::Path) -> bool {
+    let contem = |b: &[u8]| b.windows(SEGREDO.len()).any(|j| j == SEGREDO.as_bytes());
+    for e in std::fs::read_dir(dir.join("views")).unwrap().flatten() {
+        if e.path().is_file() {
+            let cru = std::fs::read(e.path()).unwrap();
+            assert!(!contem(&cru), "{} em claro", e.path().display());
+        }
+    }
+    contem(&abrir_snapshot(dir, &chave_derivada(dir)).unwrap())
 }
 
 #[test]
@@ -111,6 +108,8 @@ fn shred_com_replay_saltado_reescreve_os_snapshots_das_views() {
         "montagem: o snapshot das views tinha de conter o plaintext antes do shred"
     );
 
+    let chave_antiga = chave_derivada(dir.path());
+
     // 2) Sessão com o replay SALTADO — o modo que este achado assume em uso, e
     //    onde o `crypto_shred` continua exposto por gRPC.
     {
@@ -135,6 +134,10 @@ fn shred_com_replay_saltado_reescreve_os_snapshots_das_views() {
         "o crypto-shred não reescreveu o snapshot das views: o plaintext derivado \
          da titular continua em disco depois de a chave ter sido destruída"
     );
+
+    // E uma cópia do snapshot PRÉ-shred também já não se abre com a pasta.
+    assert_ne!(chave_antiga, chave_derivada(dir.path()));
+    assert!(abrir_snapshot(dir.path(), &chave_antiga).is_err());
 
     // 3) Arranque NORMAL seguinte: `catch_up` restaura os snapshots do disco e
     //    volta a gravá-los (fast boot). O plaintext não pode reaparecer em

@@ -41,8 +41,56 @@ use std::path::{Path, PathBuf};
 /// regravados no formato novo no checkpoint seguinte.
 pub mod ckpt {
     use super::HeraclitusError;
+    use heraclitus_crypto::stream::STREAM_MAGIC;
+    pub use heraclitus_crypto::stream::{SealedReader, SealedWriter};
+    use std::collections::HashMap;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, RwLock};
+
+    /// Chave de cada directório de checkpoints, quando a base cifra em repouso.
+    ///
+    /// Vive aqui e não em cada view porque o `View::checkpoint` só recebe o
+    /// directório: as views não sabem da cifra, e assim nenhuma se pode
+    /// esquecer dela. Os checkpoints guardam os VALORES dos atributos e do
+    /// texto; em claro, anulavam a cifra do log ao lado.
+    static CHAVES: LazyLock<RwLock<HashMap<PathBuf, [u8; 32]>>> = LazyLock::new(Default::default);
+
+    pub fn definir_chave(dir: &Path, chave: Option<[u8; 32]>) {
+        let mut m = CHAVES.write().unwrap_or_else(|e| e.into_inner());
+        match chave {
+            Some(k) => m.insert(dir.to_path_buf(), k),
+            None => m.remove(dir),
+        };
+    }
+
+    pub fn chave_de(dir: &Path) -> Option<[u8; 32]> {
+        CHAVES
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(dir)
+            .copied()
+    }
+
+    /// `true` se `dir` tem chave e ainda guarda um checkpoint em claro, escrito
+    /// antes de a cifra dos checkpoints existir: há que o regravar.
+    pub fn ha_checkpoint_em_claro(dir: &Path) -> bool {
+        chave_de(dir).is_some()
+            && std::fs::read_dir(dir).is_ok_and(|rd| {
+                rd.flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "ckpt"))
+                    .any(|p| !esta_selado(&p))
+            })
+    }
+
+    pub fn esta_selado(path: &Path) -> bool {
+        let mut m = [0u8; STREAM_MAGIC.len()];
+        std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut m))
+            .is_ok()
+            && &m == STREAM_MAGIC
+    }
 
     const MAGIC: &[u8; 4] = b"HRKV";
     const VERSAO: u16 = 1;
@@ -72,7 +120,17 @@ pub mod ckpt {
         value: &T,
     ) -> Result<(), HeraclitusError> {
         let tmp = dir.join(format!("{name}.ckpt.tmp"));
-        {
+        if let Some(chave) = chave_de(dir) {
+            let f = std::fs::File::create(&tmp)?;
+            let mut w =
+                SealedWriter::new(std::io::BufWriter::with_capacity(64 << 10, f), &chave, name)?;
+            bincode::serde::encode_into_std_write(value, &mut w, bincode::config::standard())
+                .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+            w.terminar()?
+                .into_inner()
+                .map_err(|e| HeraclitusError::from(e.into_error()))?
+                .sync_all()?;
+        } else {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&[0u8; CABECALHO])?;
             let mut w = Contador {
@@ -127,7 +185,15 @@ pub mod ckpt {
                 return Ok(None);
             }
         };
-        match ler(&mut f) {
+        let lido = if esta_selado(&path) {
+            match chave_de(dir) {
+                Some(chave) => ler_selado(&mut f, &chave, name),
+                None => Err("está cifrado e a cifra em repouso está desligada".into()),
+            }
+        } else {
+            ler(&mut f)
+        };
+        match lido {
             Ok(v) => Ok(Some(v)),
             Err(motivo) => {
                 tracing::warn!(path = %path.display(), motivo = %motivo,
@@ -135,6 +201,23 @@ pub mod ckpt {
                      (arranque mais lento, sem perda de dados)");
                 Ok(None)
             }
+        }
+    }
+
+    fn ler_selado<T: serde::de::DeserializeOwned>(
+        f: &mut std::fs::File,
+        chave: &[u8; 32],
+        name: &str,
+    ) -> Result<T, String> {
+        let r = std::io::BufReader::with_capacity(1 << 20, f);
+        let mut r = SealedReader::new(r, chave, name).map_err(|e| e.to_string())?;
+        let valor = bincode::serde::decode_from_std_read(&mut r, bincode::config::standard())
+            .map_err(|e| format!("corpo selado não descodifica: {e}"))?;
+        // Ler até ao fim: é o que confere a marca do último pedaço.
+        match std::io::copy(&mut r, &mut std::io::sink()) {
+            Ok(0) => Ok(valor),
+            Ok(_) => Err("bytes a mais depois do corpo".into()),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -474,6 +557,9 @@ impl ViewRegistry {
             self.watermarks_vec[i] = do_snapshot;
             self.checkpoint_watermarks[i] = Some(do_snapshot);
             self.dirty[i] = false;
+        }
+        if ckpt::ha_checkpoint_em_claro(&dir) {
+            self.dirty.fill(true);
         }
 
         let from = self

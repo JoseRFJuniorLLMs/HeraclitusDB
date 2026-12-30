@@ -106,12 +106,15 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
     }
     let root = std::fs::canonicalize(root)?;
     let store = ManifestStore::open_read_only(root.join("manifests"))?;
-    let loaded = store.load()?.ok_or_else(|| {
-        corrupt(
+    let Some(loaded) = store.load()? else {
+        if super::auditoria::sem_segmentos_selados(&root)? {
+            return Ok(StorageDoctorReport::default());
+        }
+        return Err(corrupt(
             "hrkl v6 storage doctor",
             "no valid HRKM generation could be loaded",
-        )
-    })?;
+        ));
+    };
     let manifest = &loaded.manifest;
     let mut report = StorageDoctorReport {
         manifest_generation: loaded.generation,
@@ -545,5 +548,24 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "GENERATION_MISSING"));
+    }
+
+    #[test]
+    fn uma_base_que_ainda_nao_selou_nada_nao_esta_corrompida() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        log.append(Episode::new("a", EventKind::Observation, b"x".to_vec()))
+            .unwrap();
+        drop(log);
+        let r = doctor_storage(dir.path()).unwrap();
+        assert!(r.is_clean() && r.segments == 0, "{}", r.render());
+
+        // Com um segmento selado e o catálogo perdido, continua a ser grave.
+        let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        log.seal_active().unwrap();
+        drop(log);
+        std::fs::remove_dir_all(dir.path().join("manifests")).unwrap();
+        std::fs::create_dir(dir.path().join("manifests")).unwrap();
+        assert!(doctor_storage(dir.path()).is_err());
     }
 }

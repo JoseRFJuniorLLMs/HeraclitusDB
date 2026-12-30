@@ -177,8 +177,12 @@ pub fn router_with_sentinel(
     // A meta-auditoria fica DENTRO da autenticação (camada aplicada antes =
     // mais interior): só corre para pedidos autenticados e já vê o
     // `Principal` que a auth resolveu.
-    let auditado = aplicar_meta_auditoria(routes, engine);
-    let protegido = aplicar_auth(auditado, PoliticaRest::nova(basic_auth, autenticador));
+    let auditado = aplicar_meta_auditoria(routes, engine.clone());
+    let protegido = aplicar_auth(
+        auditado,
+        PoliticaRest::nova(basic_auth, autenticador),
+        engine,
+    );
     // O CORS fica por FORA da autenticação: o browser envia o preflight
     // `OPTIONS` sem credenciais nenhumas, portanto se a auth o apanhasse
     // primeiro devolveria 401 e o pedido real nem chegava a ser feito.
@@ -331,6 +335,7 @@ impl PoliticaRest {
                 return Some(Principal {
                     name: self.utilizador_legado.as_ref().clone(),
                     roles: Arc::new(vec![AccessRole::Admin]),
+                    credencial: None,
                 });
             }
         }
@@ -361,6 +366,7 @@ impl PoliticaRest {
         Some(Principal {
             name: "rest-sem-auth".into(),
             roles: Arc::new(vec![AccessRole::Admin]),
+            credencial: None,
         })
     }
 }
@@ -476,9 +482,22 @@ fn aplicar_meta_auditoria(routes: Router, engine: Arc<Engine>) -> Router {
     }))
 }
 
-fn aplicar_auth(routes: Router, politica: PoliticaRest) -> Router {
+fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::Recusa {
+    crate::recusas::Recusa {
+        superficie: "REST",
+        operacao: texto_de_auditoria(req.method(), req.uri()),
+        principal: principal.map(|p| p.name.clone()),
+        origem: req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip().to_string()),
+    }
+}
+
+fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> Router {
     routes.layer(middleware::from_fn(move |req: Request, next: Next| {
         let politica = politica.clone();
+        let engine = engine.clone();
         async move {
             let cabecalho = req
                 .headers()
@@ -494,8 +513,11 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest) -> Router {
                 (None, resolvido) => resolvido.unwrap_or_else(|| Principal {
                     name: "anonimo".into(),
                     roles: Arc::new(Vec::new()),
+                    credencial: None,
                 }),
                 (Some(_), None) => {
+                    let r = recusa_rest(&req, None);
+                    crate::recusas::registar(&engine, r).await;
                     return Response::builder()
                         .status(StatusCode::UNAUTHORIZED)
                         .header(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")
@@ -504,6 +526,8 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest) -> Router {
                 }
                 (Some(papel), Some(principal)) => {
                     if !principal.allows(papel) {
+                        let r = recusa_rest(&req, Some(&principal));
+                        crate::recusas::registar(&engine, r).await;
                         return (
                             StatusCode::FORBIDDEN,
                             Json(serde_json::json!({

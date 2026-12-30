@@ -47,6 +47,7 @@ async fn arrancar(basic_auth: &str, otlp_require_auth: bool) -> Fixo {
             require_auth: otlp_require_auth,
         },
         console: ConsoleConfig {
+            allow_anonymous: false,
             enabled: false,
             addr: String::new(),
             basic_auth: basic_auth.to_string(),

@@ -81,11 +81,21 @@ impl AgentPlane {
         &mut self,
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<(), HeraclitusError> {
-        let truthy =
-            |v: &str| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        if let Some(v) = var("HERACLITUS_AGENT_ENABLED") {
-            self.black_box.enabled = truthy(&v);
-        }
+        let interruptor = |nome: &str, destino: &mut bool| -> Result<(), HeraclitusError> {
+            if let Some(v) = var(nome).filter(|v| !v.trim().is_empty()) {
+                *destino = heraclitus_core::config::parse_strict_bool(nome, &v)?;
+            }
+            Ok(())
+        };
+        interruptor("HERACLITUS_AGENT_ENABLED", &mut self.black_box.enabled)?;
+        interruptor(
+            "HERACLITUS_AGENT_CONSOLE_ENABLED",
+            &mut self.black_box.console.enabled,
+        )?;
+        interruptor(
+            "HERACLITUS_AGENT_CONSOLE_ALLOW_ANONYMOUS",
+            &mut self.black_box.console.allow_anonymous,
+        )?;
         if let Some(v) = var("HERACLITUS_AGENT_TENANT") {
             self.black_box.tenant_id = v;
         }
@@ -112,12 +122,14 @@ impl AgentPlane {
         if let Some(v) = var("HERACLITUS_AGENT_CONSOLE_BASIC_AUTH") {
             self.black_box.console.basic_auth = v;
         }
-        if let Some(v) = var("HERACLITUS_AGENT_OTLP_REQUIRE_AUTH") {
-            self.black_box.otlp.require_auth = truthy(&v);
-        }
-        if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_ENABLED") {
-            self.gateway.enabled = truthy(&v);
-        }
+        interruptor(
+            "HERACLITUS_AGENT_OTLP_REQUIRE_AUTH",
+            &mut self.black_box.otlp.require_auth,
+        )?;
+        interruptor(
+            "HERACLITUS_AGENT_GATEWAY_ENABLED",
+            &mut self.gateway.enabled,
+        )?;
         if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_MODE") {
             self.gateway.mode = GatewayMode::parse(&v).ok_or_else(|| {
                 HeraclitusError::Config(format!(
@@ -435,6 +447,7 @@ upstream_url = "http://mcp:9000"
         };
         let mut plane = AgentPlane::default();
         assert!(!plane.enabled(), "pressuposto: módulo desligado");
+        plane.black_box.console.addr = "0.0.0.0:8080".into();
         let err = plane.validate(&host).unwrap_err().to_string();
         assert!(err.contains("console.addr"), "{err}");
 

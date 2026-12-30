@@ -33,6 +33,8 @@
 //! plaintext content never starts with it, so a mixed log (old plaintext +
 //! new ciphertext) reads correctly.
 
+pub mod stream;
+
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use dashmap::DashMap;
@@ -57,6 +59,12 @@ const RECORD_AAD_V2_DOMAIN: &[u8] = b"heraclitus-record-aad-v2\0";
 
 /// Tombstone substituted for content whose key was crypto-shredded.
 pub const SHREDDED: &[u8] = b"[shredded]";
+
+/// Texto devolvido quando a chave NÃO está na keystore e também não há registo
+/// de ter sido destruída. Pode ser um restauro sem a pasta das chaves, e não se
+/// confunde com um apagamento: confundi-los dizia "apagado" a quem perdeu a
+/// pasta, e escondia a perda.
+pub const KEY_MISSING: &[u8] = b"[key missing]";
 
 /// Versão do envelope selado, decidida pelo magic prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,6 +241,9 @@ pub fn legacy_record_binding(blob: &[u8], ctx: &RecordContext<'_>) -> Option<[u8
     hash.update(blob);
     Some(*hash.finalize().as_bytes())
 }
+
+/// Extensão própria: não é a chave de um titular e o `agent_count` não a conta.
+const DERIVED_KEY_FILE: &str = "derived-state.k1";
 
 /// Per-agent key store. One key file per agent so a single agent can be
 /// crypto-shredded by destroying exactly one file.
@@ -732,6 +743,60 @@ impl KeyStore {
         // e um crypto-shred que reverte devolve acesso a dados que foram
         // declarados apagados.
         sync_dir(&self.dir)?;
+        Ok(true)
+    }
+
+    /// Chave do estado derivado que se grava em disco (checkpoints das views e
+    /// índice de atributos). Criada na primeira vez; perdê-la só custa
+    /// reconstruir as views do log.
+    pub fn derived_state_key(&self) -> io::Result<[u8; 32]> {
+        let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
+        let path = self.dir.join(DERIVED_KEY_FILE);
+        if let Some(k) = Self::read_key_checked(&path)? {
+            return Ok(k);
+        }
+        let mut k = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut k);
+        let tmp = self.dir.join(format!("{DERIVED_KEY_FILE}.tmp"));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp)?;
+            restrict_file_perms(&tmp)?;
+            f.write_all(&k)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        sync_dir(&self.dir)?;
+        Ok(k)
+    }
+
+    /// Troca a chave do estado derivado. Depois de um crypto-shred, os
+    /// checkpoints antigos (inclusive cópias que ficaram no disco) deixam de se
+    /// abrir, e não só os do ficheiro que foi reescrito.
+    pub fn rotate_derived_state_key(&self) -> io::Result<[u8; 32]> {
+        {
+            let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
+            match std::fs::remove_file(self.dir.join(DERIVED_KEY_FILE)) {
+                Ok(()) => sync_dir(&self.dir)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.derived_state_key()
+    }
+
+    /// `true` se a pasta nunca foi usada: nem chave de titular, nem registo de
+    /// alguma ter sido destruída, nem a chave do estado derivado — o que se vê
+    /// depois de restaurar sem ela.
+    pub fn is_blank(&self) -> io::Result<bool> {
+        for e in std::fs::read_dir(&self.dir)? {
+            let p = e?.path();
+            if p.ends_with(DERIVED_KEY_FILE)
+                || p.extension().is_some_and(|x| x == "key" || x == "shredded")
+            {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 

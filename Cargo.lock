@@ -3298,6 +3298,7 @@ dependencies = [
  "rand 0.8.7",
  "ratatui",
  "serde_json",
+ "sha2 0.10.9",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -3309,6 +3310,7 @@ dependencies = [
 name = "heraclitus-client"
 version = "3.1.0"
 dependencies = [
+ "blake3",
  "heraclitus-core",
  "heraclitus-log",
  "heraclitus-proto",
@@ -3764,6 +3766,7 @@ dependencies = [
  "bincode",
  "crc32fast",
  "heraclitus-core",
+ "heraclitus-crypto",
  "heraclitus-log",
  "serde",
  "serde_json",

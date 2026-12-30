@@ -61,6 +61,8 @@ pub const MAX_TOP_K: usize = 10_000;
 /// Definida no índice de atributos, que a trata como campo especial (indexa-a
 /// mesmo com valores SKIP_VALUES) — uma só fonte para os dois nunca divergirem
 /// (auditoria recursiva 2026-10-03, iteração 1).
+/// Quem gravou o registo, carimbado pelo servidor.
+pub const PRINCIPAL_ATTR: &str = "__heraclitus_authenticated_principal";
 pub const IDEMPOTENCY_KEY_ATTR: &str = heraclitus_index_attr::IDEMPOTENCY_KEY_FIELD;
 pub const IDEMPOTENCY_HASH_ATTR: &str = heraclitus_index_attr::IDEMPOTENCY_HASH_FIELD;
 
@@ -159,9 +161,39 @@ fn is_compliance_reserved(episode: &Episode) -> bool {
         )
 }
 
+/// Recusa arrancar com a pasta das chaves vazia sobre um log cifrado.
+///
+/// É o que se vê depois de restaurar os dados sem a keystore. Antes o servidor
+/// abria, mostrava tudo como `[shredded]` e passava a cifrar com chaves novas:
+/// quando a pasta certa fosse reposta, os registos novos ficavam sem chave.
+fn recusar_keystore_perdida(ks: &KeyStore, log: &AnyLog) -> Result<(), HeraclitusError> {
+    if !ks.is_blank()? {
+        return Ok(());
+    }
+    // Uma base em claro que acabou de ligar a cifra também tem a pasta vazia:
+    // só um registo cifrado distingue os dois casos. O mais recente é o que
+    // diz, porque a cifra se liga e não se desliga.
+    let head = log.head();
+    let amostra = log.scan_capped(head.saturating_sub(256), head, 256)?;
+    if !amostra
+        .iter()
+        .any(|(_, e)| e.attrs.contains_key(heraclitus_log::KEY_MISSING_ATTR))
+    {
+        return Ok(());
+    }
+    Err(HeraclitusError::Config(
+        "o log está cifrado e a pasta `keys` está vazia: reponha a cópia das chaves antes de \
+         arrancar. Sem ela o conteúdo não se lê, e escrever agora criaria chaves novas"
+            .into(),
+    ))
+}
+
 /// Kinds da meta-auditoria (`audit_query`, `audit_admin`,
 /// `audit_admin_strict`). O relatório de acessos do titular só aceita estes.
 const AUDIT_KINDS: &[&str] = &["AuditQuery", "AuditAdmin"];
+/// Um pedido recusado (ver [`crate::recusas`]). Fora de `AUDIT_KINDS`: não houve
+/// acesso, e o relatório do titular lista acessos.
+pub const AUDIT_DENIED_KIND: &str = "AuditDenied";
 
 /// O mesmo contrato de `is_sentinel_reserved`, para a meta-auditoria.
 ///
@@ -178,12 +210,13 @@ fn is_audit_reserved(episode: &Episode) -> bool {
     episode.agent_id == "heraclitus-audit"
         || matches!(
             &episode.kind,
-            EventKind::Custom(kind) if AUDIT_KINDS.contains(&kind.as_str())
+            EventKind::Custom(kind)
+                if AUDIT_KINDS.contains(&kind.as_str()) || kind == AUDIT_DENIED_KIND
         )
 }
 
 const AUDIT_RESERVADO: &str =
-    "os kinds AuditQuery/AuditAdmin e o agente heraclitus-audit são reservados à meta-auditoria";
+    "os kinds AuditQuery/AuditAdmin/AuditDenied e o agente heraclitus-audit são reservados à meta-auditoria";
 
 /// Uma amostra da memória residente dos índices, em bytes (estimativas pelas
 /// capacidades; ver `Engine::amostrar_memoria_dos_indices`).
@@ -370,6 +403,7 @@ pub struct Engine {
     pub regulatory_cache: Arc<heraclitus_compliance::RegulatoryStateCache>,
     /// Protocolo de administração confiável em duas fases (SPEC-0089).
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
+    limite_de_recusas: crate::recusas::LimiteDeRecusas,
 }
 
 /// Contrato de encaminhamento de escritas pelo consenso. Implementado pelo
@@ -542,6 +576,16 @@ impl Engine {
             ));
             log
         };
+
+        if let Some(ks) = &keystore {
+            recusar_keystore_perdida(ks, &log)?;
+            heraclitus_views::ckpt::definir_chave(
+                &config.data_dir.join("views"),
+                Some(ks.derived_state_key()?),
+            );
+        } else {
+            heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), None);
+        }
 
         // The geometry announces itself: the learned product manifold signature.
         let metric = {
@@ -830,6 +874,7 @@ impl Engine {
             content_lock: Mutex::new(()),
             regulatory_cache: Arc::new(heraclitus_compliance::RegulatoryStateCache::default()),
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
+            limite_de_recusas: Default::default(),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "tier")]
@@ -1034,6 +1079,46 @@ impl Engine {
                 "AVISO DE SEGURANÇA: Falha ao persistir evento de auditoria administrativa \
                  (op: {operation}, principal: {principal}): {err:?}"
             );
+        }
+    }
+
+    pub(crate) fn limite_de_recusas(&self) -> &crate::recusas::LimiteDeRecusas {
+        &self.limite_de_recusas
+    }
+
+    /// Grava um pedido recusado. Não depende de `audit_queries`: uma recusa é
+    /// rara, e é o que se procura depois de um incidente.
+    pub(crate) fn audit_denied(&self, r: &crate::recusas::Recusa, suprimidas: u64) {
+        let mut e = Episode::new(
+            "heraclitus-audit",
+            EventKind::Custom(AUDIT_DENIED_KIND.into()),
+            format!("{} {}", r.superficie, r.operacao).into_bytes(),
+        );
+        e.attrs.insert("audit".into(), "denied".into());
+        e.attrs.insert("ok".into(), "false".into());
+        e.attrs.insert("surface".into(), r.superficie.into());
+        e.attrs.insert("operation".into(), r.operacao.clone());
+        e.attrs.insert(
+            "reason".into(),
+            if r.principal.is_some() {
+                "forbidden"
+            } else {
+                "unauthenticated"
+            }
+            .into(),
+        );
+        if let Some(p) = &r.principal {
+            e.attrs.insert("principal".into(), p.clone());
+        }
+        if let Some(o) = &r.origem {
+            e.attrs.insert("peer".into(), o.clone());
+        }
+        if suprimidas > 0 {
+            e.attrs.insert("suppressed".into(), suprimidas.to_string());
+        }
+        if let Err(erro) = self.append_internal(e) {
+            self.limite_de_recusas.devolver(r, suprimidas);
+            tracing::error!(%erro, operacao = %r.operacao, "recusa não registada no log");
         }
     }
 
@@ -2679,6 +2764,7 @@ impl Engine {
         }
 
         self.memtable.clear();
+        heraclitus_views::ckpt::definir_chave(&self.attr_dir, Some(ks.rotate_derived_state_key()?));
         {
             let mut views = self.views.lock().unwrap();
             views.rebuild(&self.log, None)?;
@@ -2829,11 +2915,12 @@ impl Engine {
                 if episode.agent_id != agent_id {
                     continue;
                 }
-                if episode.content == heraclitus_crypto::SHREDDED
-                    && episode
-                        .attrs
-                        .get("__heraclitus_shredded")
-                        .is_some_and(|v| v == "true")
+                if episode.attrs.contains_key(heraclitus_log::KEY_MISSING_ATTR)
+                    || episode.content == heraclitus_crypto::SHREDDED
+                        && episode
+                            .attrs
+                            .get("__heraclitus_shredded")
+                            .is_some_and(|v| v == "true")
                 {
                     ja_apagado = true;
                 }
@@ -3116,23 +3203,34 @@ impl Engine {
 
         // EventId/ts_hlc são gerados pelo destino e não participam do hash: um
         // retry legítimo cria um Episode novo antes de chegar aqui.
-        let mut canonical = blake3::Hasher::new();
-        serde_json::to_writer(
-            &mut canonical,
-            &(
-                &episode.agent_id,
-                &episode.session_id,
-                &episode.kind,
-                &episode.content,
-                &episode.embedding,
-                &episode.attrs,
-                &episode.valid_from,
-                &episode.valid_to,
-                &episode.parents,
-            ),
-        )
-        .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
-        let payload_hash = canonical.finalize().to_hex().to_string();
+        //
+        // A credencial que gravou também não: é posta pelo servidor, e com ela
+        // no hash o reenvio do mesmo facto por outra credencial (rotação, segunda
+        // instância do produtor) era recusado como conteúdo diferente. O hash
+        // antigo continua a ser aceite para os registos que já existem.
+        let hash_do_pedido = |attrs: &std::collections::BTreeMap<String, String>| {
+            let mut canonical = blake3::Hasher::new();
+            serde_json::to_writer(
+                &mut canonical,
+                &(
+                    &episode.agent_id,
+                    &episode.session_id,
+                    &episode.kind,
+                    &episode.content,
+                    &episode.embedding,
+                    attrs,
+                    &episode.valid_from,
+                    &episode.valid_to,
+                    &episode.parents,
+                ),
+            )
+            .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+            Ok::<_, HeraclitusError>(canonical.finalize().to_hex().to_string())
+        };
+        let mut sem_principal = episode.attrs.clone();
+        sem_principal.remove(PRINCIPAL_ATTR);
+        let payload_hash = hash_do_pedido(&sem_principal)?;
+        let hash_com_principal = hash_do_pedido(&episode.attrs)?;
 
         let _guard = self.idempotency_shard(key).lock().unwrap();
         // `.read()` e não `.write()`: `lookup` é `&self`. Tomar o lock de
@@ -3170,8 +3268,9 @@ impl Engine {
             .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
             let legacy_hash = legacy.finalize().to_hex().to_string();
             if existing.parents == episode.parents
-                && (existing.attrs.get(IDEMPOTENCY_HASH_ATTR) == Some(&payload_hash)
-                    || existing.attrs.get(IDEMPOTENCY_HASH_ATTR) == Some(&legacy_hash))
+                && existing.attrs.get(IDEMPOTENCY_HASH_ATTR).is_some_and(|h| {
+                    *h == payload_hash || *h == hash_com_principal || *h == legacy_hash
+                })
             {
                 return Ok((lsn, true, existing.id.to_string()));
             }

@@ -98,6 +98,7 @@ async fn arrancar(modo: &str) -> Fixo {
             require_auth: false,
         },
         console: ConsoleConfig {
+            allow_anonymous: false,
             enabled: false,
             addr: String::new(),
             basic_auth: String::new(),
