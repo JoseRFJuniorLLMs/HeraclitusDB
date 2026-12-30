@@ -1,6 +1,5 @@
-# ESTADO: chart escrito a 2026-09-02 e NUNCA INSTALADO nem passado por
-# `helm lint` — a máquina onde nasceu não tinha helm nem kubectl. A primeira
-# instalação faz parte da revisão.
+# ESTADO: passa em `helm lint` e `helm template` na CI; nunca foi instalado num
+# cluster por este projeto. A primeira instalação faz parte da revisão.
 
 image:
   repository: heraclitus
@@ -16,7 +15,19 @@ replicas: 1
 service:
   type: ClusterIP
   grpcPort: 7474
-  restPort: 7475
+
+# TLS e credenciais. Vazio ⇒ criam-se na primeira subida e ficam no volume do
+# pod (ver docker/entrypoint.sh). Em produção traga os seus:
+#   tls: um Secret do tipo kubernetes.io/tls (tls.crt, tls.key)
+#   credentials: um Secret com a chave credentials.json
+#     (`heraclitus init-credentials` gera-o; mudar o Secret troca as credenciais
+#     sem reiniciar)
+tls:
+  existingSecret: ""
+  # Nomes e IPs a pôr no certificado autoassinado, além dos do Service.
+  extraNames: []
+credentials:
+  existingSecret: ""
 
 persistence:
   enabled: true

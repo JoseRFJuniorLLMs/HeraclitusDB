@@ -22,3 +22,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 app.kubernetes.io/name: {{ include "heraclitus.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{/* Os nomes por que o Service e cada réplica respondem, para o certificado. */}}
+{{- define "heraclitus.tlsNames" -}}
+{{- $n := include "heraclitus.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $nomes := list $n (printf "%s.%s" $n $ns) (printf "%s.%s.svc" $n $ns) (printf "%s.%s.svc.cluster.local" $n $ns) (printf "*.%s-headless.%s.svc.cluster.local" $n $ns) -}}
+{{- join "," (concat $nomes .Values.tls.extraNames) -}}
+{{- end }}
