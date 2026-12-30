@@ -102,6 +102,10 @@ async fn serve_inner(
     // `HeraclitusConfig` também pode ser construído diretamente por embedding
     // (sem `load`); os gates de segurança precisam valer nos dois caminhos.
     config.validate_security()?;
+    // O provider do rustls escolhe-se aqui e não por omissão: com dois na árvore
+    // (basta uma feature opcional trazer o segundo) o TLS do tonic entra em
+    // pânico. `Err` é já haver um instalado por quem embebe o servidor.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     boot.banner(env!("CARGO_PKG_VERSION"));
     let fsync = match &config.fsync {
         FsyncPolicy::Always => "fsync sempre (durabilidade máxima)".to_string(),

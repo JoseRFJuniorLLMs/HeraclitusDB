@@ -50,6 +50,8 @@ heraclitus-distill = { workspace = true, optional = true }
 arrow-flight = { version = "58", optional = true }
 futures = { version = "0.3", optional = true }
 tonic = { workspace = true }
+# So para instalar o provider de criptografia do TLS; e o mesmo que o tonic usa.
+rustls = { version = "0.23.45", default-features = false, features = ["ring"] }
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["sync"] }

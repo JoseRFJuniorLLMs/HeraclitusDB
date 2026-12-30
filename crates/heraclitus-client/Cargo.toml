@@ -17,3 +17,7 @@ heraclitus-server = { path = "../heraclitus-server" }
 heraclitus-log = { workspace = true }
 heraclitus-core = { workspace = true }
 tempfile = { workspace = true }
+# Certificados de teste, gerados na hora: nenhum fica no repositório.
+p256 = { workspace = true, features = ["pkcs8", "pem"] }
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
+rand = { workspace = true }

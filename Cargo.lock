@@ -3313,10 +3313,13 @@ dependencies = [
  "heraclitus-log",
  "heraclitus-proto",
  "heraclitus-server",
+ "p256",
+ "rand 0.8.7",
  "serde_json",
  "tempfile",
  "tokio",
  "tonic",
+ "x509-cert",
 ]
 
 [[package]]
@@ -3691,6 +3694,7 @@ dependencies = [
  "heraclitus-telemetry-health",
  "heraclitus-tier",
  "heraclitus-views",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
