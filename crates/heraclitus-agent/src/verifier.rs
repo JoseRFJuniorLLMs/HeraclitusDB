@@ -517,6 +517,12 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
             "{n} registo(s) com o conteúdo por ligar à prova: {motivo}"
         ));
     }
+    if manifest.omitted_by_limit > 0 {
+        problems.push(format!(
+            "o pacote declara {} registo(s) deixado(s) de fora pelo tecto da exportação",
+            manifest.omitted_by_limit
+        ));
+    }
     if recibos > 0 {
         problems.push(format!(
             "{recibos} recibo(s) de tempo presente(s) e não validado(s) por este comando"
@@ -577,7 +583,7 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
         VerifyExit::IncompleteSelection
     } else if roots_state == CheckState::Invalid {
         VerifyExit::ProofFailure
-    } else if merkle_state == CheckState::Valid {
+    } else if merkle_state == CheckState::Valid && manifest.omitted_by_limit == 0 {
         VerifyExit::Verified
     } else {
         // Provas em falta não são falha de integridade — são ausência de prova.

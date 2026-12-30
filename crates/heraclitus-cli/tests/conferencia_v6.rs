@@ -177,3 +177,110 @@ fn os_selos_guardados_fora_detectam_uma_reescrita_total() {
     assert!(!s.ok, "{}", s.texto);
     assert!(s.texto.contains("NÃO confere"), "{}", s.texto);
 }
+
+/// A cópia só existia em PowerShell.
+#[test]
+fn copia_confere_se_restaura_se_e_nunca_leva_as_chaves() {
+    let base = tempfile::tempdir().unwrap();
+    let dados = base.path().join("dados");
+    let copias = base.path().join("copias");
+    let log = escrever(&dados, 40, "original");
+    log.seal_active().unwrap();
+    std::fs::create_dir_all(dados.join("keys")).unwrap();
+    std::fs::write(dados.join("keys/61.key"), [7u8; 32]).unwrap();
+    std::fs::create_dir_all(dados.join("views")).unwrap();
+    std::fs::write(dados.join("views/text.ckpt"), b"derivado").unwrap();
+
+    let criar = || cli(&[p("backup"), p("create"), &dados, p("--to"), &copias]);
+    let aberta = criar();
+    assert!(!aberta.ok, "o log ainda está aberto: {}", aberta.texto);
+    assert!(aberta.texto.contains("já está aberto"), "{}", aberta.texto);
+    drop(log);
+
+    let feita = criar();
+    assert!(feita.ok, "{}", feita.texto);
+    assert!(feita.texto.contains("`keys` NÃO vai"), "{}", feita.texto);
+    let copia = std::fs::read_dir(&copias).unwrap().next().unwrap();
+    let copia = copia.unwrap().path();
+    let conteudo = fotografia(&copia);
+    assert!(!conteudo
+        .keys()
+        .any(|c| c.ends_with("keys") || c.ends_with("views")));
+
+    let destino = base.path().join("restaurada");
+    let r = cli(&[p("backup"), p("restore"), &copia, p("--to"), &destino]);
+    assert!(r.ok, "{}", r.texto);
+    let antes = V6Log::open(dados.join("log"), 1 << 20, FsyncPolicy::Always).unwrap();
+    let depois = V6Log::open(destino.join("log"), 1 << 20, FsyncPolicy::Always).unwrap();
+    let ler = |l: &V6Log| {
+        l.scan(0, l.head())
+            .unwrap()
+            .into_iter()
+            .map(|(lsn, e)| (lsn, e.id, e.content))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ler(&antes), ler(&depois));
+    drop((antes, depois));
+    let outra_vez = cli(&[p("backup"), p("restore"), &copia, p("--to"), &destino]);
+    assert!(outra_vez.texto.contains("já existe"), "{}", outra_vez.texto);
+
+    // Um byte trocado, um ficheiro a mais e um a menos.
+    let alvo = conteudo
+        .iter()
+        .find(|(c, b)| c.to_string_lossy().contains("segments") && !b.is_empty())
+        .unwrap();
+    let verificar = || cli(&[p("backup"), p("verify"), &copia]);
+    assert!(verificar().ok);
+    let mut b = alvo.1.clone();
+    b[10] ^= 1;
+    std::fs::write(alvo.0, b).unwrap();
+    assert!(verificar().texto.contains("alterado"));
+    std::fs::remove_file(alvo.0).unwrap();
+    assert!(verificar().texto.contains("falta"));
+    std::fs::write(alvo.0, alvo.1).unwrap();
+    std::fs::write(copia.join("data/intruso"), b"x").unwrap();
+    let r = verificar();
+    assert!(!r.ok && r.texto.contains("a mais"), "{}", r.texto);
+}
+
+/// Sem a keystore, a exportação de uma base cifrada dizia "selecção vazia".
+#[test]
+fn exporta_evidencia_de_uma_base_cifrada() {
+    use heraclitus_agent::store::{AnyLogEvidenceStore, EvidenceLog};
+    use heraclitus_core::StorageFormat;
+    use heraclitus_log::AnyLog;
+    use std::sync::Arc;
+
+    let base = tempfile::tempdir().unwrap();
+    let ks = heraclitus_crypto::KeyStore::open(base.path().join("keys")).unwrap();
+    let log = Arc::new(
+        AnyLog::open_with_keystore(
+            StorageFormat::V6,
+            base.path().join("log"),
+            1 << 20,
+            FsyncPolicy::Always,
+            Some(ks),
+        )
+        .unwrap(),
+    );
+    let store = AnyLogEvidenceStore::new(log.clone());
+    for e in &heraclitus_agent::demo::build_demo_run(1_757_800_000_000_000_000, "R").evidences {
+        store.append_evidence(e).unwrap();
+    }
+    log.v6_arc().unwrap().seal_active().unwrap();
+    drop((store, log));
+
+    let zip = base.path().join("p.zip");
+    let r = cli(&[
+        p("agent"),
+        p("export"),
+        base.path(),
+        p("--to"),
+        &zip,
+        p("--tenant"),
+        p(heraclitus_agent::demo::DEMO_TENANT),
+    ]);
+    assert!(r.ok, "{}", r.texto);
+    let v = cli(&[p("agent"), p("verify"), &zip]);
+    assert!(v.ok && v.texto.contains("VERDICT: VERIFIED"), "{}", v.texto);
+}

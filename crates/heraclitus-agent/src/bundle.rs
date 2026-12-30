@@ -132,6 +132,10 @@ pub struct EvidenceBundleManifestV1 {
     /// feito. Não é adulteração; é tempo.
     pub pending_seal: u64,
     pub producer: String,
+    /// Registos que a selecção encontrou e que o tecto deixou de fora. Maior do
+    /// que zero torna o pacote parcial.
+    #[serde(default)]
+    pub omitted_by_limit: u64,
 }
 
 /// Raiz lógica de um segmento tocado pela selecção.
@@ -180,6 +184,7 @@ pub struct BundleOutcome {
     pub record_count: u64,
     pub proofs_present: u64,
     pub pending_seal: u64,
+    pub omitted_by_limit: u64,
     pub bytes: u64,
 }
 
@@ -215,6 +220,7 @@ pub fn build_bundle(
         .filter(|r| opts.selection.matches(r))
         .collect();
     rows.sort_by_key(|r| r.lsn);
+    let omitted_by_limit = rows.len().saturating_sub(opts.max_records) as u64;
     rows.truncate(opts.max_records);
     if rows.is_empty() {
         return Err(BundleError::EmptySelection);
@@ -332,6 +338,7 @@ pub fn build_bundle(
         proofs_present: proofs.len() as u64,
         pending_seal,
         producer: format!("heraclitus-agent {}", env!("CARGO_PKG_VERSION")),
+        omitted_by_limit,
     };
 
     let sums = digests
@@ -364,6 +371,7 @@ pub fn build_bundle(
         record_count: rows.len() as u64,
         proofs_present: proofs.len() as u64,
         pending_seal,
+        omitted_by_limit,
         bytes: bytes.len() as u64,
     })
 }

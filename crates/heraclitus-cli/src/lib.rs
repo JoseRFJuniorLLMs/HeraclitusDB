@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod backup;
 pub mod top;
 
 use heraclitus_core::runtime::DatabaseManifest;
@@ -532,12 +533,19 @@ pub fn manifest_show_v6(
     use heraclitus_log::v6::manifest::ManifestStore;
 
     let store = ManifestStore::open_read_only(root.join("manifests"))?;
-    let loaded = store
-        .load()?
-        .ok_or_else(|| heraclitus_core::HeraclitusError::Corruption {
+    let Some(loaded) = store.load()? else {
+        if heraclitus_log::v6::auditoria::sem_segmentos_selados(root)? {
+            return Ok(format!(
+                "HRKL v6 manifest\nroot: {}\nsegments: 0\nnenhum segmento selado ainda: o \
+                 catálogo nasce quando o primeiro fechar\n",
+                root.display()
+            ));
+        }
+        return Err(heraclitus_core::HeraclitusError::Corruption {
             context: "HRKL v6 manifest show".into(),
             detail: format!("nenhuma geração HRKM válida em {}", root.display()),
-        })?;
+        });
+    };
     let m = &loaded.manifest;
     let (canonicos, derivados) = m.storage_bytes();
 
@@ -1127,6 +1135,13 @@ pub fn verify_receipts(
             ))
         }
     };
+    if heraclitus_compliance::receipt::cauda_incompleta(receipts_dir)
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        out += "AVISO: a última linha de manifest.jsonl ficou incompleta (queda durante a \
+                gravação). Esse recibo não chegou a ser confirmado e não entra na conta.\n";
+    }
     out += &format!("{} recibo(s) a verificar:\n", receipts.len());
     let mut integrity_ok = true;
     let mut timestamp_unvalidated = false;

@@ -27,6 +27,7 @@ use heraclitus_agent::verifier::VerifyExit;
 use heraclitus_agent::verifier::{verify_bundle_with, VerifyOptions};
 use heraclitus_agent::{demo, projection, zip};
 use heraclitus_core::{FsyncPolicy, HeraclitusError, StorageFormat};
+use heraclitus_crypto::KeyStore;
 use heraclitus_log::AnyLog;
 use std::path::Path;
 use std::sync::Arc;
@@ -65,18 +66,23 @@ fn log_dir_for(data_dir: &Path) -> std::path::PathBuf {
 /// log (`.../data/log`): quem corre um comando forense às três da manhã não
 /// devia ter de adivinhar qual dos dois a ferramenta espera.
 ///
-/// # Um escritor de cada vez
-///
-/// O HRKL não tem trinco entre processos — o resto desta CLI (`gc`,
-/// `rebuild-index`, `export`) assume a mesma convenção: o servidor está parado,
-/// ou usa-se a API dele. Abrir o directório de um servidor a correr é o mesmo
-/// que abrir o mesmo ficheiro com dois editores.
+/// Com o servidor de pé a abertura é recusada pela trava do log: nesse caso
+/// usa-se a API dele.
 fn open_log(data_dir: &Path) -> Result<Arc<AnyLog>, HeraclitusError> {
-    Ok(Arc::new(AnyLog::open(
+    let log_dir = log_dir_for(data_dir);
+    // Sem a keystore, uma base cifrada abria e não mostrava evidência nenhuma:
+    // "selecção vazia", sem dizer porquê.
+    let chaves = log_dir
+        .parent()
+        .map(|p| p.join("keys"))
+        .filter(|p| p.is_dir());
+    let keystore = chaves.map(KeyStore::open).transpose()?;
+    Ok(Arc::new(AnyLog::open_with_keystore(
         StorageFormat::V6,
-        log_dir_for(data_dir),
+        log_dir,
         8 * 1024 * 1024,
         FsyncPolicy::Always,
+        keystore,
     )?))
 }
 
@@ -184,12 +190,13 @@ pub fn export(
     )
     .map_err(|e| e.to_string())?;
     Ok(format!(
-        "Bundle:         {}\nFicheiro:       {}\nRegistos:       {}\nProvas:         {}\nPor selar:      {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
+        "Bundle:         {}\nFicheiro:       {}\nRegistos:       {}\nProvas:         {}\nPor selar:      {}\nFora do tecto:  {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
         outcome.bundle_id,
         outcome.path.display(),
         outcome.record_count,
         outcome.proofs_present,
         outcome.pending_seal,
+        outcome.omitted_by_limit,
         outcome.bytes,
         outcome.path.display()
     ))

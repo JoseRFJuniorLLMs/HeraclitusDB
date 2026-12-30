@@ -1112,7 +1112,7 @@ pub fn run_top(
         .clear()
         .map_err(|error| format!("erro ao limpar terminal: {error}"))?;
 
-    let auth = if user.is_empty() && pass.is_empty() {
+    let auth = if pass.is_empty() {
         String::new()
     } else {
         format!("{user}:{pass}")

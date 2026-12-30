@@ -293,3 +293,47 @@ fn so_a_raiz_de_fora_denuncia_um_pacote_todo_fabricado() {
     assert_eq!(r.exit, VerifyExit::ProofFailure, "{}", r.to_human());
     assert_eq!(r.root_trust, RootTrust::Mismatch);
 }
+
+#[test]
+fn o_tecto_da_exportacao_declara_se_e_torna_o_pacote_parcial() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(
+        AnyLog::open(
+            StorageFormat::V6,
+            dir.path().join("log"),
+            64 * 1024,
+            FsyncPolicy::Always,
+        )
+        .unwrap(),
+    );
+    let store = AnyLogEvidenceStore::new(log.clone());
+    let run = demo::build_demo_run(1_757_800_000_000_000_000, RUN);
+    // Só registos sem pais, para o corte não partir a proveniência.
+    let soltas: Vec<_> = run
+        .evidences
+        .into_iter()
+        .map(|mut e| {
+            e.parents.clear();
+            e
+        })
+        .collect();
+    for e in &soltas {
+        store.append_evidence(e).unwrap();
+    }
+    log.v6_arc().unwrap().seal_active().unwrap();
+    let destino = dir.path().join("p.zip");
+    let feito = bundle::build_bundle(
+        &store,
+        &destino,
+        &ExportOptions {
+            tenant_id: String::new(),
+            max_records: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(feito.omitted_by_limit, soltas.len() as u64 - 3);
+    let r = verify_bundle_bytes(&std::fs::read(&destino).unwrap());
+    assert_eq!(r.verdict, "PARTIAL", "{}", r.to_human());
+    assert!(r.to_human().contains("deixado(s) de fora"));
+}

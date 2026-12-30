@@ -61,6 +61,12 @@ enum Cmd {
         #[arg(long)]
         collect_quarantined: bool,
     },
+    /// Copy, check and restore a data directory. Refused while a server has it
+    /// open. Encryption keys are never copied.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCmd,
+    },
     /// Storage diagnostics that never repair or mutate the inspected database.
     Storage {
         #[command(subcommand)]
@@ -222,9 +228,10 @@ enum Cmd {
         /// Username for Basic Auth.
         #[arg(long, default_value = "admin")]
         user: String,
-        /// Password for Basic Auth.
-        #[arg(long, default_value = "debian23")]
-        pass: String,
+        /// Password for Basic Auth. Prefer --pass-file: the command line is
+        /// visible to the other users of the machine.
+        #[arg(long)]
+        pass: Option<String>,
         /// Read the Basic Auth password from this file instead of --pass
         /// (keeps it out of the process list).
         #[arg(long, conflicts_with = "pass")]
@@ -262,9 +269,9 @@ enum AgentCmd {
     Inspect { bundle: PathBuf },
     /// Exporta um Evidence Bundle a partir de um directório de dados.
     ///
-    /// ATENÇÃO: abre o log directamente. Não aponte para o directório de um
-    /// servidor A CORRER — o HRKL não tem trinco entre processos, e dois
-    /// escritores no mesmo directório partem-no. Com o servidor de pé, use
+    /// Abre o log directamente, e por isso é recusado enquanto um servidor o
+    /// tiver aberto. Numa base cifrada precisa da pasta `keys`, ao lado da do
+    /// log. Com o servidor de pé, use
     /// `POST /api/v1/agent/evidence/export`, que exporta pelo processo que já
     /// tem o log aberto.
     Export {
@@ -332,6 +339,24 @@ enum PolicyCmd {
         from: Option<u64>,
         #[arg(long = "until")]
         until: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Copy the data directory to a new folder under `--to`.
+    Create {
+        data_dir: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Check every file against the manifest and verify the copied log.
+    Verify { backup: PathBuf },
+    /// Restore into a directory that does not exist yet.
+    Restore {
+        backup: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
     },
 }
 
@@ -522,6 +547,11 @@ fn main() {
                 policy_oid.as_deref(),
             )
         }
+        Cmd::Backup { command } => match command {
+            BackupCmd::Create { data_dir, to } => heraclitus_cli::backup::criar(&data_dir, &to),
+            BackupCmd::Verify { backup } => heraclitus_cli::backup::conferir(&backup),
+            BackupCmd::Restore { backup, to } => heraclitus_cli::backup::restaurar(&backup, &to),
+        },
         Cmd::Top {
             url,
             user,
@@ -532,7 +562,7 @@ fn main() {
         } => {
             let pass = match pass_file {
                 Some(path) => heraclitus_cli::top::read_pass_file(&path),
-                None => Ok(pass),
+                None => Ok(pass.unwrap_or_default()),
             };
             pass.and_then(|pass| {
                 heraclitus_cli::top::run_top(&url, &user, &pass, interval, proof_status.as_deref())
