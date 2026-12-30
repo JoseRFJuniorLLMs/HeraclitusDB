@@ -24,7 +24,7 @@ p256 = { workspace = true }
 # async daemon (carimbagem por linha d'água)
 tokio = { workspace = true }
 tracing = { workspace = true }
-fips204 = "0.4.6"
+fips204 = "0.5.2"
 # SPEC-0046 Marco 0 — parsing de X.509 e de CMS/TimeStampToken.
 #
 # Da familia RustCrypto, a mesma de `der`/`spki`/`const-oid`/`p256` que este

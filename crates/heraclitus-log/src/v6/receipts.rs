@@ -233,7 +233,7 @@ pub fn persist_pack_receipt(dir: &Path, receipt: &PackReceipt) -> super::error::
     file.write_all(&encoded)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, &path)?;
+    heraclitus_core::ficheiros::substituir(&tmp, &path)?;
     sync_parent_dir(dir)?;
     Ok(path)
 }
@@ -279,7 +279,7 @@ pub fn persist_migration_receipt(
     file.write_all(&encoded)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, &path)?;
+    heraclitus_core::ficheiros::substituir(&tmp, &path)?;
     // `sync_all` durabiliza o CONTEUDO do ficheiro; nao durabiliza a entrada de
     // directorio que o `rename` acabou de criar. Sem isto, um corte de energia
     // logo a seguir podia deixar um recibo com bytes intactos e sem nome — ou

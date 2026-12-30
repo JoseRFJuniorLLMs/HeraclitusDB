@@ -188,7 +188,7 @@ impl Inner {
             f.sync_all()
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         }
-        std::fs::rename(&tmp, &wal_path)
+        heraclitus_core::ficheiros::substituir(&tmp, &wal_path)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         fsync_dir(&self.dir)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
@@ -216,7 +216,7 @@ impl Inner {
                 .and_then(|_| f.sync_all())
                 .map_err(|e| StorageError::from(StorageIOError::write_vote(io_err(e))))?;
         }
-        std::fs::rename(&tmp, &final_path)
+        heraclitus_core::ficheiros::substituir(&tmp, &final_path)
             .map_err(|e| StorageError::from(StorageIOError::write_vote(io_err(e))))?;
         // Torna o rename durável — sem isto o voto podia reverter num crash.
         fsync_dir(&self.dir)
@@ -329,7 +329,7 @@ impl FileRaftLog {
             f.sync_all()
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             drop(f);
-            std::fs::rename(&tmp, &wal_path)
+            heraclitus_core::ficheiros::substituir(&tmp, &wal_path)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             fsync_dir(&dir)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;

@@ -523,7 +523,7 @@ impl Checkpoint {
         let mut f = File::create(&tmp)?;
         f.write_all(&b)?;
         f.sync_all()?;
-        std::fs::rename(&tmp, &destino)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &destino)?;
         super::raw::sync_parent_dir(&destino)
     }
 }

@@ -1422,7 +1422,7 @@ impl AttrIndex {
             file.write_all(&checksum.to_le_bytes())?;
             file.sync_all()?;
         }
-        std::fs::rename(&tmp, &dst)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &dst)?;
         self.dirty
             .store(false, std::sync::atomic::Ordering::Release);
         Ok(())

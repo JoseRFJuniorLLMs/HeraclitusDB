@@ -695,14 +695,14 @@ impl ManifestStore {
 
         let tmp = with_suffix(&final_path, ".tmp");
         write_and_sync(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &final_path)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &final_path)?;
         sync_dir(&self.dir)?;
 
         let current = self.current_path();
         let current_tmp = with_suffix(&current, ".tmp");
         let payload = format!("{}\n{}\n", file_name_of(&final_path), hex32(&digest));
         write_and_sync(&current_tmp, payload.as_bytes())?;
-        std::fs::rename(&current_tmp, &current)?;
+        heraclitus_core::ficheiros::substituir(&current_tmp, &current)?;
         sync_dir(&self.dir)?;
 
         Ok(LoadedManifest {

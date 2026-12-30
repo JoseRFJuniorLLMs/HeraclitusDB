@@ -232,7 +232,7 @@ pub fn pack_segment_with_observer(
     observer(PackingStage::LogicalVerified)?;
 
     // 10./11. publicar a geração imutável
-    std::fs::rename(&tmp, target)?;
+    heraclitus_core::ficheiros::substituir(&tmp, target)?;
     observer(PackingStage::Published)?;
     sync_parent_dir(target)?;
     observer(PackingStage::ParentSynced)?;
@@ -456,7 +456,7 @@ pub fn repack_segment(
             "repacked generation has a different logical_root",
         ));
     }
-    std::fs::rename(&tmp, target)?;
+    heraclitus_core::ficheiros::substituir(&tmp, target)?;
     sync_parent_dir(target)?;
 
     let receipt = PackReceipt {

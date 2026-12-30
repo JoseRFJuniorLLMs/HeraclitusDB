@@ -2,7 +2,11 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "heraclitus", version, about = "HeraclitusDB admin & inspection CLI")]
+#[command(
+    name = "heraclitus",
+    version,
+    about = "HeraclitusDB admin & inspection CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

@@ -600,7 +600,7 @@ impl V6Log {
                         "active file with footer collides with an existing RAW generation",
                     ));
                 }
-                std::fs::rename(path, &final_path)?;
+                heraclitus_core::ficheiros::substituir(path, &final_path)?;
                 manifest_changed |=
                     reconcile_raw(&mut manifest, &root, *id, &final_path, namespace)?;
                 active_from_disk = None;
@@ -3252,7 +3252,7 @@ impl V6Log {
                 "immutable RAW generation path already exists",
             ));
         }
-        std::fs::rename(&active.path, &final_path)?;
+        heraclitus_core::ficheiros::substituir(&active.path, &final_path)?;
         // O rename só é durável depois de a entrada de directório o ser. Sem
         // isto, o manifesto — que É publicado com fsync + rename logo a seguir
         // — podia apontar para um nome que uma falha de energia ainda não

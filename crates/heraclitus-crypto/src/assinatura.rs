@@ -98,6 +98,7 @@ impl ChaveDeEstado {
     /// Troca a chave em `dir`. A nota da troca fica assinada pelas duas, e é com
     /// ela que um auditor passa da antiga para a nova sem ninguém lha levar.
     pub fn trocar(dir: &Path, nome: &str, hora: &str) -> io::Result<(String, String)> {
+        use std::io::Write;
         let antiga = Self::abrir_ou_criar(dir, nome)?;
         let tmp = dir.join("state.key.new");
         match std::fs::remove_file(&tmp) {
@@ -117,8 +118,11 @@ impl ChaveDeEstado {
         // na lista, que ninguém segue, e nunca uma chave nova sem explicação.
         let destino = dir.join(FICHEIRO_TROCAS);
         let lista = dir.join("rotations.json.tmp");
-        std::fs::write(&lista, escrever_trocas(&trocas))?;
-        std::fs::File::open(&lista)?.sync_all()?;
+        // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
+        let mut f = std::fs::File::create(&lista)?;
+        f.write_all(escrever_trocas(&trocas).as_bytes())?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&lista, destino)?;
         std::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
         std::fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;

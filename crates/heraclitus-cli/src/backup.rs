@@ -226,7 +226,10 @@ fn gravar_manifesto(copia: &Path, mut manifesto: Value, ficheiros: &Ficheiros) -
     let tmp = copia.join("manifest.json.tmp");
     let texto = serde_json::to_vec_pretty(&manifesto).map_err(|e| e.to_string())?;
     em(&tmp, escrever(&tmp, &texto))?;
-    em(&caminho, std::fs::rename(&tmp, &caminho))?;
+    em(
+        &caminho,
+        heraclitus_core::ficheiros::substituir(&tmp, &caminho),
+    )?;
     em(copia, sincronizar_pasta(copia))
 }
 
@@ -425,7 +428,10 @@ pub fn restaurar(
     } else if estado.is_some() {
         return Err("--state só se aplica a uma base no formato actual".into());
     }
-    em(destino, std::fs::rename(&tmp, destino))?;
+    em(
+        destino,
+        heraclitus_core::ficheiros::substituir(&tmp, destino),
+    )?;
     let falta = if chaves.copia.is_none() {
         "\nSe a base de origem cifrava, reponha a pasta `keys` a partir da sua custódia antes de \
          arrancar, de preferência com --keys. As chaves de titulares apagados não se repõem: o \

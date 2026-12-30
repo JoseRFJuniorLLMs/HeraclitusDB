@@ -418,7 +418,7 @@ impl EpisodeStateMachine {
                 .and_then(|_| f.sync_all())
                 .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
         }
-        std::fs::rename(&tmp, dir.join("sm_meta.bin"))
+        heraclitus_core::ficheiros::substituir(&tmp, dir.join("sm_meta.bin"))
             .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
         // Torna o rename durável (a entrada de diretório) — mesma razão do
         // `FileRaftLog`: sem isto um crash pode reverter o `applied` recuperado.
@@ -729,7 +729,7 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
             std::io::copy(&mut ficheiro, &mut destino).map_err(erro_de_snapshot)?;
         }
         drop(ficheiro);
-        std::fs::rename(&tmp, &caminho).map_err(erro_de_snapshot)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &caminho).map_err(erro_de_snapshot)?;
 
         let mut st = self.state.lock().unwrap();
         st.applied = meta.last_log_id;
@@ -815,7 +815,7 @@ fn escrever_snapshot(log: &AnyLog, caminho: &std::path::Path) -> Result<(), Stor
     }
     saida.flush().map_err(erro_de_snapshot)?;
     drop(saida);
-    std::fs::rename(&tmp, caminho).map_err(erro_de_snapshot)
+    heraclitus_core::ficheiros::substituir(&tmp, caminho).map_err(erro_de_snapshot)
 }
 
 /// Um handle novo, com o seu próprio cursor: o líder pode estar a enviar o

@@ -155,7 +155,7 @@ pub mod ckpt {
             f.write_all(&cabeca)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, dir.join(format!("{name}.ckpt")))?;
+        heraclitus_core::ficheiros::substituir(&tmp, dir.join(format!("{name}.ckpt")))?;
         // O rename só é durável depois do fsync do directório (POSIX). No
         // Windows não há fsync de directório: o NTFS regista o rename no seu
         // próprio journal de metadados.
@@ -809,7 +809,7 @@ impl ViewRegistry {
             f.write_all(raw.as_bytes())?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, self.dir.join("watermarks.json"))?;
+        heraclitus_core::ficheiros::substituir(&tmp, self.dir.join("watermarks.json"))?;
         // O `sync_all` acima torna o CONTEÚDO durável; sem este fsync do
         // directório, o `rename` pode não sobreviver a uma falha de energia e
         // o arranque seguinte lê o watermark ANTIGO — reaplicando eventos que

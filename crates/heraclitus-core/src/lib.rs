@@ -17,6 +17,7 @@ pub mod dispatcher;
 pub mod ebr;
 pub mod error;
 pub mod event;
+pub mod ficheiros;
 pub mod flight;
 pub mod format_version;
 pub mod hlc;

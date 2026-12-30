@@ -738,7 +738,7 @@ impl Hrki {
         if path.exists() {
             std::fs::remove_file(&path)?;
         }
-        std::fs::rename(&tmp, &path)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &path)?;
         if let Some(parent) = path.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
                 let _ = dir.sync_all();
