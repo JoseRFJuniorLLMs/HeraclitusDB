@@ -111,7 +111,7 @@ async fn flight_exports_large_content_metadata_without_json_expansion() {
 /// Sem credenciais configuradas: o mesmo comportamento aberto do gRPC
 /// (loopback-only).
 fn aberto() -> FlightGuard {
-    FlightGuard::from_config(&heraclitus_core::HeraclitusConfig::default()).unwrap()
+    FlightGuard::from_config(&heraclitus_server::modulos::configuracao_com_tudo()).unwrap()
 }
 
 fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuard {
@@ -122,7 +122,7 @@ fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuar
             roles: vec![papel],
             scopes: None,
         }],
-        ..heraclitus_core::HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     FlightGuard::from_config(&cfg).unwrap()
 }

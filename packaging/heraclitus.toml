@@ -47,6 +47,19 @@ rest_addr = "127.0.0.1:7475"
 # promete durabilidade; as alternativas trocam segurança por débito.
 fsync = { mode = "always" }
 
+# ── Módulos opcionais ────────────────────────────────────────────────────────
+#
+# Vazio, o default, é só o núcleo: gravar, consultar, provar, WHY e AS OF. Cada
+# módulo ligado ocupa memória e alonga o arranque. Exigem a edição completa do
+# servidor (`cargo build --features full`); mudar a lista pede reinício, e os
+# índices de um módulo ligado depois são construídos a partir do log.
+#
+#   search  RECALL, NEAREST, FUSE (texto e vetores)
+#   graph   grafo temporal de relações e resolução de entidades
+#   soc     Sentinel, saúde de telemetria, eventos de segurança, casos
+#   agent   registo de agentes de IA e o gateway
+# modules = ["search"]
+
 # ── Manutenção em background ─────────────────────────────────────────────────
 #
 # Empacotamento RAW->PACKED e recolha de lixo das gerações físicas. Zero desliga.
@@ -62,7 +75,7 @@ checkpoint_interval_secs = 300
 # ── Sentinel: arranque rápido (SPEC-0072) ────────────────────────────────────
 #
 # O Sentinel está desligado por omissão. O que segue só tem efeito com
-# `[sentinel] enabled = true`.
+# `[sentinel] enabled = true` e o módulo `soc` em `modules`.
 #
 # [sentinel]
 # enabled = true

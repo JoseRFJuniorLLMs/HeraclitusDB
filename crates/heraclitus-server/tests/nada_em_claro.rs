@@ -17,7 +17,7 @@ fn config(dir: &Path) -> HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
         encryption_at_rest: true,
-        ..Default::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     }
 }
 
@@ -66,7 +66,7 @@ fn nem_o_log_nem_os_checkpoints_guardam_texto_legivel() {
         }
         e.checkpoint_views().unwrap();
     }
-    assert!(dir.path().join("views/text.ckpt").exists());
+    assert!(dir.path().join("views/graph.ckpt").exists());
     assert!(dir.path().join("views/attr_index.bin").exists());
     assert_eq!(legiveis(dir.path()), Vec::<String>::new());
 

@@ -19,6 +19,9 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      # A edição completa (texto, vetores, grafo, SOC, agentes):
+      # args: { CARGO_FEATURES: full }
+      # e, em `environment`, HERACLITUS_MODULES: "search,graph".
     image: heraclitus:local
     restart: unless-stopped
     ports:

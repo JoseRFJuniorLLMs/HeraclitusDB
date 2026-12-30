@@ -57,13 +57,11 @@ impl Servidor {
                 cred("geral", AccessRole::Reader, None),
                 cred("auditor", AccessRole::Auditor, None),
             ],
-            ..Default::default()
+            ..HeraclitusConfig::default()
         };
-        let mut plane = heraclitus_server::agent_plane::AgentPlane::default();
-        plane.black_box.console.addr = consola;
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let tarefa = tokio::spawn(async move {
-            heraclitus_server::serve_with_agent_plane(config, plane, async {
+            heraclitus_server::serve(config, async {
                 let _ = rx.await;
             })
             .await

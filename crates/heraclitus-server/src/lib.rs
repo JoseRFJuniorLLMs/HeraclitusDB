@@ -14,10 +14,14 @@ pub mod external_intent;
 #[cfg(feature = "analytics")]
 pub mod flight_grpc; // SPEC-016: protocolo Arrow Flight real (gRPC, tonic 0.14)
 pub mod grpc;
+#[cfg(feature = "soc")]
+mod grpc_soc;
+pub mod modulos; // o que é opcional, e o que está ligado
 #[cfg(feature = "agent")]
 pub mod platform_source; // SPEC-0074/0075/0076: o plano de evidência de agentes
 pub mod recusas; // quem foi impedido, no log
 pub mod rest;
+#[cfg(feature = "soc")]
 pub mod telemetry_probe;
 pub mod trusted_admin;
 
@@ -141,6 +145,14 @@ async fn serve_inner(
             Some(p) => p,
             None => agent_plane::AgentPlane::load(None)?,
         };
+        let ligado = engine.modulos.tem(modulos::Modulo::Agent);
+        if plane.enabled() && !ligado {
+            return Err(HeraclitusError::Config(
+                "[agent_black_box] ou [agent_gateway] está ligado, mas falta \"agent\" em \
+                 `modules`"
+                    .into(),
+            ));
+        }
         let (tx, rx) = tokio::sync::watch::channel(false);
         // SPEC-0077 §21/§48 — a Platform Console sobe INDEPENDENTEMENTE do
         // módulo de agentes. Antes, todo este bloco estava atrás de
@@ -151,7 +163,9 @@ async fn serve_inner(
         //
         // Só os listeners do MÓDULO continuam atrás do interruptor — o
         // `spawn` gateia OTLP/HTTP, OTLP/gRPC e o proxy MCP um a um.
-        {
+        if !ligado {
+            (tx, None)
+        } else {
             // Validar SEMPRE, não só com o módulo ligado: a Consola sobe de
             // qualquer forma, e o gate de produção do `console.addr` vive aqui.
             // Auditoria recursiva 2026-10-03, iteração 2: atrás de
@@ -205,15 +219,18 @@ async fn serve_inner(
 
     // SPEC-015/021 — replicação por consenso Raft (opt-in). Quando configurada,
     // o nó junta-se/forma o cluster e as escritas passam a ir pelo líder.
-    #[cfg(feature = "replication")]
+    #[cfg(all(feature = "replication", feature = "soc"))]
     let mut sentinel_ownership: Option<Arc<dyn heraclitus_sentinel::LeaderOwnership>> = None;
-    #[cfg(not(feature = "replication"))]
+    #[cfg(all(not(feature = "replication"), feature = "soc"))]
     let sentinel_ownership: Option<Arc<dyn heraclitus_sentinel::LeaderOwnership>> = None;
     #[cfg(feature = "replication")]
     let cluster_tasks = if let Some(rep) = config.replication.clone() {
         match cluster::spawn(&engine, &rep, &config.data_dir).await {
             Ok((handle, tasks)) => {
-                sentinel_ownership = Some(handle.clone());
+                #[cfg(feature = "soc")]
+                {
+                    sentinel_ownership = Some(handle.clone());
+                }
                 engine.set_replication(handle);
                 boot.warn_line(
                     "Replicação Raft",
@@ -252,6 +269,9 @@ async fn serve_inner(
     // live indexes coherent. In a Raft cluster every replica may maintain L0-L3
     // views, while the shared epoch gate permits only the current leader to
     // investigate, approve, or execute response actions.
+    #[cfg(not(feature = "soc"))]
+    let sentinel_runtime: Option<Arc<modulos::SentinelRuntime>> = None;
+    #[cfg(feature = "soc")]
     let sentinel_runtime = if config.replication.is_some()
         && config.sentinel.enabled
         && sentinel_ownership.is_none()
@@ -298,11 +318,14 @@ async fn serve_inner(
                 // regra que declare `required_telemetry` nunca poderia ser
                 // satisfeita, e a acção automática ficaria bloqueada por falta
                 // de sonda em vez de por falta de saúde.
-                if let Some(tenant) = config.sentinel.health_gate_tenant_id.clone() {
+                if let (Some(tenant), Some(saude)) = (
+                    config.sentinel.health_gate_tenant_id.clone(),
+                    engine.telemetry_health_graph(),
+                ) {
                     runtime.set_telemetry_probe(Arc::new(
                         crate::telemetry_probe::ViewTelemetryProbe::new(
                             engine.log.clone(),
-                            engine.telemetry_health_graph(),
+                            saude,
                             tenant,
                         ),
                     ));

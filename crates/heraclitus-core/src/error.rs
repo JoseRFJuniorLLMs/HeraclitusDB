@@ -42,6 +42,17 @@ pub enum HeraclitusError {
     #[error("forbidden: {0}")]
     Forbidden(String),
 
+    /// A operação é de um módulo opcional que não está ligado neste servidor.
+    #[error(
+        "the `{module}` module is not enabled on this server: {}",
+        if *installed {
+            "add it to `modules` in the configuration and restart"
+        } else {
+            "this edition does not include it; use the full edition and add it to `modules`"
+        }
+    )]
+    ModuleDisabled { module: String, installed: bool },
+
     /// A memória dos índices passou do `index_memory_budget_bytes` com a
     /// política `reject_writes`. Repetível: o append pode ser tentado de novo
     /// quando a memória voltar abaixo do teto.

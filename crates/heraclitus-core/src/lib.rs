@@ -11,6 +11,7 @@ pub mod config;
 pub mod consistency;
 pub mod contracts;
 pub mod cost;
+pub mod data;
 pub mod dispatcher;
 pub mod ebr;
 pub mod error;
@@ -32,7 +33,7 @@ pub use canonical::CanonicalKeyCodec;
 pub use capability::CapabilityCatalog;
 pub use config::{
     AccessCredential, AccessRole, AccessScope, CursorPolicy, FsyncPolicy, HeraclitusConfig,
-    IndexMemoryPolicy, RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config,
+    IndexMemoryPolicy, Module, RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config,
     SentinelL2Config, SentinelL3Config, SentinelMode, SentinelRecoveryConfig, SentinelThreatConfig,
     StorageFormat,
 };

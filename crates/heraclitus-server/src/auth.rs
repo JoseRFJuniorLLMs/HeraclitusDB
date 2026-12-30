@@ -231,6 +231,7 @@ pub fn require<T>(req: &Request<T>, role: AccessRole) -> Result<Principal, Statu
 /// Vive aqui, e nao em cada superficie, porque uma politica escrita duas vezes
 /// diverge — foi exactamente assim que o REST e o gRPC ficaram com regras de
 /// autorizacao diferentes.
+#[cfg(feature = "soc")]
 pub fn vincular_aprovador<'a>(
     pedido: Option<&str>,
     identidade: &'a str,
@@ -247,6 +248,7 @@ pub fn vincular_aprovador<'a>(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "soc")]
     #[test]
     fn aprovador_e_sempre_a_identidade_autenticada() {
         assert_eq!(vincular_aprovador(None, "ana"), Ok("ana"));
@@ -263,7 +265,7 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef"; // gitleaks:allow -- unit-test vector
         let cfg = HeraclitusConfig {
             auth_token: Some(token.into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let auth = Authenticator::from_config(&cfg).unwrap();
 
@@ -285,7 +287,7 @@ mod tests {
     #[test]
     fn authenticates_hashed_token_and_enforces_roles() {
         let token = "0123456789abcdef0123456789abcdef"; // gitleaks:allow -- unit-test vector
-        let mut cfg = HeraclitusConfig::default();
+        let mut cfg = crate::modulos::configuracao_com_tudo();
         cfg.access_credentials.push(AccessCredential {
             principal: "forge-ingestor".into(),
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),

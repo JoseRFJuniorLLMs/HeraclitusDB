@@ -14,16 +14,16 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
-heraclitus-agent = { workspace = true }
+heraclitus-agent = { workspace = true, optional = true }
 heraclitus-core = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
 heraclitus-log = { workspace = true }
-heraclitus-manifold = { workspace = true }
-heraclitus-index-vector = { workspace = true }
+heraclitus-manifold = { workspace = true, optional = true }
+heraclitus-index-vector = { workspace = true, optional = true }
 # SPEC-0050 Fase 6: o exportador lakehouse vive no tier, porque e la que
 # `object_store`, Parquet, Iceberg e Delta vivem. O CLI so o conduz.
-heraclitus-tier = { workspace = true }
+heraclitus-tier = { workspace = true, optional = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 blake3 = { workspace = true }
@@ -35,6 +35,17 @@ ratatui = { workspace = true }
 crossterm = { workspace = true }
 sysinfo = { workspace = true }
 toml = { workspace = true }
+
+[features]
+# O mesmo par de edições do servidor: sem features, só o que o núcleo usa.
+default = []
+full = ["agent", "lakehouse", "bench"]
+# `heraclitus agent ...`
+agent = ["dep:heraclitus-agent"]
+# `heraclitus export-lakehouse`: Parquet, Iceberg e Delta.
+lakehouse = ["dep:heraclitus-tier"]
+# `heraclitus bench`: índice vetorial contra força bruta.
+bench = ["dep:heraclitus-index-vector", "dep:heraclitus-manifold"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

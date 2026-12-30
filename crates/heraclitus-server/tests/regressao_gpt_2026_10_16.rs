@@ -7,7 +7,7 @@ fn open(dir: &std::path::Path) -> Engine {
     Engine::open(&HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..Default::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     })
     .unwrap()
 }
@@ -31,6 +31,7 @@ fn edge(op: &str, valid: Option<(u64, u64)>) -> Episode {
     e
 }
 
+#[cfg(feature = "graph")]
 #[test]
 fn regressao_g1_duas_relacoes_validas_colapsam_no_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -49,6 +50,7 @@ fn regressao_g1_duas_relacoes_validas_colapsam_no_engine() {
     assert_eq!(rows, 2, "sonda: dois appends legítimos viraram uma relação");
 }
 
+#[cfg(feature = "graph")]
 #[test]
 fn regressao_g2_mesma_query_historica_muda_com_append_futuro() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,6 +131,7 @@ fn regressao_g6_atributo_de_cliente_contamina_relatorio_de_outro_titular() {
     assert_eq!(e.head(), 0);
 }
 
+#[cfg(feature = "search")]
 #[test]
 fn regressao_g7_nearest_ressuscita_tombstone_na_memtable_ate_reiniciar() {
     let dir = tempfile::tempdir().unwrap();

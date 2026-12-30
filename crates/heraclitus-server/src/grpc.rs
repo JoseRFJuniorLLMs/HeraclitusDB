@@ -1,6 +1,9 @@
 //! The gRPC service over the engine.
 
 use crate::engine::Engine;
+use crate::modulos::SentinelRuntime;
+#[cfg(not(feature = "soc"))]
+use crate::modulos::{Modulo, Presenca};
 use heraclitus_core::{AccessRole, Episode, EventKind, ProductPoint};
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
@@ -9,9 +12,16 @@ use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+#[cfg(feature = "soc")]
+use crate::grpc_soc::sentinel_op;
+#[cfg(not(feature = "soc"))]
+fn sentinel_op(_: Option<&SentinelRuntime>, _: &str, _: &str, _: &str) -> (bool, String) {
+    (false, Modulo::Soc.ausente().to_string())
+}
+
 pub struct Service {
     engine: Arc<Engine>,
-    sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
+    sentinel: Option<Arc<SentinelRuntime>>,
     autenticador: Option<Arc<crate::auth::Authenticator>>,
 }
 
@@ -24,10 +34,7 @@ impl Service {
         }
     }
 
-    pub fn new_with_sentinel(
-        engine: Arc<Engine>,
-        sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
-    ) -> Self {
+    pub fn new_with_sentinel(engine: Arc<Engine>, sentinel: Option<Arc<SentinelRuntime>>) -> Self {
         Self {
             engine,
             sentinel,
@@ -58,6 +65,9 @@ fn status_do_append(e: heraclitus_core::HeraclitusError) -> Status {
             Status::resource_exhausted(e.to_string())
         }
         heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+        e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
+            Status::failed_precondition(e.to_string())
+        }
         _ => internal(e),
     }
 }
@@ -346,6 +356,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
             }
             result.map_err(|e| match e {
                 heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+                e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
+                    Status::failed_precondition(e.to_string())
+                }
                 e => Status::invalid_argument(e.to_string()),
             })
         })
@@ -385,7 +398,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         })
         .await
         .map_err(internal)?
-        .map_err(internal)?;
+        .map_err(status_do_append)?;
         Ok(Response::new(pb::QueryResponse {
             json: v.to_string(),
         }))
@@ -631,113 +644,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         Ok(v) => (true, v.to_string()),
                         Err(e) => (false, e.to_string()),
                     },
-                    "sentinel-status" => match sentinel.as_ref() {
-                        Some(runtime) => (
-                            true,
-                            serde_json::to_string(&runtime.status()).unwrap_or_default(),
-                        ),
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-incidents" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime
-                            .query_incidents(heraclitus_sentinel::IncidentFilter::default())
-                        {
-                            Ok(incidents) => {
-                                (true, serde_json::to_string(&incidents).unwrap_or_default())
-                            }
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-actions" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime.l4_events(None, None, None, 10_000) {
-                            Ok(rows) => {
-                                let values: Vec<_> = rows
-                                    .into_iter()
-                                    .map(|(lsn, episode)| {
-                                        serde_json::json!({
-                                            "lsn": lsn,
-                                            "kind": episode.kind.label(),
-                                            "attrs": episode.attrs,
-                                            "content": crate::rest::bytes_str(&episode.content),
-                                        })
-                                    })
-                                    .collect();
-                                (true, serde_json::to_string(&values).unwrap_or_default())
-                            }
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-checkpoint" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime.checkpoint() {
-                            Ok(lsn) => (true, format!("checkpoint_lsn={lsn}")),
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-approve" | "sentinel-deny" => match sentinel.as_ref() {
-                        Some(runtime) => {
-                            let body = serde_json::from_str::<serde_json::Value>(&r.arg);
-                            let result = body
-                                .ok()
-                                .and_then(|body| {
-                                    Some((
-                                        body.get("incident_id")?.as_str()?.to_owned(),
-                                        body.get("proposal_id")?.as_str()?.to_owned(),
-                                        body.get("approval_id")?.as_str()?.to_owned(),
-                                        body.get("approver")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::to_owned),
-                                        body.get("reason")
-                                            .and_then(serde_json::Value::as_str)
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                    ))
-                                })
-                                .ok_or_else(|| {
-                                    "arg deve conter incident_id, proposal_id e approval_id"
-                                        .to_string()
-                                })
-                                .and_then(
-                                    |(incident_id, proposal_id, approval_id, approver, reason)| {
-                                        // O `approver` vinha do CORPO do pedido: quem
-                                        // alcancasse esta chamada registava uma
-                                        // aprovacao humana em nome de qualquer pessoa,
-                                        // e um registo de aprovacao existe precisamente
-                                        // para atribuir responsabilidade. Passa a ser
-                                        // sempre a identidade AUTENTICADA (a mesma que
-                                        // ja vai para `audit_admin` na linha de baixo —
-                                        // nao fazia sentido a auditoria saber quem era
-                                        // e o registo de aprovacao nao saber).
-                                        //
-                                        // Se o corpo indicar um aprovador, tem de
-                                        // coincidir: 403 em vez de correccao silenciosa,
-                                        // para que a tentativa fique visivel.
-                                        let approver = crate::auth::vincular_aprovador(
-                                            approver.as_deref(),
-                                            &audit_principal,
-                                        )?;
-                                        runtime
-                                            .persist_human_approval_for(
-                                                &incident_id,
-                                                &proposal_id,
-                                                &approval_id,
-                                                approver,
-                                                operation == "sentinel-approve",
-                                                &reason,
-                                            )
-                                            .map(|lsn| format!("approval_lsn={lsn}"))
-                                            .map_err(|error| error.to_string())
-                                    },
-                                );
-                            match result {
-                                Ok(message) => (true, message),
-                                Err(error) => (false, error),
-                            }
-                        }
-                        None => (false, "sentinel desabilitado".into()),
-                    },
+                    op if op.starts_with("sentinel-") => {
+                        sentinel_op(sentinel.as_deref(), op, &r.arg, &audit_principal)
+                    }
                     // Fecha o segmento activo para que os registos dele passem a
                     // ter prova. Admin por omissão do mapa de papéis.
                     "seal" => match engine.selar_segmento() {
@@ -1431,7 +1340,7 @@ mod testes_dimensao_do_embedding {
     fn motor(dir: &std::path::Path) -> Arc<Engine> {
         let cfg = HeraclitusConfig {
             data_dir: dir.to_path_buf(),
-            ..HeraclitusConfig::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         Arc::new(Engine::open(&cfg).unwrap())
     }
@@ -1608,6 +1517,7 @@ mod testes_dimensao_do_embedding {
     /// Auditoria recursiva 2026-10-03, iteração 2: com `audit_queries`
     /// ligado (obrigatório em `production_mode`), o Recall e o Subscribe
     /// devolviam conteúdo a um Reader sem escrever nenhum AuditQuery.
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn recall_e_subscribe_ficam_na_meta_auditoria() {
         use tokio_stream::StreamExt;
@@ -1615,7 +1525,7 @@ mod testes_dimensao_do_embedding {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             audit_queries: true,
-            ..HeraclitusConfig::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let svc = Service::new(engine.clone());
@@ -1806,6 +1716,7 @@ mod testes_dimensao_do_embedding {
     /// IMUTÁVEL, ocupa um nó permanente do HNSW que nunca casa nada, e o
     /// escritor recebe OK. Este é o último instante em que ainda se pode dizer
     /// "não".
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn append_recusa_embedding_incomparavel_com_a_dimensao_em_vigor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1856,6 +1767,7 @@ mod testes_dimensao_do_embedding {
     /// serde_json converte não-finito em `Value::Null`. O cliente recebia o
     /// episódio incomparável como hit-de-enchimento com `"dist": null`. A
     /// guarda de ingestão é a única coisa que impede essa linha de existir.
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn nenhum_hit_de_nearest_sai_com_dist_nula() {
         let dir = tempfile::tempdir().unwrap();

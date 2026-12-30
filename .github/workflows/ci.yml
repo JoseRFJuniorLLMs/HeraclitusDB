@@ -55,6 +55,13 @@ jobs:
           -D warnings -D clippy::debug_assert_with_mut_call
       - name: tests — workspace e todas as features
         run: cargo test --workspace --all-features --locked
+      # A edição que se distribui por omissão não tem features nenhumas. Com
+      # `--all-features` como único gate, código que só compila com um módulo
+      # opcional passava aqui e partia a edição de núcleo.
+      - name: edição de núcleo — clippy e testes sem features
+        run: |
+          cargo clippy --all-targets --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-client -- -D warnings
+          cargo test --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-client
       # O gate acima corre em DEBUG. Enquanto foi o unico, um bug que so existe
       # em release (o mesmo do `debug_assert!`) ficou invisivel: o oraculo de
       # equivalencia do BM25 existia, estava certo, e nunca tinha corrido no

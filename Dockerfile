@@ -36,13 +36,19 @@ WORKDIR /src
 # depois. Prefere-se uma build mais lenta a uma cache que mente.
 COPY . .
 
+# Vazio = edição de núcleo. `full` = com os módulos opcionais, desligados até a
+# configuração os pedir (HERACLITUS_MODULES).
 ARG CARGO_FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     set -eux; \
     cargo build --release --locked -p heraclitus-server --bin heraclitus-server \
       ${CARGO_FEATURES:+--features "$CARGO_FEATURES"}; \
-    cargo build --release --locked -p heraclitus-cli --bin heraclitus; \
+    case " $(echo "$CARGO_FEATURES" | tr ',' ' ') " in \
+      *" full "*) cli="--features full" ;; \
+      *) cli="" ;; \
+    esac; \
+    cargo build --release --locked -p heraclitus-cli --bin heraclitus $cli; \
     # A cache de `target` é um mount: os binários TÊM de sair de lá antes de a
     # etapa acabar, senão desaparecem com o mount e o COPY seguinte não os
     # encontra.
@@ -77,17 +83,12 @@ VOLUME ["/var/lib/heraclitus", "/var/lib/heraclitus-secrets"]
 ENV HERACLITUS_DATA_DIR=/var/lib/heraclitus \
     HERACLITUS_LOG_DIR=/var/log/heraclitus \
     HERACLITUS_GRPC_ADDR=0.0.0.0:7474 \
-    HERACLITUS_REST_ADDR=127.0.0.1:7475 \
-    HERACLITUS_AGENT_ENABLED=0 \
-    HERACLITUS_AGENT_CAPTURE_MODE=metadata_only \
-    HERACLITUS_AGENT_OTLP_HTTP_ADDR=127.0.0.1:4318 \
-    HERACLITUS_AGENT_CONSOLE_ADDR=127.0.0.1:8080 \
-    HERACLITUS_AGENT_OTLP_GRPC_ADDR=
+    HERACLITUS_REST_ADDR=127.0.0.1:7475
 
 # 7474 é o gRPC, a única porta que o banco publica. As do módulo de agentes
-# (8080 consola, 4318 OTLP/HTTP, 8787 proxy MCP) só existem com
-# HERACLITUS_AGENT_ENABLED=1 e escutam em loopback até alguém lhes dar outro
-# endereço: ver examples/agent-black-box.
+# (8080 consola, 4318 OTLP/HTTP, 8787 proxy MCP) só existem na edição completa,
+# com o módulo ligado, e escutam em loopback até alguém lhes dar outro endereço:
+# ver examples/agent-black-box.
 EXPOSE 7474
 
 # `/healthz` e não `/stats`: o `/stats` percorre o manifesto e toma os locks dos

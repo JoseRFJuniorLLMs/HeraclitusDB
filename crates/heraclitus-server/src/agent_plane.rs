@@ -351,7 +351,7 @@ upstream_url = "http://mcp:9000"
     fn enforce_recusa_core_grpc_anonimo_mesmo_em_loopback() {
         let host = HeraclitusConfig {
             rest_basic_auth: Some("admin:0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -370,7 +370,7 @@ upstream_url = "http://mcp:9000"
     fn enforce_recusa_core_rest_anonimo_mesmo_em_loopback() {
         let host = HeraclitusConfig {
             auth_token: Some("0123456789abcdef0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -390,7 +390,7 @@ upstream_url = "http://mcp:9000"
         let host = HeraclitusConfig {
             auth_token: Some("0123456789abcdef0123456789abcdef".into()),
             rest_basic_auth: Some("admin:0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -406,7 +406,7 @@ upstream_url = "http://mcp:9000"
 
     #[test]
     fn shadow_preserva_perfil_dev_loopback_sem_auth() {
-        let host = HeraclitusConfig::default();
+        let host = crate::modulos::configuracao_com_tudo();
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
                 enabled: true,
@@ -423,7 +423,7 @@ upstream_url = "http://mcp:9000"
     fn producao_sem_tls_recusa_bind_publico() {
         let mut host = HeraclitusConfig {
             production_mode: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         host.tls_cert_path = None;
         let plane = AgentPlane {
@@ -447,7 +447,7 @@ upstream_url = "http://mcp:9000"
             production_mode: true,
             tls_cert_path: Some("cert.pem".into()),
             tls_key_path: Some("key.pem".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let mut plane = AgentPlane::default();
         assert!(!plane.enabled(), "pressuposto: módulo desligado");
@@ -464,7 +464,7 @@ upstream_url = "http://mcp:9000"
 
         assert!(
             AgentPlane::default()
-                .validate(&HeraclitusConfig::default())
+                .validate(&crate::modulos::configuracao_com_tudo())
                 .is_ok(),
             "o perfil de dev não muda"
         );

@@ -1,3 +1,4 @@
+#![cfg(feature = "search")]
 //! falta_fazer.md:101 (conferido em 2026-10-02): NEAREST/RECALL com AS OF
 //! sobre-buscavam um múltiplo FIXO (k*4) e pós-filtravam por LSN. Quando mais
 //! de 3/4 dos vizinhos mais próximos eram posteriores ao AS OF, a resposta
@@ -40,7 +41,7 @@ fn nearest_as_of_devolve_k_linhas_mesmo_com_os_vizinhos_todos_depois_do_corte() 
     let cfg = HeraclitusConfig {
         data_dir: dir.path().to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     let engine = Engine::open(&cfg).unwrap();
     // LSN 0..5: longe do ponto de consulta. Depois, 60 eventos muito perto.

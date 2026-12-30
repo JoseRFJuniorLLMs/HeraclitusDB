@@ -1,6 +1,8 @@
-﻿data_dir = "/tmp/heraclitus-test-data"
+data_dir = "/tmp/heraclitus-test-data"
 grpc_addr = "127.0.0.1:7474"
 rest_addr = "127.0.0.1:7475"
+# Exige a edição completa: cargo build -p heraclitus-server --features full
+modules = ["agent"]
 
 [agent_black_box]
 enabled = true

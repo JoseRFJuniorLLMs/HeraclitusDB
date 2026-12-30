@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn um_modulo_desligado_nao_se_confunde_com_um_nao_compilado() {
-        let mut c = HeraclitusConfig::default();
+        let mut c = crate::modulos::configuracao_com_tudo();
         c.sentinel.enabled = false; // campo aninhado: nao ha forma literal
         let mods = modules_reais(&c, false);
 
@@ -358,7 +358,7 @@ mod tests {
         let c = HeraclitusConfig {
             compliance_enabled: true,
             compliance_tsa_url: String::new(),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let mods = modules_reais(&c, false);
         let compliance = mods.iter().find(|m| m.id == "compliance").unwrap();
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn com_o_modulo_ligado_ha_porta_para_a_agent_console() {
-        let c = HeraclitusConfig::default();
+        let c = crate::modulos::configuracao_com_tudo();
         let mods = modules_reais(&c, true);
         let agent = mods.iter().find(|m| m.id == "agent").unwrap();
         assert_eq!(agent.state, ModuleState::Enabled);

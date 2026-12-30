@@ -37,7 +37,7 @@ fn config(dir: &std::path::Path) -> HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
         encryption_at_rest: true,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     }
 }
 
@@ -85,6 +85,7 @@ fn plaintext_nas_views(dir: &std::path::Path) -> bool {
     contem(&abrir_snapshot(dir, &chave_derivada(dir)).unwrap())
 }
 
+#[cfg(feature = "search")]
 #[test]
 fn shred_com_replay_saltado_reescreve_os_snapshots_das_views() {
     let dir = tempfile::tempdir().unwrap();

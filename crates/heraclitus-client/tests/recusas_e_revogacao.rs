@@ -70,18 +70,12 @@ async fn recusas_ficam_no_log_e_a_revogacao_vale_sem_reinicio() {
         rest_addr: rest.clone(),
         access_credentials: heraclitus_core::config::ler_credenciais(&cred).unwrap(),
         credentials_file: Some(cred.clone()),
-        ..Default::default()
+        ..HeraclitusConfig::default()
     };
-    let mut plane = heraclitus_server::agent_plane::AgentPlane::default();
-    plane.black_box.console.addr = consola;
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let servidor = tokio::spawn(heraclitus_server::serve_with_agent_plane(
-        config,
-        plane,
-        async {
-            let _ = rx.await;
-        },
-    ));
+    let servidor = tokio::spawn(heraclitus_server::serve(config, async {
+        let _ = rx.await;
+    }));
     let prazo = Instant::now() + Duration::from_secs(60);
     while Client::connect(format!("http://{grpc}")).await.is_err() {
         assert!(Instant::now() < prazo);

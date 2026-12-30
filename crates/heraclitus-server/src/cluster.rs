@@ -379,7 +379,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -482,7 +482,7 @@ mod tests {
                 // Sem `storage_format`: o default TEM de ser v6. Se alguém o
                 // reverter, este teste passa a exercitar o legado sem avisar —
                 // por isso o assert explícito logo a seguir.
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             assert_eq!(
                 cfg.storage_format,
@@ -598,7 +598,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -729,7 +729,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -745,7 +745,7 @@ mod tests {
             Engine::open(&HeraclitusConfig {
                 data_dir: dir_autonomo.path().to_path_buf(),
                 fsync: FsyncPolicy::Always,
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             })
             .unwrap(),
         );
@@ -853,7 +853,7 @@ mod tests {
                     transport: RaftTransport::Grpc,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)

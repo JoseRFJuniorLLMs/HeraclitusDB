@@ -11,7 +11,7 @@ fn abrir(dir: &std::path::Path) -> Engine {
     let cfg = HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     Engine::open(&cfg).unwrap()
 }
@@ -25,7 +25,7 @@ fn episodio(i: usize) -> Episode {
 }
 
 fn indexados(engine: &Engine) -> u64 {
-    engine.stats()["text_indexed"].as_u64().unwrap()
+    engine.stats()["graph_nodes"].as_u64().unwrap()
 }
 
 /// PERDA DE DADOS SILENCIOSA (auditoria 2026-09-05, A46): no arranque com

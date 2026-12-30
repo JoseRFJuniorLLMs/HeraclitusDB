@@ -729,9 +729,62 @@ pub struct HeraclitusConfig {
     /// cluster e as escritas passam pelo líder. Requer a feature `replication`
     /// no `heraclitus-server` (sem ela o campo é ignorado com um aviso).
     pub replication: Option<ReplicationConfig>,
+    /// Módulos opcionais ligados, por nome. Vazio (o default) = só o núcleo.
+    /// Mudar a lista exige reiniciar; ao ligar um módulo, os índices dele são
+    /// construídos a partir do log.
+    pub modules: Vec<Module>,
     /// SPEC-0045 Fase 0 — plano de segurança derivado, desligado por omissão.
     /// O host pode iniciar o Sentinel sem alterar o caminho de append.
     pub sentinel: SentinelConfig,
+}
+
+/// Um módulo opcional do servidor. O núcleo (gravar, consultar, provar, `WHY`,
+/// `AS OF`) não depende de nenhum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Module {
+    /// Busca por texto e por vetores: `RECALL`, `NEAREST`, `FUSE`.
+    Search,
+    /// Grafo temporal de relações e resolução de entidades.
+    Graph,
+    /// Operações de segurança: Sentinel, saúde de telemetria, casos.
+    Soc,
+    /// Registro de agentes de IA e o gateway que os observa.
+    Agent,
+}
+
+impl Module {
+    pub const ALL: [Module; 4] = [Module::Search, Module::Graph, Module::Soc, Module::Agent];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Module::Search => "search",
+            Module::Graph => "graph",
+            Module::Soc => "soc",
+            Module::Agent => "agent",
+        }
+    }
+}
+
+impl std::fmt::Display for Module {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Module {
+    type Err = HeraclitusError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Module::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s.trim().to_ascii_lowercase())
+            .ok_or_else(|| {
+                HeraclitusError::Config(format!(
+                    "módulo desconhecido `{}`; os que existem são search, graph, soc e agent",
+                    s.trim()
+                ))
+            })
+    }
 }
 
 /// Transporte de rede do consenso raft (SPEC-015/021). Ambos correm os mesmos
@@ -862,6 +915,7 @@ impl Default for HeraclitusConfig {
             flight_addr: None,
             telemetry_interval_secs: 0,
             replication: None,
+            modules: Vec::new(),
             sentinel: SentinelConfig::default(),
         }
     }
@@ -1367,6 +1421,16 @@ impl HeraclitusConfig {
             }
         }
         self.apply_replication_env()?;
+        if let Some(lista) = env_valor("HERACLITUS_MODULES") {
+            self.modules = match lista.trim() {
+                "none" => Vec::new(),
+                lista => lista
+                    .split(',')
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()?,
+            };
+        }
         if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_TSA_URL") {
             if !v.is_empty() {
                 // O modo vem do ESQUEMA, não é fixo em "http". Antes, pôr um
@@ -1420,6 +1484,11 @@ impl HeraclitusConfig {
 
     pub fn validate_security(&self) -> Result<(), HeraclitusError> {
         let invalid = |message: String| HeraclitusError::Config(message);
+        if self.sentinel.enabled && !self.modules.contains(&Module::Soc) {
+            return Err(invalid(
+                "sentinel.enabled=true exige o módulo soc: acrescente \"soc\" a `modules`".into(),
+            ));
+        }
         if self.sentinel.enabled && self.sentinel.mode == SentinelMode::Disabled {
             return Err(invalid(
                 "sentinel.enabled=true exige sentinel.mode diferente de disabled".into(),

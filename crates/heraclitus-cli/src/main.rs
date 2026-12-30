@@ -119,6 +119,7 @@ enum Cmd {
     /// HRKM generation. Running it twice is a no-op — the queue lives in the
     /// manifest, so idempotency does not depend on this process remembering
     /// anything.
+    #[cfg(feature = "lakehouse")]
     Export {
         /// HRKL v6 storage root (the directory containing manifests/segments).
         target: PathBuf,
@@ -143,6 +144,7 @@ enum Cmd {
         output: PathBuf,
     },
     /// QPS x recall@10 harness on a synthetic hierarchical dataset (M7).
+    #[cfg(feature = "bench")]
     Bench {
         #[arg(long, default_value_t = 20_000)]
         n: usize,
@@ -229,6 +231,7 @@ enum Cmd {
     ///
     /// `heraclitus agent verify` é o comando que uma perícia corre sobre um
     /// Evidence Bundle: sem rede, sem base de dados, sem servidor.
+    #[cfg(feature = "agent")]
     Agent {
         #[command(subcommand)]
         command: AgentCmd,
@@ -259,6 +262,7 @@ enum Cmd {
     },
 }
 
+#[cfg(feature = "agent")]
 #[derive(Subcommand)]
 enum AgentCmd {
     /// Verifica um Evidence Bundle offline (SPEC-0074 §18).
@@ -335,6 +339,7 @@ enum AgentCmd {
     },
 }
 
+#[cfg(feature = "agent")]
 #[derive(Subcommand)]
 enum PolicyCmd {
     /// Lê e valida um documento `agent-policy-v1`, sem activar nada.
@@ -386,6 +391,7 @@ enum ManifestCmd {
 }
 
 /// Encaminha `heraclitus agent ...` e devolve `(saída, código de saída)`.
+#[cfg(feature = "agent")]
 fn run_agent(command: AgentCmd) -> Result<(String, i32), String> {
     use heraclitus_cli::agent;
     Ok(match command {
@@ -445,6 +451,7 @@ fn main() {
     // §18 são contrato para scripts periciais — e por isso sai antes do mapa
     // geral, que colapsa tudo em 1.
     let cmd = match cli.cmd {
+        #[cfg(feature = "agent")]
         Cmd::Agent { command } => {
             let (saida, codigo) = run_agent(command).unwrap_or_else(|e| (e, 1));
             if codigo == 0 {
@@ -487,6 +494,7 @@ fn main() {
         } => {
             heraclitus_cli::migrate_v6(&source, &destination, !no_verify).map_err(|e| e.to_string())
         }
+        #[cfg(feature = "lakehouse")]
         Cmd::Export { target, to, table } => {
             heraclitus_cli::export_lakehouse_v6(&target, &to, &table).map_err(|e| e.to_string())
         }
@@ -507,8 +515,9 @@ fn main() {
         Cmd::InitCredentials { output } => {
             heraclitus_cli::init_credentials(&output).map_err(|e| e.to_string())
         }
+        #[cfg(feature = "bench")]
         Cmd::Bench { n, dim, queries } => {
-            Ok(heraclitus_cli::bench_recall(n, dim, queries).to_markdown())
+            Ok(heraclitus_cli::bench::bench_recall(n, dim, queries).to_markdown())
         }
         Cmd::Anchor {
             dir,
@@ -586,6 +595,7 @@ fn main() {
             })
         }
         // Tratado acima, com códigos de saída próprios (§18).
+        #[cfg(feature = "agent")]
         Cmd::Agent { .. } => unreachable!("`agent` sai antes deste mapa"),
     };
     match result {

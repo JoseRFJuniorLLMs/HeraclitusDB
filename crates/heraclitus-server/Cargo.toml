@@ -21,25 +21,25 @@ heraclitus-btree = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
 heraclitus-log = { workspace = true }
-heraclitus-sentinel = { workspace = true }
+heraclitus-sentinel = { workspace = true, optional = true }
 # SPEC-0074/0075/0076 — o plano de evidência de agentes. Opcional na
 # compilação, ligado por omissão: é o produto default (0076 §17), mas
 # `--no-default-features` continua a dar o servidor sem ele.
 heraclitus-agent = { workspace = true, optional = true }
 heraclitus-agent-gateway = { workspace = true, optional = true }
 heraclitus-platform = { workspace = true }
-heraclitus-case = { workspace = true }
-heraclitus-content = { workspace = true }
-heraclitus-telemetry-health = { workspace = true }
+heraclitus-case = { workspace = true, optional = true }
+heraclitus-content = { workspace = true, optional = true }
+heraclitus-telemetry-health = { workspace = true, optional = true }
 heraclitus-manifold = { workspace = true }
-heraclitus-memtable = { workspace = true }
+heraclitus-memtable = { workspace = true, optional = true }
 heraclitus-views = { workspace = true }
-heraclitus-index-vector = { workspace = true }
+heraclitus-index-vector = { workspace = true, optional = true }
 heraclitus-index-graph = { workspace = true }
-heraclitus-index-text = { workspace = true }
+heraclitus-index-text = { workspace = true, optional = true }
 heraclitus-index-attr = { workspace = true }
-heraclitus-activation = { workspace = true }
-heraclitus-retrieval = { workspace = true }
+heraclitus-activation = { workspace = true, optional = true }
+heraclitus-retrieval = { workspace = true, optional = true }
 heraclitus-query = { workspace = true }
 heraclitus-proto = { workspace = true }
 serde = { workspace = true }
@@ -64,15 +64,35 @@ thiserror = { workspace = true }
 heraclitus-forensic = { workspace = true }
 
 [features]
-# O Agent Black Box faz parte do produto default (SPEC-0076 §17). A feature
-# existe para quem embebe o motor sem ele, não para o esconder.
-default = ["agent"]
+# A edição de núcleo, o default, não leva módulos opcionais: grava, consulta,
+# prova, responde a WHY e AS OF. `full` é a edição completa: leva o código dos
+# módulos, e a lista `modules` da configuração (vazia por omissão) liga-os.
+default = []
+full = ["search", "graph", "soc", "agent"]
+# RECALL, NEAREST, FUSE: texto, vetores e ativação.
+search = [
+    "dep:heraclitus-memtable",
+    "dep:heraclitus-index-vector",
+    "dep:heraclitus-index-text",
+    "dep:heraclitus-activation",
+    "dep:heraclitus-retrieval",
+]
+# Grafo temporal de relações e resolução de entidades.
+graph = []
+# Sentinel, saúde de telemetria, eventos de segurança, casos, Content Hub.
+soc = [
+    "dep:heraclitus-sentinel",
+    "dep:heraclitus-telemetry-health",
+    "dep:heraclitus-case",
+    "dep:heraclitus-content",
+]
+# Registo de agentes de IA e o gateway (SPEC-0074/0075/0076).
 agent = ["dep:heraclitus-agent", "dep:heraclitus-agent-gateway"]
 # Real wgpu dispatch for exact RECALL (M20.3.1): forwards down the chain
 # server -> index-vector -> heraclitus-gpu. Validated on hardware by the
 # self-checks `gpu_matches_cpu_on_hardware` / `product_gpu_matches_cpu_on_hardware`
 # (the CPU f64 rescore always has the final say, so results stay exact).
-gpu = ["heraclitus-index-vector/gpu"]
+gpu = ["search", "heraclitus-index-vector/gpu"]
 # SPEC-0073 §20 — jemalloc como allocator global do EXECUTAVEL servidor.
 #
 # Experimental e off por default: a §21 exige benchmark A/B (write-heavy,

@@ -192,7 +192,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = heraclitus_core::HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let intent = Intent {
             version: 1,

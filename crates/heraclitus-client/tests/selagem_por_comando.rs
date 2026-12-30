@@ -23,13 +23,11 @@ async fn servidor(
         grpc_addr: grpc.clone(),
         rest_addr: porto(),
         v6_seal_interval_secs: idade,
-        ..Default::default()
+        ..HeraclitusConfig::default()
     };
-    let mut plane = heraclitus_server::agent_plane::AgentPlane::default();
-    plane.black_box.console.addr = porto();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tarefa = tokio::spawn(async move {
-        heraclitus_server::serve_with_agent_plane(config, plane, async {
+        heraclitus_server::serve(config, async {
             let _ = rx.await;
         })
         .await

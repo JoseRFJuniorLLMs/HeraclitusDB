@@ -84,19 +84,17 @@ async fn com_servidor<F: std::future::Future>(
         rest_addr: rest,
         tls_cert_path: Some(dir.path().join("s.crt")),
         tls_key_path: Some(dir.path().join("s.key")),
-        ..Default::default()
+        ..HeraclitusConfig::default()
     };
     if let Some(c) = ca_de_clientes {
         std::fs::write(dir.path().join("c.crt"), &c.pem).unwrap();
         config.tls_client_ca_path = Some(dir.path().join("c.crt"));
     }
-    let mut plane = heraclitus_server::agent_plane::AgentPlane::default();
-    plane.black_box.console.addr = consola;
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let (pronto_tx, pronto) = tokio::sync::oneshot::channel::<()>();
     let servidor = tokio::spawn(async move {
         let _ = pronto_tx.send(());
-        heraclitus_server::serve_with_agent_plane(config, plane, async {
+        heraclitus_server::serve(config, async {
             let _ = rx.await;
         })
         .await

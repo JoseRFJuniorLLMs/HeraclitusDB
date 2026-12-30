@@ -1,3 +1,4 @@
+#![cfg(feature = "full")]
 //! Quanta memória cada índice residente gasta por evento, com episódios iguais
 //! aos da carga `mixed` do soak nightly.
 //!

@@ -28,6 +28,12 @@ fn em<T, E: std::fmt::Display>(p: &Path, r: Result<T, E>) -> Res<T> {
     r.map_err(|e| format!("{}: {e}", p.display()))
 }
 
+fn agora_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
 /// `backup create <dados> --to <pasta>`.
 pub fn criar(dados: &Path, destino: &Path) -> Res<String> {
     let dados = em(dados, dados.canonicalize())?;
@@ -65,8 +71,8 @@ pub fn criar(dados: &Path, destino: &Path) -> Res<String> {
         .collect();
     let manifesto = json!({
         "format": FORMATO,
-        "created_utc": heraclitus_agent::bundle::rfc3339_utc(
-            heraclitus_agent::bundle::now_unix_nanos()
+        "created_utc": heraclitus_core::data::rfc3339_utc(
+            agora_nanos()
         ),
         "source": dados.display().to_string(),
         "excluded": FORA,
@@ -275,7 +281,7 @@ fn barras(p: &Path) -> String {
 
 /// `AAAAMMDDThhmmssZ`, como o script do Windows.
 fn carimbo() -> String {
-    let iso = heraclitus_agent::bundle::rfc3339_utc(heraclitus_agent::bundle::now_unix_nanos());
+    let iso = heraclitus_core::data::rfc3339_utc(agora_nanos());
     let limpo: String = iso
         .chars()
         .filter(|c| !matches!(c, '-' | ':'))

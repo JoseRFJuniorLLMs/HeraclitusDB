@@ -1,7 +1,6 @@
 //! The engine: composes log + memtable + views into one query surface.
 //! All intelligence lives in the agent; this is just the riverbed.
 
-use heraclitus_activation::ActivationStore;
 use heraclitus_compliance::{ComplianceDashboardSnapshot, RegulatoryState, RequirementEffect};
 use heraclitus_core::vm::{ConsistencyVirtualMachine, VmInstruction, VmState, VmVersion};
 use heraclitus_core::{
@@ -24,23 +23,21 @@ fn validar_namespace_do_indice(
     }
     Ok(())
 }
+use crate::boot::Boot;
+use crate::modulos::{Modulo, Modulos, Presenca};
 use heraclitus_index_graph::entity::EntityResolver;
 use heraclitus_index_graph::temporal::TemporalGraph;
 use heraclitus_index_graph::GraphIndex;
-use heraclitus_index_text::TextIndex;
-use heraclitus_index_vector::VectorIndex;
 use heraclitus_log::vm_bridge;
 use heraclitus_log::{AnyLog, EpisodeLog};
-use heraclitus_manifold::ProductMetric;
-use heraclitus_memtable::Memtable;
 use heraclitus_query::ast::Value as GqlValue;
 use heraclitus_query::backend::{
     cluster_of, community_of, hypotheses_of, match_edges_of, neighbors_of, node_metrics_of,
     resolve_of, traverse_of, CommunityResult, EdgeHypotheses, EdgeRow, MetricsResult, NeighborRow,
     PrunedScanResult, QueryBackend,
 };
-use heraclitus_retrieval::{retrieve, LinearReranker, RecallInputs};
-use heraclitus_telemetry_health::{SensorIdentity, TelemetryHealthGraph, TelemetryHealthSnapshot};
+#[cfg(feature = "soc")]
+use heraclitus_telemetry_health::TelemetryHealthGraph;
 use heraclitus_views::{View, ViewRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -92,6 +89,7 @@ const SENTINEL_DERIVED_KINDS: &[&str] = &[
     "SentinelCheckpoint",
 ];
 
+#[cfg(feature = "soc")]
 fn is_internal_sentinel_episode(episode: &Episode) -> bool {
     episode.agent_id == "sentinel"
         && episode
@@ -223,9 +221,17 @@ fn is_audit_reserved(episode: &Episode) -> bool {
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied e o agente heraclitus-audit são reservados à meta-auditoria";
 
+#[cfg(feature = "search")]
+mod busca;
+#[cfg(not(feature = "search"))]
+#[path = "engine/busca_ausente.rs"]
+mod busca;
+#[cfg(feature = "soc")]
+mod soc;
+
 /// Uma amostra da memória residente dos índices, em bytes (estimativas pelas
 /// capacidades; ver `Engine::amostrar_memoria_dos_indices`).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct MemoriaDosIndices {
     pub vector: u64,
     pub text: u64,
@@ -280,15 +286,18 @@ pub struct Engine {
     /// Backend append-only selecionado explicitamente na configuração.
     /// `legacy` continua sendo o default; `v6` nunca é inferido nem migrado.
     pub log: Arc<AnyLog>,
-    pub memtable: Arc<Memtable>,
+    /// Os módulos que a configuração ligou (ver [`crate::modulos`]).
+    pub modulos: Modulos,
     views: Mutex<ViewRegistry>,
-    vector: Arc<RwLock<VectorIndex>>,
-    text: Arc<RwLock<TextIndex>>,
+    /// Módulo `search`.
+    busca: Option<busca::Busca>,
+    /// Proveniência (`WHY`, `PROVENANCE`) e id → LSN: é do núcleo.
     graph: Arc<RwLock<GraphIndex>>,
-    tgraph: Arc<RwLock<TemporalGraph>>,
-    entity: Arc<RwLock<EntityResolver>>,
-    activation: Arc<RwLock<ActivationStore>>,
-    telemetry_health: Arc<RwLock<TelemetryHealthGraph>>,
+    /// Módulo `graph`.
+    grafo: Option<Grafo>,
+    /// Módulo `soc`.
+    #[cfg(feature = "soc")]
+    telemetry_health: Option<Arc<RwLock<TelemetryHealthGraph>>>,
     /// Índice secundário de atributos (qualquer campo -> [LSN]). Persistido em
     /// `<data_dir>/views`; gerido diretamente pelo Engine (fora do ViewRegistry)
     /// para controlar o checkpoint/replay e o arranque rápido.
@@ -307,7 +316,6 @@ pub struct Engine {
     /// (e re-emite Facts d)os episódios já processados.
     #[cfg(feature = "distill")]
     distill_cursor: std::sync::atomic::AtomicU64,
-    metric: ProductMetric,
     /// Per-agent key store when encryption at rest is enabled (§3.10).
     keystore: Option<Arc<KeyStore>>,
     /// Modo bulk-ingest: `append` grava SÓ no log (pula memtable/views/attr em
@@ -396,12 +404,14 @@ pub struct Engine {
     /// activa o append passa pelo líder do raft e um mutex LOCAL não serializa
     /// dois nós; fechar esse caso exige um CAS sobre a revisão observada no
     /// aplicador do raft, que não está feito.
+    #[cfg(feature = "soc")]
     case_locks: Vec<Mutex<()>>,
     /// Serializa os comandos do Content Hub (reconstruir → validar → apender).
     /// Um só lock, não shards: o estado do hub é UM agregado global
     /// (`reconstruir` dobra todos os envelopes em conjunto), não há chave por
     /// onde repartir. Mesma LIMITAÇÃO declarada de `case_locks` com
     /// replicação activa (auditoria recursiva 2026-10-03, iteração 1).
+    #[cfg(feature = "soc")]
     content_lock: Mutex<()>,
     /// Estado regulatório dobrado uma vez e estendido pela cauda desde então.
     /// Vive aqui porque o `RegulatoryPolicyEngine` nasce e morre em cada RPC.
@@ -409,6 +419,12 @@ pub struct Engine {
     /// Protocolo de administração confiável em duas fases (SPEC-0089).
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
+}
+
+/// Módulo `graph`: o grafo temporal de relações e a resolução de entidades.
+struct Grafo {
+    tgraph: Arc<RwLock<TemporalGraph>>,
+    entity: Arc<RwLock<EntityResolver>>,
 }
 
 /// Contrato de encaminhamento de escritas pelo consenso. Implementado pelo
@@ -494,7 +510,9 @@ impl Engine {
         config: &HeraclitusConfig,
         boot: &crate::boot::Boot,
     ) -> Result<Self, HeraclitusError> {
-        use crate::boot::{fmt_bytes, group, sup};
+        use crate::boot::{fmt_bytes, group};
+
+        let modulos = Modulos::da_configuracao(config)?;
 
         // SPEC-0050 — a compaction do cold tier v1 percorre recibos de demote
         // **v1**. Num banco v6 todos os recibos são v2, portanto a task é
@@ -592,65 +610,33 @@ impl Engine {
             heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), None);
         }
 
-        // The geometry announces itself: the learned product manifold signature.
-        let metric = {
-            let p = boot.phase("Geometria de produto (variedade aprendida)");
-            let m = ProductMetric::default();
-            let s = &m.sig;
-            p.ok(format!(
-                "H{}⊗S{}⊗E{} · Poincaré κ={} · esfera κ=+{} · {} dims",
-                sup(s.a),
-                sup(s.b),
-                sup(s.c),
-                s.k1,
-                s.k2,
-                s.a + s.b + s.c
-            ));
-            m
-        };
-
-        let vector = {
-            let p = boot.phase("Índice vetorial (HNSW hiperbólico)");
-            let v = Arc::new(RwLock::new(VectorIndex::new(metric.clone())));
-            p.ok("k-NN no espaço de produto");
-            v
-        };
-        let text = {
-            let p = boot.phase("Índice de texto (invertido)");
-            let t = Arc::new(RwLock::new(TextIndex::new()));
-            p.ok("recall em duas fases");
-            t
-        };
         let graph = {
             let p = boot.phase("Índice de grafo (proveniência DAG)");
             let g = Arc::new(RwLock::new(GraphIndex::new()));
             p.ok("WHY · arestas de origem");
             g
         };
-        let tgraph = {
-            let p = boot.phase("Grafo temporal (consultas AS OF)");
-            let g = Arc::new(RwLock::new(TemporalGraph::new()));
-            p.ok("arestas com intervalos de validade");
+        let busca = if modulos.tem(Modulo::Search) {
+            busca::Busca::abrir(config, boot)
+        } else {
+            None
+        };
+        let grafo = modulos.tem(Modulo::Graph).then(|| {
+            let p = boot.phase("Grafo temporal e resolução de entidades");
+            let g = Grafo {
+                tgraph: Arc::new(RwLock::new(TemporalGraph::new())),
+                entity: Arc::new(RwLock::new(EntityResolver::new())),
+            };
+            p.ok("arestas com intervalos de validade · merge por chave");
             g
-        };
-        let entity = {
-            let p = boot.phase("Resolução de entidades");
-            let e = Arc::new(RwLock::new(EntityResolver::new()));
-            p.ok("merge/cluster por chave");
-            e
-        };
-        let activation = {
-            let p = boot.phase("Ativação ACT-R (memória cognitiva)");
-            let a = Arc::new(RwLock::new(ActivationStore::new(config.activation_decay)));
-            p.ok(format!("decaimento d={}", config.activation_decay));
-            a
-        };
-        let telemetry_health = {
+        });
+        #[cfg(feature = "soc")]
+        let telemetry_health = modulos.tem(Modulo::Soc).then(|| {
             let p = boot.phase("Telemetry Health / Sensor Trust");
             let health = Arc::new(RwLock::new(TelemetryHealthGraph::with_log(log.clone())));
             p.ok("Coverage · Freshness · Completeness · Integrity · Trust");
             health
-        };
+        });
 
         // O índice de atributos abre ANTES do replay das views, para os dois
         // serem alimentados na MESMA passagem pelo log (boot.md P1-C,
@@ -677,13 +663,18 @@ impl Engine {
         let registry = {
             let p = boot.phase("Replay das views a partir do log");
             let mut registry = ViewRegistry::open(&config.data_dir)?;
-            registry.register(Box::new(Shared(vector.clone())));
-            registry.register(Box::new(Shared(text.clone())));
             registry.register(Box::new(Shared(graph.clone())));
-            registry.register(Box::new(Shared(tgraph.clone())));
-            registry.register(Box::new(Shared(entity.clone())));
-            registry.register(Box::new(Shared(activation.clone())));
-            registry.register(Box::new(Shared(telemetry_health.clone())));
+            for view in busca.iter().flat_map(|b| b.views()) {
+                registry.register(view);
+            }
+            if let Some(g) = &grafo {
+                registry.register(Box::new(Shared(g.tgraph.clone())));
+                registry.register(Box::new(Shared(g.entity.clone())));
+            }
+            #[cfg(feature = "soc")]
+            if let Some(saude) = &telemetry_health {
+                registry.register(Box::new(Shared(saude.clone())));
+            }
             if privacy_rebuild {
                 registry.rebuild(&log, None)?;
                 registry.checkpoint()?;
@@ -849,18 +840,15 @@ impl Engine {
 
         let engine = Self {
             log,
-            memtable: Arc::new(Memtable::new(config.memtable_cap)),
+            modulos,
             views: Mutex::new(registry),
-            vector,
-            text,
+            busca,
             graph,
-            tgraph,
-            entity,
-            activation,
+            grafo,
+            #[cfg(feature = "soc")]
             telemetry_health,
             attr,
             attr_dir,
-            metric,
             keystore,
             log_only,
             attr_nao_materializado: std::sync::atomic::AtomicBool::new(skip_replay),
@@ -875,7 +863,9 @@ impl Engine {
             hvm_cache: Mutex::new(None),
             index_gate: std::sync::RwLock::new(()),
             idempotency_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
+            #[cfg(feature = "soc")]
             case_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
+            #[cfg(feature = "soc")]
             content_lock: Mutex::new(()),
             regulatory_cache: Arc::new(heraclitus_compliance::RegulatoryStateCache::default()),
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
@@ -906,15 +896,15 @@ impl Engine {
     /// Não contabiliza o grafo temporal, as entidades nem a telemetria de
     /// saúde, que não crescem por evento na carga medida.
     pub fn amostrar_memoria_dos_indices(&self) -> MemoriaDosIndices {
-        let amostra = MemoriaDosIndices {
-            vector: self.vector.read().unwrap().resident_bytes(),
-            text: self.text.read().unwrap().resident_bytes(),
+        let mut amostra = MemoriaDosIndices {
             graph: self.graph.read().unwrap().resident_bytes(),
-            activation: self.activation.read().unwrap().resident_bytes(),
             attr: self.attr.read().unwrap().resident_bytes(),
-            memtable: self.memtable.resident_bytes() as u64,
             budget: self.memoria_teto,
+            ..Default::default()
         };
+        if let Some(b) = &self.busca {
+            b.preencher_memoria(&mut amostra);
+        }
         let acima = amostra.over_budget();
         let antes = self
             .memoria_acima_do_teto
@@ -959,6 +949,22 @@ impl Engine {
         Ok(())
     }
 
+    /// O módulo `search`, ou o erro que diz como o ligar.
+    fn busca(&self) -> Result<&busca::Busca, HeraclitusError> {
+        self.busca.as_ref().ok_or_else(|| Modulo::Search.ausente())
+    }
+
+    #[cfg(feature = "graph")]
+    fn grafo(&self) -> Result<&Grafo, HeraclitusError> {
+        self.grafo.as_ref().ok_or_else(|| Modulo::Graph.ausente())
+    }
+
+    /// Nesta edição o ramo com o grafo é inalcançável e o compilador retira-o.
+    #[cfg(not(feature = "graph"))]
+    fn grafo(&self) -> Result<&Grafo, HeraclitusError> {
+        Err(Modulo::Graph.ausente())
+    }
+
     /// Ativa a replicação: a partir daqui `append` encaminha pelo consenso.
     /// Chamado uma vez no boot quando `config.replication` está presente.
     pub fn set_replication(&self, router: Arc<dyn ReplRouter>) {
@@ -982,7 +988,9 @@ impl Engine {
 
     pub fn index_applied(&self, lsn: Lsn, episode: &Episode) {
         if self.vai_para_a_memtable(lsn, episode) {
-            self.memtable.apply(lsn, episode.clone());
+            if let Some(b) = &self.busca {
+                b.guardar_recente(lsn, Arc::new(episode.clone()));
+            }
         }
     }
 
@@ -995,7 +1003,9 @@ impl Engine {
     /// as views e o `tail_subscribe` vêem a mesma alocação.
     fn index_applied_shared(&self, lsn: Lsn, episode: Arc<Episode>) {
         if self.vai_para_a_memtable(lsn, &episode) {
-            self.memtable.apply_shared(lsn, episode);
+            if let Some(b) = &self.busca {
+                b.guardar_recente(lsn, episode);
+            }
         }
     }
 
@@ -1820,7 +1830,10 @@ impl Engine {
         // caso de o cap ter truncado a janela).
         let next_cursor = episodes.last().map(|(l, _)| l + 1).unwrap_or(head);
 
-        let distiller = heraclitus_distill::Distiller::new(self.metric.clone(), cfg.clone());
+        let distiller = heraclitus_distill::Distiller::new(
+            heraclitus_manifold::ProductMetric::default(),
+            cfg.clone(),
+        );
         let facts = distiller.distill_episodes(&episodes, head)?;
 
         // SPEC-0046: classificação acompanha a proveniência real do distill.
@@ -2235,132 +2248,6 @@ impl Engine {
     /// O ultimo LSN escrito (exclusivo: o proximo append usa este valor).
     pub fn head(&self) -> Lsn {
         self.log.head()
-    }
-
-    /// Estado derivado de saúde de um sensor. `as_of_lsn` é exclusivo, como
-    /// nas consultas `AS OF LSN n`; sem limite usa o head atual do log.
-    pub fn telemetry_health(
-        &self,
-        identity: &SensorIdentity,
-        as_of_lsn: Option<Lsn>,
-    ) -> Option<TelemetryHealthSnapshot> {
-        let bound = as_of_lsn.unwrap_or_else(|| self.log.head());
-        self.telemetry_health
-            .write()
-            .unwrap()
-            .snapshot_as_of(identity, bound)
-    }
-
-    /// A view de saúde, partilhada.
-    ///
-    /// SPEC-0071 §9.1 — o health gate da política lê daqui, através do
-    /// [`crate::telemetry_probe::ViewTelemetryProbe`].
-    pub fn telemetry_health_graph(&self) -> Arc<RwLock<TelemetryHealthGraph>> {
-        self.telemetry_health.clone()
-    }
-
-    /// Snapshot ordenado de todos os sensores conhecidos até o LSN exclusivo.
-    pub fn telemetry_health_all(&self, as_of_lsn: Option<Lsn>) -> Vec<TelemetryHealthSnapshot> {
-        self.try_telemetry_health_all(as_of_lsn).unwrap_or_default()
-    }
-
-    pub fn try_telemetry_health_all(
-        &self,
-        as_of_lsn: Option<Lsn>,
-    ) -> Result<Vec<TelemetryHealthSnapshot>, HeraclitusError> {
-        let bound = as_of_lsn.unwrap_or_else(|| self.log.head());
-        self.telemetry_health
-            .read()
-            .map_err(|_| HeraclitusError::StorageEngine("telemetry view lock poisoned".into()))?
-            .try_snapshots_as_of(bound)
-    }
-
-    /// SPEC-0071 §3/§4.1 — os eventos canónicos de segurança, `AS OF LSN`.
-    ///
-    /// É uma projecção **derivada** dos atributos `security_*` que o
-    /// `bridge.py` já escreve no log; não há estado persistido nem índice
-    /// próprio, e é por isso que reconstruir com um `as_of_lsn` mais antigo dá
-    /// exactamente o que estava lá nesse ponto.
-    ///
-    /// Varre em janelas em vez de materializar o log: o mesmo padrão de todas
-    /// as outras varreduras deste ficheiro, e pela mesma razão — uma consulta
-    /// que traz a base inteira para RAM deixa de ser uma consulta e passa a ser
-    /// um incidente.
-    pub fn security_events(
-        &self,
-        filtro: &heraclitus_telemetry_health::SecurityEventFilter,
-        as_of_lsn: Option<Lsn>,
-        limite: usize,
-    ) -> Result<Vec<heraclitus_telemetry_health::SecurityEventView>, HeraclitusError> {
-        self.security_events_desde(filtro, 0, as_of_lsn, limite)
-    }
-
-    /// Como [`Engine::security_events`], mas a varredura começa em `desde`
-    /// (inclusive) em vez de no LSN 0.
-    ///
-    /// Auditoria recursiva 2026-10-03, iteração 1: a varredura começava SEMPRE
-    /// no LSN 0 e parava nos primeiros `limite` resultados, pelo que, com mais
-    /// eventos a bater no filtro do que o tecto do REST (1000), os mais
-    /// recentes eram inalcançáveis — o `as_of_lsn` só baixa o limite superior.
-    /// O limite inferior é o cursor que deixa o cliente paginar até ao fim,
-    /// mantendo a ordem crescente de LSN.
-    pub fn security_events_desde(
-        &self,
-        filtro: &heraclitus_telemetry_health::SecurityEventFilter,
-        desde: Lsn,
-        as_of_lsn: Option<Lsn>,
-        limite: usize,
-    ) -> Result<Vec<heraclitus_telemetry_health::SecurityEventView>, HeraclitusError> {
-        use heraclitus_telemetry_health::SecurityEventView;
-        const JANELA: usize = 20_000;
-        let ate = as_of_lsn.unwrap_or_else(|| self.log.head());
-        let mut encontrados = Vec::new();
-        let mut cursor = desde;
-        while cursor < ate && encontrados.len() < limite {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
-            if linhas.is_empty() {
-                break;
-            }
-            let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
-                if encontrados.len() >= limite {
-                    break;
-                }
-                if let Some(v) = SecurityEventView::projectar(lsn, &episode) {
-                    if filtro.aceita(&v) {
-                        encontrados.push(v);
-                    }
-                }
-            }
-            cursor = ultimo.saturating_add(1);
-        }
-        Ok(encontrados)
-    }
-
-    /// Contagens por categoria, datasource e outcome, `AS OF LSN`.
-    pub fn security_event_counts(
-        &self,
-        as_of_lsn: Option<Lsn>,
-    ) -> Result<heraclitus_telemetry_health::SecurityEventCounts, HeraclitusError> {
-        use heraclitus_telemetry_health::{SecurityEventCounts, SecurityEventView};
-        const JANELA: usize = 20_000;
-        let ate = as_of_lsn.unwrap_or_else(|| self.log.head());
-        let mut contagens = SecurityEventCounts::default();
-        let mut cursor = 0u64;
-        while cursor < ate {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
-            if linhas.is_empty() {
-                break;
-            }
-            let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
-                if let Some(v) = SecurityEventView::projectar(lsn, &episode) {
-                    contagens.contar(&v);
-                }
-            }
-            cursor = ultimo.saturating_add(1);
-        }
-        Ok(contagens)
     }
 
     /// O carimbo de ingestao (ms epoch) do evento em `lsn`, se legivel.
@@ -2787,7 +2674,9 @@ impl Engine {
             return Ok(false);
         }
 
-        self.memtable.clear();
+        if let Some(b) = &self.busca {
+            b.esquecer_recentes();
+        }
         heraclitus_views::ckpt::definir_chave(&self.attr_dir, Some(ks.rotate_derived_state_key()?));
         {
             let mut views = self.views.lock().unwrap();
@@ -3190,6 +3079,7 @@ impl Engine {
     /// nos mesmos shards: são dois invariantes distintos, e partilhá-los só
     /// acrescentaria espera entre caminhos que nunca interagem
     /// (auditoria 2026-09-05, A02).
+    #[cfg(feature = "soc")]
     fn case_shard(&self, case_id: &str) -> &Mutex<()> {
         let digest = blake3::hash(case_id.as_bytes());
         let indice = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap_or_default())
@@ -3375,6 +3265,7 @@ impl Engine {
     /// separate from `append` lets external writers fail closed on reserved
     /// security namespaces while derived writes still follow Engine indexing
     /// (and, when leader ownership is implemented, the Raft router).
+    #[cfg(feature = "soc")]
     pub(crate) fn append_sentinel_derived(
         &self,
         episode: Episode,
@@ -3473,27 +3364,41 @@ impl Engine {
     /// referência tem de ser esta — NUNCA a assinatura de `ProductMetric`,
     /// que é decorativa (default 32/8/8, que nenhum cliente real usa).
     pub fn embedding_layout(&self) -> Option<(usize, usize, usize)> {
-        self.vector.read().unwrap().layout()
+        self.busca.as_ref()?.embedding_layout()
     }
 
     pub fn stats(&self) -> serde_json::Value {
-        serde_json::json!({
-            "head": self.log.head(),
-            "storage_format": self.log.format().as_str(),
-            "memtable": self.memtable.len(),
-            "memtable_bytes_estimated": self.memtable.resident_bytes(),
-            "index_memory": self.memoria_dos_indices(),
-            // Contagens: leitura pura. Com `.write()` cada uma esperava pelo
-            // checkpoint em curso, e era isso que punha o `/stats` a 44 s.
-            "vector_indexed": self.vector.read().unwrap().len(),
-            "text_indexed": self.text.read().unwrap().len(),
-            "graph_nodes": self.graph.read().unwrap().len(),
-            "tgraph_edges": self.tgraph.read().unwrap().edges.len(),
-            "entity_keys": self.entity.read().unwrap().mappings.len(),
-            "activation_tracked": self.activation.read().unwrap().len(),
-            "views": self.views.lock().unwrap().view_names(),
-            "storage_metrics": self.storage_metrics(),
-        })
+        let mut s = serde_json::Map::new();
+        s.insert("head".into(), self.log.head().into());
+        s.insert("storage_format".into(), self.log.format().as_str().into());
+        s.insert("modules".into(), serde_json::json!(self.modulos.nomes()));
+        s.insert(
+            "index_memory".into(),
+            serde_json::json!(self.memoria_dos_indices()),
+        );
+        s.insert(
+            "graph_nodes".into(),
+            self.graph.read().unwrap().len().into(),
+        );
+        if let Some(b) = &self.busca {
+            b.estatisticas(&mut s);
+        }
+        if let Some(g) = &self.grafo {
+            s.insert(
+                "tgraph_edges".into(),
+                g.tgraph.read().unwrap().edges.len().into(),
+            );
+            s.insert(
+                "entity_keys".into(),
+                g.entity.read().unwrap().mappings.len().into(),
+            );
+        }
+        s.insert(
+            "views".into(),
+            serde_json::json!(self.views.lock().unwrap().view_names()),
+        );
+        s.insert("storage_metrics".into(), self.storage_metrics());
+        serde_json::Value::Object(s)
     }
 
     pub fn storage_metrics(&self) -> serde_json::Value {
@@ -3793,119 +3698,6 @@ impl Engine {
         }
     }
 
-    /// Two-stage recall (§3.8) over the real indexes + memtable merge.
-    ///
-    /// Devolve, por candidato e pela ordem final: `(id, lsn a publicar,
-    /// episódio hidratado, score)`. O `Episode` é `None` quando a leitura
-    /// falhou o filtro `e.id == cand.id` — o ramo de fallback, onde o `lsn`
-    /// devolvido é o `cand.lsn` cru.
-    ///
-    /// Existe para os dois consumidores partilharem UMA leitura por candidato:
-    /// o JSON de `/recall` e o `QueryBackend::recall` do GQL. Antes o segundo
-    /// chamava o primeiro, deitava fora o JSON (incluindo uma cópia do
-    /// `content` inteiro) e relia cada LSN do log — dois preads + CRC + decifra
-    /// a mais por linha, num caminho de latência interactiva (auditoria
-    /// 2026-09-05, A56).
-    #[allow(clippy::type_complexity)]
-    fn recall_hidratado(
-        &self,
-        text: &str,
-        k: usize,
-    ) -> Result<Vec<(heraclitus_core::EventId, Lsn, Option<Episode>, f32)>, HeraclitusError> {
-        // Recência ACT-R: `now` TEM de estar na mesma unidade que os tempos de
-        // acesso gravados pelo `ActivationStore` (`ts_hlc >> 16`, ms físicos) —
-        // NÃO o LSN, senão todas as idades colapsavam a 1 e o decay de recência
-        // morria (activation degenerava em frequência pura). Usa-se o ts do
-        // evento mais recente como relógio (mesma codificação, determinístico).
-        let now = self
-            .log
-            .read(self.log.head().saturating_sub(1))
-            .ok()
-            .flatten()
-            .map(|(_, e)| e.ts_hlc >> 16)
-            .unwrap_or(0);
-        let txt_hits: Vec<_> = {
-            let idx = self.text.read().unwrap();
-            idx.search(text, heraclitus_retrieval::RECALL_N)
-                .into_iter()
-                .map(|h| (h.id, h.lsn, h.score))
-                .collect()
-        };
-        let act_hits: Vec<_> = {
-            let act = self.activation.read().unwrap();
-            act.top_k(now, heraclitus_retrieval::RECALL_N)
-                .into_iter()
-                .map(|h| (h.id, h.score))
-                .collect()
-        };
-        let mem_hits: Vec<_> = self
-            .memtable
-            .text_search(text, heraclitus_retrieval::RECALL_N)
-            .into_iter()
-            .map(|h| (h.id, h.lsn, h.score))
-            .collect();
-
-        let reranker = LinearReranker {
-            head_lsn: self.log.head(),
-            ..Default::default()
-        };
-        // Auditoria 2026-09-05, A10: a memtable entra como CANAL PRÓPRIO, não
-        // como cauda do canal BM25.
-        //
-        // Antes concatenavam-se as duas listas (`mem_hits` seguido de
-        // `txt_hits`) e entregava-se o resultado ao RRF como se fosse UM
-        // ranking. Mas o RRF lê a POSIÇÃO como relevância dentro da lista: os
-        // 200 hits da memtable ocupavam os ranks 0..199 e o TOPO do BM25
-        // começava no rank 200 — pior do que o último hit da memtable. Com mais
-        // de `RECALL_N` correspondências, o melhor documento do corpus por BM25
-        // ficava em 201.º e era eliminado pelo `.take(RECALL_N)` ANTES de o
-        // reranker o ver; quem decidia o corte era a contagem crua de
-        // substrings da memtable (que nem fronteiras de token respeita).
-        //
-        // Como canais separados, o topo de cada um fica no topo, e um id
-        // presente nos dois soma duas contribuições legítimas — o acordo entre
-        // canais que o RRF existe para premiar. Os sinais do reranker não
-        // mudam: o `retrieve` reconstrói `txt_by` na mesma ordem de precedência
-        // (memtable primeiro, BM25 a sobrepor-se).
-        let ranked = retrieve(
-            text,
-            RecallInputs {
-                vector: Vec::new(), // no query embedding for raw text (no LLM in the engine)
-                text: txt_hits,
-                memtable_text: mem_hits,
-                activation: act_hits,
-            },
-            &reranker,
-            k,
-        );
-
-        // Hydrate rows from the log.
-        let mut hidratados = Vec::with_capacity(ranked.len());
-        for (cand, score) in ranked {
-            // Candidato vindo SÓ do canal de ativação chega com lsn=0 (o canal
-            // não transporta LSN) — a leitura em 0 falhava o filtro de id e a
-            // linha saía sem conteúdo. Resolve-se o LSN real pelo índice de
-            // grafo (id → lsn) antes de hidratar.
-            let lsn = if cand.lsn == 0 {
-                self.graph
-                    .write()
-                    .unwrap()
-                    .lsn_of(&cand.id)
-                    .unwrap_or(cand.lsn)
-            } else {
-                cand.lsn
-            };
-            match self.log.read(lsn)?.filter(|(_, e)| e.id == cand.id) {
-                Some((lsn, ep)) => hidratados.push((cand.id, lsn, Some(ep), score)),
-                // Ramo de fallback: publica-se `cand.lsn` (NÃO o resolvido) —
-                // é o que a resposta pública sempre disse, e mudá-lo alteraria
-                // o JSON de /recall e do gRPC.
-                None => hidratados.push((cand.id, cand.lsn, None, score)),
-            }
-        }
-        Ok(hidratados)
-    }
-
     /// `/recall` (REST e gRPC): a projecção JSON de `recall_hidratado`.
     ///
     /// A hidratação vive lá em cima porque o caminho do GQL precisa dos
@@ -3924,7 +3716,8 @@ impl Engine {
         ve: &dyn Fn(&Episode) -> bool,
     ) -> Result<serde_json::Value, HeraclitusError> {
         let rows: Vec<serde_json::Value> = self
-            .recall_hidratado(text, k.min(MAX_TOP_K))?
+            .busca()?
+            .recall_hidratado(&self.log, &self.graph, text, k.min(MAX_TOP_K))?
             .into_iter()
             .filter(|(_, _, episodio, _)| episodio.as_ref().is_none_or(ve))
             .map(|(id, lsn, episodio, score)| match episodio {
@@ -4015,7 +3808,7 @@ impl QueryBackend for Engine {
 
     /// Snapshot do grafo temporal materializado (a view incremental, sem replay).
     fn graph(&self) -> Result<TemporalGraph, HeraclitusError> {
-        Ok(self.tgraph.read().unwrap().clone())
+        Ok(self.grafo()?.tgraph.read().unwrap().clone())
     }
 
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
@@ -4163,10 +3956,10 @@ impl QueryBackend for Engine {
         if self.log_only {
             return Ok(None);
         }
-        let idx = self.vector.read().unwrap();
-        let mut out = Vec::with_capacity(idx.len().min(to.saturating_sub(from) as usize));
-        idx.for_each_point_in(from, to, |lsn, ponto| out.push((lsn, key(ponto))));
-        Ok(Some(out))
+        Ok(self
+            .busca
+            .as_ref()
+            .map(|b| b.chaves_dos_vetores(from, to, key)))
     }
 
     /// Range numérico (C1.6): resolvido pelo BTreeMap ordenado do índice de
@@ -4274,7 +4067,9 @@ impl QueryBackend for Engine {
             // já trouxe, em vez de reler o mesmo LSN do log — mesmo ranking,
             // mesmos scores, mesma resolução de `lsn == 0` pelo índice de
             // grafo e mesmo filtro de id.
-            let candidatos = self.recall_hidratado(text, fetch)?;
+            let candidatos = self
+                .busca()?
+                .recall_hidratado(&self.log, &self.graph, text, fetch)?;
             let devolvidos = candidatos.len();
             let mut out = Vec::new();
             for (_id, lsn, episodio, score) in candidatos {
@@ -4310,82 +4105,7 @@ impl QueryBackend for Engine {
         k: usize,
         as_of: Option<Lsn>,
     ) -> Result<Vec<(Lsn, Episode, f32)>, HeraclitusError> {
-        let dims = {
-            // Interpret the raw vector as the hyperbolic component (v0).
-            let mut hyp = vector.to_vec();
-            heraclitus_manifold::project_to_ball(&mut hyp);
-            ProductPoint {
-                hyp,
-                sph: vec![],
-                euc: vec![],
-            }
-        };
-        // Audit #10: honor AS OF via LSN post-filter (over-fetch first).
-        //
-        // Conferência de 2026-10-02:
-        // - `k` vinha do GQL sem tecto (u32): `NEAREST k=4000000000` pedia ao
-        //   HNSW um `ef` desse tamanho e hidratava o índice inteiro do log;
-        // - o over-fetch fixo (k*4) devolvia menos de `k` linhas em silêncio
-        //   quando o AS OF filtrava mais de 3/4 dos candidatos — agora cresce
-        //   até haver `k` sobreviventes ou o índice se esgotar;
-        // - cada sobrevivente era lido do log ANTES do corte em `k`: com o
-        //   fetch alargado isso seriam até 4k leituras para devolver k. Agora
-        //   ordena-se e corta-se pelos LSN/distâncias e só os `k` finais são
-        //   hidratados. A deduplicação com a memtable passa a ser por LSN (o
-        //   mesmo evento tem o mesmo LSN nas duas fontes), sem ler nada.
-        let k = k.min(MAX_TOP_K);
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let in_snapshot = |lsn: Lsn| as_of.map(|b| lsn < b).unwrap_or(true);
-        let indexados = self.vector.read().unwrap().len();
-        let mut fetch = if as_of.is_some() {
-            k.saturating_mul(4)
-        } else {
-            k
-        };
-        let mut candidatos: Vec<(Lsn, f32)>;
-        loop {
-            let hits = self
-                .vector
-                .read()
-                .unwrap()
-                .search_as_of(&dims, fetch, 128, None, as_of);
-            let devolvidos = hits.len();
-            candidatos = hits
-                .into_iter()
-                .filter(|h| in_snapshot(h.lsn))
-                .map(|h| (h.lsn, h.dist))
-                .collect();
-            let esgotado = devolvidos < fetch || fetch >= indexados;
-            if as_of.is_none() || candidatos.len() >= k || esgotado {
-                break;
-            }
-            fetch = fetch.saturating_mul(4).min(indexados.max(k));
-        }
-        // Merge the memtable tail (exact) for read-your-own-writes.
-        let mem = self.memtable.knn(&self.metric, &dims, fetch);
-        let visibility = self.vector.read().unwrap();
-        for m in mem
-            .into_iter()
-            .filter(|m| in_snapshot(m.lsn) && visibility.event_visible_at(&m.id, as_of))
-        {
-            if !candidatos.iter().any(|(lsn, _)| *lsn == m.lsn) {
-                candidatos.push((m.lsn, m.score));
-            }
-        }
-        drop(visibility);
-        candidatos.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let mut out = Vec::with_capacity(k.min(candidatos.len()));
-        for (lsn, dist) in candidatos {
-            if out.len() == k {
-                break;
-            }
-            if let Some((l, e)) = self.log.read(lsn)? {
-                out.push((l, e, dist));
-            }
-        }
-        Ok(out)
+        self.busca()?.nearest(&self.log, vector, k, as_of)
     }
 
     fn read_event(
@@ -4467,7 +4187,7 @@ impl QueryBackend for Engine {
     ) -> Result<Vec<NeighborRow>, HeraclitusError> {
         // Real path: read the incrementally-maintained view (no replay). The
         // M8 gate is that this matches `LogBackend`'s from-scratch replay.
-        let g = self.tgraph.read().unwrap();
+        let g = self.grafo()?.tgraph.read().unwrap();
         Ok(neighbors_of(&g, node, etype, as_of, min_confidence))
     }
 
@@ -4478,7 +4198,7 @@ impl QueryBackend for Engine {
         as_of: Option<Lsn>,
         min_confidence: f32,
     ) -> Result<Vec<(String, usize)>, HeraclitusError> {
-        let g = self.tgraph.read().unwrap();
+        let g = self.grafo()?.tgraph.read().unwrap();
         Ok(traverse_of(&g, start, max_depth, as_of, min_confidence))
     }
 
@@ -4489,7 +4209,7 @@ impl QueryBackend for Engine {
         dst: Option<&str>,
         as_of: Option<Lsn>,
     ) -> Result<Vec<EdgeRow>, HeraclitusError> {
-        let g = self.tgraph.read().unwrap();
+        let g = self.grafo()?.tgraph.read().unwrap();
         Ok(match_edges_of(&g, src, etype, dst, as_of))
     }
 
@@ -4501,7 +4221,7 @@ impl QueryBackend for Engine {
         as_of: Option<Lsn>,
     ) -> Result<Option<EdgeHypotheses>, HeraclitusError> {
         Ok(hypotheses_of(
-            &self.tgraph.read().unwrap(),
+            &self.grafo()?.tgraph.read().unwrap(),
             from,
             to,
             etype,
@@ -4514,7 +4234,11 @@ impl QueryBackend for Engine {
         node: &str,
         as_of: Option<Lsn>,
     ) -> Result<Option<CommunityResult>, HeraclitusError> {
-        Ok(community_of(&self.tgraph.read().unwrap(), node, as_of))
+        Ok(community_of(
+            &self.grafo()?.tgraph.read().unwrap(),
+            node,
+            as_of,
+        ))
     }
 
     fn community_leiden(
@@ -4523,7 +4247,7 @@ impl QueryBackend for Engine {
         as_of: Option<Lsn>,
     ) -> Result<Option<CommunityResult>, HeraclitusError> {
         Ok(heraclitus_query::backend::community_leiden_of(
-            &self.tgraph.read().unwrap(),
+            &self.grafo()?.tgraph.read().unwrap(),
             node,
             as_of,
         ))
@@ -4534,7 +4258,11 @@ impl QueryBackend for Engine {
         node: &str,
         as_of: Option<Lsn>,
     ) -> Result<Option<MetricsResult>, HeraclitusError> {
-        Ok(node_metrics_of(&self.tgraph.read().unwrap(), node, as_of))
+        Ok(node_metrics_of(
+            &self.grafo()?.tgraph.read().unwrap(),
+            node,
+            as_of,
+        ))
     }
 
     fn resolve_entity(
@@ -4542,7 +4270,7 @@ impl QueryBackend for Engine {
         key: &str,
         as_of: Option<Lsn>,
     ) -> Result<Option<String>, HeraclitusError> {
-        let er = self.entity.write().unwrap();
+        let er = self.grafo()?.entity.read().unwrap();
         Ok(resolve_of(&er, key, as_of))
     }
 
@@ -4551,7 +4279,7 @@ impl QueryBackend for Engine {
         entity_id: &str,
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError> {
-        let er = self.entity.write().unwrap();
+        let er = self.grafo()?.entity.read().unwrap();
         Ok(cluster_of(&er, entity_id, as_of))
     }
 
@@ -4579,6 +4307,7 @@ impl QueryBackend for Engine {
     }
 }
 
+#[cfg(feature = "soc")]
 impl heraclitus_sentinel::DerivedEventSink for Engine {
     fn append(&self, episode: Episode, idempotency_key: &str) -> Result<Lsn, HeraclitusError> {
         self.append_sentinel_derived(episode, idempotency_key)
@@ -4609,7 +4338,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let (ok, msg) = crate::grpc::legal_hold_op(
@@ -4733,7 +4462,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         for cor in ["azul", "azul", "verde", "azul"] {
@@ -4835,7 +4564,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         Engine::open(&cfg).unwrap()
     }
@@ -4851,7 +4580,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             audit_queries: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         for _ in 0..5 {
@@ -4893,7 +4622,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             audit_admin: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
 
@@ -4949,6 +4678,7 @@ mod tests {
             .all(|a| a["principal"] == "admin-real"));
     }
 
+    #[cfg(feature = "soc")]
     #[test]
     fn action_attempt_is_reserved_and_internal_sink_preserves_claim_owner() {
         let temp = tempfile::tempdir().unwrap();
@@ -4978,6 +4708,7 @@ mod tests {
         assert_eq!(engine.log.read(lsn).unwrap().unwrap().1.id, owner);
     }
 
+    #[cfg(feature = "soc")]
     #[test]
     fn sentinel_namespaces_are_external_reserved_but_internal_sink_can_append() {
         let temp = tempfile::tempdir().unwrap();
@@ -5087,7 +4818,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             storage_format: heraclitus_core::StorageFormat::V6,
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
 
         {
@@ -5136,7 +4867,7 @@ mod tests {
             storage_format: heraclitus_core::StorageFormat::V6,
             segment_max_bytes: 1_024,
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         for i in 0..40 {
@@ -5322,7 +5053,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         engine
@@ -5358,7 +5089,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         let mut event = Episode::new(
@@ -5411,7 +5142,7 @@ mod tests {
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         let agent = "titular:hmac-sha256:held-subject";
@@ -5494,7 +5225,7 @@ mod tests {
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let a = "titular:hmac-sha256:caso-a";
         let b = "titular:hmac-sha256:caso-b";
@@ -5547,7 +5278,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let obs = |text: &str, x: f32| {
             let mut e = Episode::new("agent", EventKind::Observation, text.as_bytes().to_vec());
@@ -5667,7 +5398,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         for i in 0..4 {
@@ -5718,7 +5449,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let obs = |text: &str, x: f32, label: Option<&str>| {
             let mut e = Episode::new("writer", EventKind::Observation, text.as_bytes().to_vec());
@@ -5949,6 +5680,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m8_incremental_view_equals_replay_bit_for_bit() {
         // THE M8 GATE: the graph maintained incrementally on the append path
@@ -5958,7 +5690,7 @@ mod tests {
         let _ids = seed_chain(&engine);
 
         let replayed = replay_graph(&engine.log).unwrap();
-        let live = engine.tgraph.write().unwrap();
+        let live = engine.grafo().unwrap().tgraph.write().unwrap();
         assert_eq!(
             live.state_hash(),
             replayed.state_hash(),
@@ -5967,6 +5699,7 @@ mod tests {
         assert_eq!(live.edges.len(), 4);
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m8_reopen_rebuilds_identical_graph() {
         // Crash/restart story: a fresh engine over the same data_dir replays
@@ -5975,14 +5708,21 @@ mod tests {
         let hash_a = {
             let engine = engine_in(dir.path());
             seed_chain(&engine);
-            let h = engine.tgraph.write().unwrap().state_hash();
+            let h = engine.grafo().unwrap().tgraph.write().unwrap().state_hash();
             h
         };
         let engine_b = engine_in(dir.path());
-        let hash_b = engine_b.tgraph.write().unwrap().state_hash();
+        let hash_b = engine_b
+            .grafo()
+            .unwrap()
+            .tgraph
+            .write()
+            .unwrap()
+            .state_hash();
         assert_eq!(hash_a, hash_b, "reopened engine must reconstruct the graph");
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m8_neighbors_via_gql_matches_reference() {
         // NEIGHBORS through GQL: the real (view-backed) engine and the
@@ -6026,6 +5766,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m9_edge_match_via_gql_matches_reference() {
         // M9 GATE: relationship MATCH with AS OF + edge mutation. The real
@@ -6051,7 +5792,7 @@ mod tests {
         // Incremental view must still equal a from-scratch replay, even with the
         // valid_to mutation in play.
         let replayed = replay_graph(&engine.log).unwrap();
-        let live = engine.tgraph.write().unwrap();
+        let live = engine.grafo().unwrap().tgraph.write().unwrap();
         assert_eq!(live.state_hash(), replayed.state_hash());
         // The retracted edge is closed, not deleted.
         assert_eq!(live.edges.len(), 2);
@@ -6089,6 +5830,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "search")]
     #[test]
     fn m10_fuse_runs_on_the_real_engine() {
         // FUSE is a default QueryBackend method, so the engine inherits it and
@@ -6134,6 +5876,7 @@ mod tests {
         assert_eq!(v, v2, "reproducible on the engine too");
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m11_entity_resolution_view_equals_replay() {
         // M11 GATE: the incrementally maintained resolver equals a from-scratch
@@ -6162,7 +5905,7 @@ mod tests {
 
         // View == replay (bit-identical).
         let replayed = replay_resolver(&engine.log).unwrap();
-        let live = engine.entity.write().unwrap();
+        let live = engine.grafo().unwrap().entity.write().unwrap();
         assert_eq!(live.state_hash(), replayed.state_hash());
         drop(live);
 
@@ -6184,6 +5927,7 @@ mod tests {
         assert_eq!(cluster.as_array().unwrap().len(), 3);
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m12_hypothesis_graph_via_gql_matches_reference() {
         // M12 GATE: conflicting hypotheses on one edge coexist; HYPOTHESES on the
@@ -6205,7 +5949,7 @@ mod tests {
 
         // View == replay (the extra version must be in both).
         let replayed = replay_graph(&engine.log).unwrap();
-        let live = engine.tgraph.write().unwrap();
+        let live = engine.grafo().unwrap().tgraph.write().unwrap();
         assert_eq!(live.state_hash(), replayed.state_hash());
         assert_eq!(live.edges.len(), 1, "one edge, two hypotheses");
         drop(live);
@@ -6259,6 +6003,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m14_analytics_via_gql_matches_reference() {
         // M14 GATE: COMMUNITY/METRICS on the real engine match the reference and
@@ -6291,6 +6036,7 @@ mod tests {
         assert_eq!(v["members"].as_array().unwrap().len(), 3);
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m15_decide_emits_actions_reproducible_via_replay() {
         // M15 GATE: a decision is an Action event in the log; a fresh engine
@@ -6335,6 +6081,7 @@ mod tests {
         assert_eq!(v2["skipped"].as_array().unwrap().len(), fired);
     }
 
+    #[cfg(feature = "graph")]
     #[test]
     fn m16_simulate_does_not_touch_the_real_engine() {
         // M16 GATE: a counterfactual on the real engine changes the observed
@@ -6526,7 +6273,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         engine
@@ -6591,7 +6338,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
 
@@ -6643,7 +6390,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
 
@@ -6682,7 +6429,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
 
@@ -6773,7 +6520,7 @@ mod tests {
         // Arranque seguinte: o episodio A tem de estar no estado derivado.
         let engine2 = engine_in(dir.path());
         assert_eq!(
-            engine2.stats()["text_indexed"].as_u64(),
+            engine2.stats()["graph_nodes"].as_u64(),
             Some(2),
             "o episodio em voo desapareceu das views"
         );
@@ -6824,6 +6571,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "search")]
     #[test]
     fn append_partilha_o_mesmo_episodio_entre_log_broadcast_e_memtable() {
         // O caminho de append não faz cópias profundas do episódio: o que o
@@ -6842,7 +6590,7 @@ mod tests {
         assert_eq!(lsn_tail, lsn);
         assert_eq!(entregue.id, id);
         assert_ne!(entregue.ts_hlc, 0, "o log carimba o HLC antes de publicar");
-        let (lsn_mem, guardado) = engine.memtable.get_shared(&id).unwrap();
+        let (lsn_mem, guardado) = engine.busca().unwrap().memtable.get_shared(&id).unwrap();
         assert_eq!(lsn_mem, lsn);
         assert!(
             Arc::ptr_eq(&entregue, &guardado),
@@ -6863,6 +6611,7 @@ mod tests {
     /// e o append aplicava-o depois outra vez. A `ActivationStore` conta cada
     /// `touch`, por isso o acesso ficava duplicado. A janela e materializada
     /// com `begin_indexing`, como nos testes do checkpoint acima.
+    #[cfg(feature = "search")]
     #[test]
     fn rebuild_nao_aplica_duas_vezes_um_append_em_voo() {
         let dir = tempfile::tempdir().unwrap();
@@ -6890,11 +6639,23 @@ mod tests {
         h.join().unwrap();
 
         let agora = (carimbado.ts_hlc >> 16) + 1;
-        let apos_corrida = engine.activation.read().unwrap().score(&id, agora);
+        let apos_corrida = engine
+            .busca()
+            .unwrap()
+            .activation
+            .read()
+            .unwrap()
+            .score(&id, agora);
         // Referencia: um rebuild sem nenhum append em voo aplica cada LSN uma
         // unica vez — e o mesmo que um replay do LSN 0.
         engine.rebuild(None).unwrap();
-        let referencia = engine.activation.read().unwrap().score(&id, agora);
+        let referencia = engine
+            .busca()
+            .unwrap()
+            .activation
+            .read()
+            .unwrap()
+            .score(&id, agora);
         assert!(
             referencia.is_some(),
             "o episodio tem de estar na activation"
@@ -6925,6 +6686,7 @@ mod tests {
     /// episodio de ruido poe o alvo em ultimo nesse canal — para o teste medir
     /// SO o corte do canal de texto e nao a lotaria dos empates de recencia ao
     /// milissegundo.
+    #[cfg(feature = "search")]
     #[test]
     fn o_melhor_do_canal_bm25_sobrevive_ao_corte_do_recall() {
         let dir = tempfile::tempdir().unwrap();
@@ -6958,7 +6720,7 @@ mod tests {
             .ts_hlc
             >> 16;
         {
-            let act = engine.activation.read().unwrap();
+            let act = engine.busca().unwrap().activation.read().unwrap();
             for id in &ruido {
                 act.touch(*id, recente);
             }
@@ -6992,6 +6754,7 @@ mod tests {
     /// O teste mede as duas coisas que importam: que o RESULTADO nao mudou (as
     /// linhas do GQL continuam a ser exactamente as de `Engine::recall`, que e
     /// o oraculo) e que o numero de leituras caiu para uma por linha.
+    #[cfg(feature = "search")]
     #[test]
     fn recall_do_gql_nao_le_cada_candidato_duas_vezes_do_log() {
         let dir = tempfile::tempdir().unwrap();
@@ -7002,7 +6765,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::Legacy,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         for i in 0..20 {
@@ -7070,18 +6833,19 @@ mod tests {
     /// vetores residentes do HNSW em vez de descodificar o log inteiro. Contra
     /// um oraculo calculado a mao sobre o log, com o mais proximo de todos num
     /// `AgentEvidence`, que nunca passa pelas views.
+    #[cfg(feature = "search")]
     #[test]
     fn order_by_dist_hyp_sai_dos_vetores_residentes_e_ve_o_que_falta_no_indice() {
         for formato in [
             heraclitus_core::StorageFormat::Legacy,
-            HeraclitusConfig::default().storage_format,
+            crate::modulos::configuracao_com_tudo().storage_format,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let cfg = HeraclitusConfig {
                 data_dir: dir.path().to_path_buf(),
                 fsync: FsyncPolicy::Always,
                 storage_format: formato,
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Engine::open(&cfg).unwrap();
             for i in 0..300u32 {
@@ -7121,7 +6885,7 @@ mod tests {
             // ORACULO: a mesma distancia do planner, sobre todos os episodios
             // do log, ordenada por (distancia, LSN), sem embedding no fim.
             let q = [0.055f32, 0.025];
-            let k1 = ProductMetric::default().sig.k1;
+            let k1 = heraclitus_manifold::ProductMetric::default().sig.k1;
             let mut todas: Vec<(f64, Lsn)> = engine
                 .log
                 .scan_capped(0, engine.head(), usize::MAX)
@@ -7177,7 +6941,7 @@ mod tests {
                 storage_format: heraclitus_core::StorageFormat::V6,
                 index_memory_budget_bytes: Some(1),
                 index_memory_policy: politica,
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             (Engine::open(&cfg).unwrap(), dir)
         };
@@ -7220,14 +6984,14 @@ mod tests {
     fn agent_id_sai_do_indice_e_inclui_as_evidencias_do_agente() {
         for formato in [
             heraclitus_core::StorageFormat::Legacy,
-            HeraclitusConfig::default().storage_format,
+            crate::modulos::configuracao_com_tudo().storage_format,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let cfg = HeraclitusConfig {
                 data_dir: dir.path().to_path_buf(),
                 fsync: FsyncPolicy::Always,
                 storage_format: formato,
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Engine::open(&cfg).unwrap();
             let agentes = ["ana", "bia", "eva"];
@@ -7322,7 +7086,7 @@ mod tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Engine::open(&cfg).unwrap();
         let mut e = Episode::new("ana", EventKind::Observation, b"registo".to_vec());
@@ -7386,7 +7150,7 @@ mod legal_hold_entrypoint_tests {
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let agent = "titular:hmac-sha256:sujeito-retido";
@@ -7477,7 +7241,7 @@ mod legal_hold_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         for corpo in [
@@ -7500,7 +7264,7 @@ mod legal_hold_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         engine
@@ -7551,7 +7315,7 @@ mod regulatory_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let subject = "titular:hmac-sha256:policy-protected";
@@ -7656,7 +7420,7 @@ mod regulatory_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             encryption_at_rest: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let longa = "agent-7";
@@ -7785,7 +7549,7 @@ mod regulatory_entrypoint_tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let evidence = Episode::new(
@@ -7916,7 +7680,7 @@ mod regulatory_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         engine
@@ -8030,7 +7794,7 @@ mod regulatory_entrypoint_tests {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
             storage_format: heraclitus_core::StorageFormat::V6,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         engine
@@ -8159,7 +7923,7 @@ mod regulatory_entrypoint_tests {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             fsync: FsyncPolicy::Always,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let root = engine
@@ -8227,805 +7991,5 @@ mod regulatory_entrypoint_tests {
                 .len(),
             1
         );
-    }
-}
-
-#[cfg(test)]
-mod testes_security_events_spec0071 {
-    use super::*;
-    use heraclitus_telemetry_health::{SecurityEventFilter, SECURITY_EVENT_SCHEMA};
-
-    fn motor() -> (tempfile::TempDir, Engine) {
-        let temp = tempfile::tempdir().unwrap();
-        let config = HeraclitusConfig {
-            data_dir: temp.path().to_path_buf(),
-            ..Default::default()
-        };
-        let engine = Engine::open(&config).unwrap();
-        (temp, engine)
-    }
-
-    fn facto_de_seguranca(categoria: &str, outcome: &str, severidade: u8) -> Episode {
-        let mut e = Episode::new(
-            "forge-bridge",
-            EventKind::Observation,
-            b"{\"operational\":true}".to_vec(),
-        );
-        for (k, v) in [
-            ("security_schema", SECURITY_EVENT_SCHEMA.to_string()),
-            ("security_category", categoria.to_string()),
-            ("security_event_type", "login".to_string()),
-            ("security_outcome", outcome.to_string()),
-            ("security_severity", severidade.to_string()),
-            ("security_tenant_id", "tenant-a".to_string()),
-            ("security_datasource_id", "identity".to_string()),
-        ] {
-            e.attrs.insert(k.to_string(), v);
-        }
-        e
-    }
-
-    /// SPEC-0071 §3 — o evento canonico passa a ser consultavel do lado do
-    /// banco, tipado e filtravel. Antes disto os attrs `security_*` estavam no
-    /// log e nao havia como perguntar nada sobre eles.
-    #[test]
-    fn os_eventos_canonicos_sao_filtraveis_e_um_facto_legado_nao_entra() {
-        let (_t, engine) = motor();
-        engine
-            .append(facto_de_seguranca("authentication", "failure", 7))
-            .unwrap();
-        engine
-            .append(facto_de_seguranca("authentication", "success", 2))
-            .unwrap();
-        engine
-            .append(facto_de_seguranca("network", "failure", 9))
-            .unwrap();
-        // Um facto legado, sem bloco `security`: nao pode entrar na vista.
-        engine
-            .append(Episode::new(
-                "collector",
-                EventKind::Observation,
-                b"sem seguranca".to_vec(),
-            ))
-            .unwrap();
-
-        let todos = engine
-            .security_events(&SecurityEventFilter::default(), None, 100)
-            .unwrap();
-        assert_eq!(todos.len(), 3, "o facto legado nao devia projectar");
-
-        let falhas_de_auth = engine
-            .security_events(
-                &SecurityEventFilter {
-                    category: Some("authentication".into()),
-                    outcome: Some("failure".into()),
-                    ..Default::default()
-                },
-                None,
-                100,
-            )
-            .unwrap();
-        assert_eq!(falhas_de_auth.len(), 1);
-        assert_eq!(falhas_de_auth[0].severity, Some(7));
-
-        let graves = engine
-            .security_events(
-                &SecurityEventFilter {
-                    severidade_minima: Some(8),
-                    ..Default::default()
-                },
-                None,
-                100,
-            )
-            .unwrap();
-        assert_eq!(graves.len(), 1);
-        assert_eq!(graves[0].category, "network");
-    }
-
-    /// A vista e DERIVADA: reconstruir `AS OF LSN n` da o que estava la nesse
-    /// ponto, e nao o que se acrescentou depois.
-    #[test]
-    fn a_vista_e_reconstruivel_as_of_lsn() {
-        let (_t, engine) = motor();
-        let primeiro = engine
-            .append(facto_de_seguranca("authentication", "failure", 7))
-            .unwrap();
-        engine
-            .append(facto_de_seguranca("network", "failure", 9))
-            .unwrap();
-
-        let ate_ao_primeiro = engine
-            .security_events(&SecurityEventFilter::default(), Some(primeiro + 1), 100)
-            .unwrap();
-        assert_eq!(
-            ate_ao_primeiro.len(),
-            1,
-            "AS OF nao pode ver o que veio depois"
-        );
-        assert_eq!(ate_ao_primeiro[0].lsn, primeiro);
-
-        let agora = engine
-            .security_events(&SecurityEventFilter::default(), None, 100)
-            .unwrap();
-        assert_eq!(agora.len(), 2);
-    }
-
-    #[test]
-    fn as_contagens_agrupam_por_dimensao() {
-        let (_t, engine) = motor();
-        engine
-            .append(facto_de_seguranca("authentication", "failure", 7))
-            .unwrap();
-        engine
-            .append(facto_de_seguranca("authentication", "failure", 5))
-            .unwrap();
-        engine
-            .append(facto_de_seguranca("network", "success", 1))
-            .unwrap();
-
-        let c = engine.security_event_counts(None).unwrap();
-        assert_eq!(c.total, 3);
-        assert_eq!(c.por_categoria["authentication"], 2);
-        assert_eq!(c.por_categoria["network"], 1);
-        assert_eq!(c.por_outcome["failure"], 2);
-        assert_eq!(c.por_datasource["identity"], 3);
-        assert_eq!(c.esquema_desconhecido, 0);
-    }
-
-    #[test]
-    fn o_limite_e_respeitado() {
-        let (_t, engine) = motor();
-        for _ in 0..10 {
-            engine
-                .append(facto_de_seguranca("authentication", "failure", 7))
-                .unwrap();
-        }
-        let poucos = engine
-            .security_events(&SecurityEventFilter::default(), None, 3)
-            .unwrap();
-        assert_eq!(poucos.len(), 3);
-    }
-
-    /// Auditoria recursiva 2026-10-03, iteração 1 — com mais eventos do que o
-    /// limite, os mais recentes têm de continuar alcançáveis: a varredura a
-    /// partir de `desde` devolve o que vem depois, e não outra vez os primeiros.
-    #[test]
-    fn a_varredura_a_partir_de_um_lsn_alcanca_os_eventos_recentes() {
-        let (_t, engine) = motor();
-        let mut lsns = Vec::new();
-        for _ in 0..10 {
-            lsns.push(
-                engine
-                    .append(facto_de_seguranca("authentication", "failure", 7))
-                    .unwrap(),
-            );
-        }
-        let filtro = SecurityEventFilter::default();
-        let primeiros = engine.security_events(&filtro, None, 3).unwrap();
-        assert_eq!(
-            primeiros.iter().map(|v| v.lsn).collect::<Vec<_>>(),
-            lsns[..3].to_vec()
-        );
-        let ultimos = engine
-            .security_events_desde(&filtro, lsns[7], None, 100)
-            .unwrap();
-        assert_eq!(
-            ultimos.iter().map(|v| v.lsn).collect::<Vec<_>>(),
-            lsns[7..].to_vec(),
-            "o evento mais recente tem de ser alcançável"
-        );
-    }
-}
-
-impl Engine {
-    /// SPEC-0071 §8 — aplica um comando de caso ao log.
-    ///
-    /// Reconstrói o estado, valida a revisão esperada e a idempotência, e só
-    /// depois apende. A ordem importa: apender primeiro e validar depois
-    /// deixaria no log comandos em conflito, que a reconstrução teria de
-    /// aprender a ignorar — e um log que precisa de saber ignorar-se a si
-    /// próprio deixa de ser canónico.
-    ///
-    /// Devolve `(lsn, aplicado)`. `aplicado = false` é a repetição idempotente
-    /// da §8.3: o comando já tinha entrado, nada foi escrito, e o LSN é o da
-    /// entrada original.
-    pub fn case_command(
-        &self,
-        envelope: &heraclitus_case::CaseEnvelope,
-    ) -> Result<(Lsn, bool), HeraclitusError> {
-        envelope
-            .validar()
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-
-        // Auditoria 2026-09-05, A02 — a validação abaixo só vale se o par
-        // (ler revisão → apender) for ATÓMICO para este `case_id`. Sem o
-        // guard, dois comandos concorrentes liam a mesma revisão, ambos
-        // passavam a comparação `expected_revision != e.revision` e ambos
-        // entravam no log; a reconstrução aplicava o primeiro e rejeitava o
-        // segundo com `Err(Conflito)` a cada leitura, para sempre. Num log
-        // append-only não há forma de retirar o segundo: o caso ficava
-        // ilegível de forma irreparável. O guard vive até depois do `append`
-        // por isso mesmo. Só um lock (largado no fim da função), portanto sem
-        // aninhamento e sem risco de deadlock — o `append` daqui não é o
-        // idempotente, não toca em `idempotency_locks`.
-        let _guarda = self.case_shard(&envelope.case_id).lock().unwrap();
-
-        let (estado, lsn_do_comando) = self.case_state_interno(&envelope.case_id, None)?;
-
-        // Idempotência antes de tudo (§8.3): um cliente que repete por timeout
-        // traz a revisão que tinha quando tentou.
-        if let Some(lsn) = lsn_do_comando.get(&envelope.command_id) {
-            return Ok((*lsn, false));
-        }
-
-        match &estado {
-            Some(e) => {
-                if envelope.expected_revision != e.revision {
-                    return Err(HeraclitusError::Config(
-                        heraclitus_case::CaseError::Conflito {
-                            case_id: envelope.case_id.clone(),
-                            esperada: envelope.expected_revision,
-                            actual: e.revision,
-                        }
-                        .to_string(),
-                    ));
-                }
-                // Revisão do commit 48035c8 — `CaseState::aplicar` passou a
-                // recusar um segundo `CaseOpened` (JaAberto), mas aqui só se
-                // comparava a revisão: o comando entrava no log, o cliente
-                // ouvia "aplicado" e `reconstruir` saltava-o em silêncio. O
-                // ensaio sobre uma cópia aplica na fronteira do comando as
-                // MESMAS regras que a reconstrução vai aplicar ao ler.
-                e.clone()
-                    .aplicar(envelope)
-                    .map_err(|erro| HeraclitusError::Config(erro.to_string()))?;
-            }
-            None => {
-                if !matches!(
-                    envelope.event,
-                    heraclitus_case::CaseEvent::CaseOpened { .. }
-                ) {
-                    return Err(HeraclitusError::Config(
-                        heraclitus_case::CaseError::Inexistente(envelope.case_id.clone())
-                            .to_string(),
-                    ));
-                }
-                if envelope.expected_revision != 0 {
-                    return Err(HeraclitusError::Config(
-                        heraclitus_case::CaseError::Conflito {
-                            case_id: envelope.case_id.clone(),
-                            esperada: envelope.expected_revision,
-                            actual: 0,
-                        }
-                        .to_string(),
-                    ));
-                }
-            }
-        }
-
-        let episode = envelope
-            .para_episodio()
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-        let lsn = self.append(episode)?;
-        Ok((lsn, true))
-    }
-
-    /// O estado de um caso, `AS OF LSN`. `None` se o caso nunca foi aberto.
-    pub fn case_state(
-        &self,
-        case_id: &str,
-        as_of_lsn: Option<Lsn>,
-    ) -> Result<Option<heraclitus_case::CaseState>, HeraclitusError> {
-        Ok(self.case_state_interno(case_id, as_of_lsn)?.0)
-    }
-
-    /// Reconstrói, devolvendo também onde cada `command_id` entrou — que é o
-    /// que permite a repetição idempotente devolver o LSN original em vez de
-    /// um LSN novo.
-    fn case_state_interno(
-        &self,
-        case_id: &str,
-        as_of_lsn: Option<Lsn>,
-    ) -> Result<
-        (
-            Option<heraclitus_case::CaseState>,
-            std::collections::BTreeMap<String, Lsn>,
-        ),
-        HeraclitusError,
-    > {
-        const JANELA: usize = 20_000;
-        let ate = as_of_lsn.unwrap_or_else(|| self.log.head());
-        let mut envelopes: Vec<heraclitus_case::CaseEnvelope> = Vec::new();
-        let mut onde: std::collections::BTreeMap<String, Lsn> = std::collections::BTreeMap::new();
-        let mut cursor = 0u64;
-        while cursor < ate {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
-            if linhas.is_empty() {
-                break;
-            }
-            let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
-                if let Some(env) = heraclitus_case::do_episodio(&episode) {
-                    if env.case_id == case_id {
-                        onde.entry(env.command_id.clone()).or_insert(lsn);
-                        envelopes.push(env);
-                    }
-                }
-            }
-            cursor = ultimo.saturating_add(1);
-        }
-        let estado = heraclitus_case::reconstruir(case_id, &envelopes)
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-        Ok((estado, onde))
-    }
-
-    /// Lista os `case_id` conhecidos até ao LSN exclusivo.
-    pub fn case_ids(&self, as_of_lsn: Option<Lsn>) -> Result<Vec<String>, HeraclitusError> {
-        const JANELA: usize = 20_000;
-        let ate = as_of_lsn.unwrap_or_else(|| self.log.head());
-        let mut ids = std::collections::BTreeSet::new();
-        let mut cursor = 0u64;
-        while cursor < ate {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
-            if linhas.is_empty() {
-                break;
-            }
-            let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (_, episode) in linhas {
-                if let Some(id) = episode.attrs.get("case.id") {
-                    ids.insert(id.clone());
-                }
-            }
-            cursor = ultimo.saturating_add(1);
-        }
-        Ok(ids.into_iter().collect())
-    }
-}
-
-#[cfg(test)]
-mod testes_case_spec0071 {
-    use super::*;
-    use heraclitus_case::{CaseEnvelope, CaseEvent, CasePriority, CaseStatus, SlaDeadlines};
-
-    fn motor() -> (tempfile::TempDir, Engine) {
-        let temp = tempfile::tempdir().unwrap();
-        let config = HeraclitusConfig {
-            data_dir: temp.path().to_path_buf(),
-            ..Default::default()
-        };
-        (temp, Engine::open(&config).unwrap())
-    }
-
-    fn sla() -> SlaDeadlines {
-        SlaDeadlines {
-            policy_version: "sla-v1".into(),
-            triage_due_micros: Some(1_000),
-            investigation_due_micros: None,
-            containment_due_micros: None,
-            review_due_micros: None,
-            regulatory_due_micros: None,
-        }
-    }
-
-    fn abrir(cmd: &str) -> CaseEnvelope {
-        CaseEnvelope::novo(
-            "case-1",
-            cmd,
-            0,
-            "analista-a",
-            "sinal do Sentinel",
-            CaseEvent::CaseOpened {
-                title: "Acessos falhados".into(),
-                priority: CasePriority::High,
-                opened_by: "analista-a".into(),
-                sla: sla(),
-            },
-        )
-    }
-
-    #[test]
-    fn um_caso_abre_e_le_se_pelo_log() {
-        let (_t, engine) = motor();
-        let (_lsn, aplicado) = engine.case_command(&abrir("c1")).unwrap();
-        assert!(aplicado);
-
-        let estado = engine.case_state("case-1", None).unwrap().unwrap();
-        assert_eq!(estado.revision, 1);
-        assert_eq!(estado.title, "Acessos falhados");
-        assert_eq!(estado.status, CaseStatus::Open);
-        assert_eq!(engine.case_ids(None).unwrap(), vec!["case-1".to_string()]);
-    }
-
-    /// §8.3 — repetir o comando devolve o LSN ORIGINAL e nao escreve nada.
-    #[test]
-    fn repetir_o_comando_nao_escreve_segunda_vez() {
-        let (_t, engine) = motor();
-        let (lsn1, aplicado1) = engine.case_command(&abrir("c1")).unwrap();
-        let head_depois = engine.head();
-
-        let (lsn2, aplicado2) = engine.case_command(&abrir("c1")).unwrap();
-        assert!(aplicado1 && !aplicado2);
-        assert_eq!(lsn1, lsn2, "a repeticao devolve o LSN original");
-        assert_eq!(engine.head(), head_depois, "e nao acrescenta ao log");
-    }
-
-    /// §8.3 — conflito EXPLICITO, e o comando NAO entra no log.
-    ///
-    /// Validar antes de apender e o que impede o log de ficar com comandos em
-    /// conflito que a reconstrucao teria de aprender a ignorar.
-    #[test]
-    fn uma_revisao_divergente_e_recusada_e_nao_suja_o_log() {
-        let (_t, engine) = motor();
-        engine.case_command(&abrir("c1")).unwrap();
-        let head_antes = engine.head();
-
-        let atrasado = CaseEnvelope::novo(
-            "case-1",
-            "c2",
-            0, // ja e 1
-            "analista-b",
-            "fechar",
-            CaseEvent::CaseClosed {
-                resolution: "engano".into(),
-            },
-        );
-        let erro = engine.case_command(&atrasado).unwrap_err();
-        assert!(erro.to_string().contains("conflito de revisão"), "{erro}");
-        assert_eq!(
-            engine.head(),
-            head_antes,
-            "o comando em conflito nao entrou"
-        );
-    }
-
-    /// Revisão do commit 48035c8 — um segundo `CaseOpened` com a revisão
-    /// CERTA passava a comparação de revisão, entrava no log e o cliente
-    /// ouvia "aplicado"; a reconstrução saltava-o depois (JaAberto). Tem de
-    /// ser recusado ANTES de apender, sem tocar no SLA original.
-    #[test]
-    fn um_segundo_case_opened_e_recusado_e_nao_suja_o_log() {
-        let (_t, engine) = motor();
-        engine.case_command(&abrir("c1")).unwrap();
-        let head_antes = engine.head();
-
-        let reabrir = CaseEnvelope::novo(
-            "case-1",
-            "c2",
-            1, // revisão corrente: só o JaAberto o pode travar
-            "analista-b",
-            "reabrir do zero",
-            CaseEvent::CaseOpened {
-                title: "Titulo forjado".into(),
-                priority: CasePriority::Low,
-                opened_by: "analista-b".into(),
-                sla: sla(),
-            },
-        );
-        let erro = engine.case_command(&reabrir).unwrap_err();
-        assert!(erro.to_string().contains("já foi aberto"), "{erro}");
-        assert_eq!(engine.head(), head_antes, "o segundo CaseOpened nao entrou");
-        let estado = engine.case_state("case-1", None).unwrap().unwrap();
-        assert_eq!(estado.title, "Acessos falhados");
-        assert_eq!(estado.revision, 1);
-    }
-
-    #[test]
-    fn um_comando_sobre_um_caso_inexistente_e_recusado() {
-        let (_t, engine) = motor();
-        let solto = CaseEnvelope::novo(
-            "case-nao-existe",
-            "c1",
-            0,
-            "p",
-            "r",
-            CaseEvent::CaseClosed {
-                resolution: "?".into(),
-            },
-        );
-        assert!(engine.case_command(&solto).is_err());
-    }
-
-    /// O estado e DERIVADO: `AS OF` um LSN antigo nao ve o que veio depois.
-    #[test]
-    fn o_estado_e_reconstruivel_as_of_lsn() {
-        let (_t, engine) = motor();
-        let (lsn_abertura, _) = engine.case_command(&abrir("c1")).unwrap();
-        engine
-            .case_command(&CaseEnvelope::novo(
-                "case-1",
-                "c2",
-                1,
-                "analista-a",
-                "resolvido",
-                CaseEvent::CaseClosed {
-                    resolution: "falso positivo".into(),
-                },
-            ))
-            .unwrap();
-
-        let agora = engine.case_state("case-1", None).unwrap().unwrap();
-        assert_eq!(agora.status, CaseStatus::Closed);
-
-        let antes = engine
-            .case_state("case-1", Some(lsn_abertura + 1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            antes.status,
-            CaseStatus::Open,
-            "AS OF nao pode ver o fecho que veio depois"
-        );
-    }
-
-    /// ENVENENAMENTO PERMANENTE (auditoria 2026-09-05, A02).
-    ///
-    /// `case_command` lia o estado e apendia sem seccao critica nenhuma. Dois
-    /// POST /cases concorrentes (cada pedido corre no seu `spawn_blocking`)
-    /// liam a MESMA revisao, ambos validavam OK e ambos entravam no log. A
-    /// partir dai `reconstruir` aplica o primeiro (revisao +1) e o segundo,
-    /// cuja `expected_revision` ja nao bate, devolve `Err(Conflito)` — PARA
-    /// SEMPRE, porque o log e append-only e nao ha como retirar o segundo. O
-    /// caso morre nos dois sentidos: o GET responde 500 e todo o comando
-    /// seguinte falha na leitura antes de chegar a apender.
-    ///
-    /// O teste nao mede latencia nem contagens: mede se o caso continua
-    /// LEGIVEL depois da corrida, que e o invariante que se perdia.
-    #[test]
-    fn dois_comandos_concorrentes_na_mesma_revisao_nao_envenenam_o_caso() {
-        let (_t, engine) = motor();
-
-        // Varias rondas com case_id distintos: a janela e estreita e uma so
-        // tentativa apanha-a de forma pouco fiavel.
-        for ronda in 0..25 {
-            let caso = format!("case-corrida-{ronda}");
-            engine
-                .case_command(&CaseEnvelope::novo(
-                    &caso,
-                    "abrir",
-                    0,
-                    "analista-a",
-                    "sinal do Sentinel",
-                    CaseEvent::CaseOpened {
-                        title: "Acessos falhados".into(),
-                        priority: CasePriority::High,
-                        opened_by: "analista-a".into(),
-                        sla: sla(),
-                    },
-                ))
-                .unwrap();
-
-            // Dois comandos DISTINTOS (command_id diferentes, logo a guarda de
-            // idempotencia nao os cobre) validados contra a MESMA revisao 1.
-            let a = CaseEnvelope::novo(
-                &caso,
-                "cmd-a",
-                1,
-                "analista-a",
-                "dono",
-                CaseEvent::CaseOwnerAssigned {
-                    owner: "analista-a".into(),
-                },
-            );
-            let b = CaseEnvelope::novo(
-                &caso,
-                "cmd-b",
-                1,
-                "analista-b",
-                "titulo",
-                CaseEvent::CaseTitleChanged {
-                    title: "Acessos falhados (revisto)".into(),
-                },
-            );
-
-            let porta = std::sync::Barrier::new(2);
-            let (r_a, r_b) = std::thread::scope(|s| {
-                let ta = s.spawn(|| {
-                    porta.wait();
-                    engine.case_command(&a)
-                });
-                let tb = s.spawn(|| {
-                    porta.wait();
-                    engine.case_command(&b)
-                });
-                (ta.join().unwrap(), tb.join().unwrap())
-            });
-
-            let aplicados = [&r_a, &r_b]
-                .iter()
-                .filter(|r| matches!(r, Ok((_, true))))
-                .count();
-            assert_eq!(
-                aplicados, 1,
-                "ronda {ronda}: exactamente UM comando pode aplicar sobre a revisao 1 \
-                 (r_a={r_a:?}, r_b={r_b:?})"
-            );
-
-            let estado = engine
-                .case_state(&caso, None)
-                .unwrap_or_else(|e| panic!("ronda {ronda}: o caso ficou ILEGIVEL para sempre: {e}"))
-                .unwrap();
-            assert_eq!(
-                estado.revision, 2,
-                "ronda {ronda}: uma abertura + um comando aplicado = revisao 2"
-            );
-        }
-    }
-}
-
-impl Engine {
-    /// SPEC-0071 §7 — aplica um comando do Content Hub ao log.
-    ///
-    /// Valida contra o estado reconstruído ANTES de apender, pela mesma razão
-    /// dos casos: um log que aceita comandos que a spec proíbe obriga a
-    /// reconstrução a saber ignorá-los, e um log que se ignora a si próprio
-    /// deixa de ser canónico.
-    pub fn content_command(
-        &self,
-        envelope: &heraclitus_content::ContentEnvelope,
-    ) -> Result<Lsn, HeraclitusError> {
-        envelope
-            .validar()
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-        // Auditoria recursiva 2026-10-03, iteração 1 — a mesma corrida que
-        // A02 fechou em `case_command`. A validação abaixo só vale se o par
-        // (reconstruir → apender) for atómico: sem o guard, dois comandos
-        // concorrentes validavam contra o MESMO estado, ambos recebiam
-        // `Ok(lsn)`, e `reconstruir` ignorava depois o perdedor (p.ex. um
-        // rollout que chega atrás de uma revogação) — o cliente ouvia
-        // "aplicado" sobre um comando que nunca tem efeito. O guard vive até
-        // depois do `append`; é o único lock tomado aqui e o `append` não é
-        // o idempotente, logo sem aninhamento nem risco de deadlock.
-        let _guarda = self.content_lock.lock().unwrap();
-        let mut estado = self.content_state(None)?;
-        estado
-            .aplicar(envelope)
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-        let episode = envelope
-            .para_episodio()
-            .map_err(|e| HeraclitusError::Config(e.to_string()))?;
-        self.append(episode)
-    }
-
-    /// O estado do Content Hub, `AS OF LSN`.
-    pub fn content_state(
-        &self,
-        as_of_lsn: Option<Lsn>,
-    ) -> Result<heraclitus_content::ContentState, HeraclitusError> {
-        const JANELA: usize = 20_000;
-        let ate = as_of_lsn.unwrap_or_else(|| self.log.head());
-        let mut envelopes = Vec::new();
-        let mut cursor = 0u64;
-        while cursor < ate {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
-            if linhas.is_empty() {
-                break;
-            }
-            let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (_, episode) in linhas {
-                if let Some(env) = heraclitus_content::do_episodio(&episode) {
-                    envelopes.push(env);
-                }
-            }
-            cursor = ultimo.saturating_add(1);
-        }
-        Ok(heraclitus_content::reconstruir(&envelopes))
-    }
-}
-
-#[cfg(test)]
-mod testes_content_spec0071 {
-    use super::*;
-    use heraclitus_content::{ContentEnvelope, ContentEvent, ContentRef, TenantRollout};
-
-    fn motor() -> (tempfile::TempDir, Engine) {
-        let temp = tempfile::tempdir().unwrap();
-        let config = HeraclitusConfig {
-            data_dir: temp.path().to_path_buf(),
-            ..Default::default()
-        };
-        (temp, Engine::open(&config).unwrap())
-    }
-
-    fn artefacto(id: &str) -> ContentRef {
-        ContentRef {
-            content_id: id.into(),
-            version: "1.0.0".into(),
-            digest: "ab".repeat(32),
-        }
-    }
-
-    /// SUCESSO FALSO (auditoria recursiva 2026-10-03, iteração 1).
-    ///
-    /// `content_command` reconstruía o estado, validava e apendia sem secção
-    /// crítica nenhuma — a mesma corrida que A02 fechou nos casos. Um Revoked
-    /// e um RolloutChanged concorrentes viam ambos o artefacto Publicado,
-    /// ambos validavam e ambos entravam no log (Revoke primeiro). O cliente
-    /// do rollout recebia `Ok(lsn)`, mas `reconstruir` descarta o seu comando
-    /// em silêncio (`Revogado`), e o estado AS OF o próprio LSN devolvido
-    /// não mostra o rollout que lhe foi confirmado.
-    ///
-    /// O invariante medido: um comando confirmado com `Ok(lsn)` tem efeito
-    /// no estado AS OF esse LSN. Com os dois serializados, ou o rollout entra
-    /// antes da revogação (e é visível no seu LSN), ou é recusado.
-    #[test]
-    fn rollout_concorrente_com_revogacao_nao_e_confirmado_sem_efeito() {
-        let (_t, engine) = motor();
-
-        // Lastro no log: alarga a janela entre a reconstrução (que varre o
-        // log todo) e o append, para a corrida ser apanhada de forma fiável
-        // no código antigo.
-        for i in 0..2_000 {
-            engine
-                .append(Episode::new(
-                    "lastro",
-                    EventKind::Custom("Lastro".into()),
-                    format!("e{i}").into_bytes(),
-                ))
-                .unwrap();
-        }
-
-        for ronda in 0..25 {
-            let x = artefacto(&format!("conector-{ronda}"));
-            engine
-                .content_command(&ContentEnvelope::novo(
-                    format!("pub-{ronda}"),
-                    "publisher",
-                    "publicar",
-                    ContentEvent::Published {
-                        artefacto: x.clone(),
-                        publisher: "forge".into(),
-                        signing_key: "ed25519:k".into(),
-                    },
-                ))
-                .unwrap();
-
-            let revogar = ContentEnvelope::novo(
-                format!("rev-{ronda}"),
-                "operador-a",
-                "comprometido",
-                ContentEvent::Revoked {
-                    artefacto: x.clone(),
-                    reason: "chave comprometida".into(),
-                },
-            );
-            let activar = ContentEnvelope::novo(
-                format!("roll-{ronda}"),
-                "operador-b",
-                "activar",
-                ContentEvent::RolloutChanged {
-                    artefacto: x.clone(),
-                    tenant_id: "tenant-t".into(),
-                    rollout: TenantRollout::Active,
-                    datasources: Vec::new(),
-                },
-            );
-
-            let porta = std::sync::Barrier::new(2);
-            let (r_rev, r_roll) = std::thread::scope(|s| {
-                let ta = s.spawn(|| {
-                    porta.wait();
-                    engine.content_command(&revogar)
-                });
-                let tb = s.spawn(|| {
-                    porta.wait();
-                    engine.content_command(&activar)
-                });
-                (ta.join().unwrap(), tb.join().unwrap())
-            });
-
-            r_rev.unwrap_or_else(|e| panic!("ronda {ronda}: a revogação nunca falha: {e}"));
-            if let Ok(lsn) = r_roll {
-                let estado = engine.content_state(Some(lsn + 1)).unwrap();
-                assert!(
-                    estado.esta_activo(&x, "tenant-t"),
-                    "ronda {ronda}: rollout confirmado em {lsn} mas sem efeito AS OF esse LSN"
-                );
-            }
-            // Em qualquer ordem, a revogação ganha no fim.
-            assert!(!engine
-                .content_state(None)
-                .unwrap()
-                .esta_activo(&x, "tenant-t"));
-        }
     }
 }
