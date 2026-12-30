@@ -99,12 +99,19 @@ def correr(base, trabalho):
 
     # Os cinco minutos, de seguida, como quem os copia.
     r = shell("\n".join(blocos(seccao("Primeiros cinco minutos"), "bash")))
-    conferir(r.returncode == 0 and "CONFERE" in r.stdout and "NÃO" not in r.stdout, "primeiros cinco minutos", r.stdout[-800:] + r.stderr[-800:])
+    conferir(
+        r.returncode == 0 and "CONFERE" in r.stdout and "NÃO" not in r.stdout,
+        "primeiros cinco minutos",
+        r.stdout[-800:] + r.stderr[-800:],
+    )
     respostas = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
-    conferir(any("primeira versão" in json.dumps(x, ensure_ascii=False) for x in respostas), "a versão que valia no dia 5")
+    conferir(
+        any("primeira versão" in json.dumps(x, ensure_ascii=False) for x in respostas),
+        "a versão que valia no dia 5",
+    )
     prova = (trabalho / "prova.json").read_text()
-    (trabalho / "prova.json").write_text(re.sub(r'(?<="lsn": ?)0', "7", prova, count=1) if '"lsn": 0' in prova else prova.replace("A", "B", 1))
-    r = shell("heraclitus-verify prova.json --key @chave.txt")
+    (trabalho / "prova.json").write_text(prova.replace("A", "B", 1))
+    r = shell("heraclitus-verify prova.json --key @chave.txt --json")
     conferir(r.returncode == 1, "a prova mexida não confere", f"{r.returncode} {r.stdout[-300:]}")
 
     # Python: tudo no mesmo programa, por ordem, menos o que não acaba.
@@ -113,7 +120,9 @@ def correr(base, trabalho):
         if "subscribe" in bloco:
             continue
         if "shred" in bloco:
-            espaco["db"] = heraclitusdb.connect("127.0.0.1:7474", token=(trabalho / "admin.token").read_text())
+            espaco["db"] = heraclitusdb.connect(
+                "127.0.0.1:7474", token=(trabalho / "admin.token").read_text()
+            )
             bloco = bloco.replace("cpf-ou-codigo-do-titular", "chefia")
         try:
             exec(compile(bloco, "README.md", "exec"), espaco)  # noqa: S102
@@ -124,32 +133,44 @@ def correr(base, trabalho):
     # Cada consulta tem de ser aceite, com um evento que exista.
     db = heraclitusdb.connect("127.0.0.1:7474", token=(trabalho / "admin.token").read_text())
     evento = json.loads((trabalho / "resposta.json").read_text())["event_id"]
-    for consulta in "\n".join(blocos(README, "cypher")).splitlines():
+    for consulta in filter(None, "\n".join(blocos(README, "cypher")).splitlines()):
         try:
-            db.query(re.sub(r'"01[0-9A-Z]{24}"', f'"{evento}"', consulta).replace("LSN 1500", "LSN 2"))
+            db.query(
+                re.sub(r'"01[0-9A-Z]{24}"', f'"{evento}"', consulta).replace("LSN 1500", "LSN 2")
+            )
             conferir(True, consulta)
         except Exception as e:  # noqa: BLE001
             conferir(False, consulta, str(e))
 
+    r = subprocess.run(
+        [sys.executable, AQUI.parent / "examples/data-platform/tour.py"],
+        env={**ambiente, "HERACLITUS_TOKEN_FILE": str(trabalho / "admin.token")},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    conferir(
+        r.returncode == 0 and "falhou" not in r.stdout, "o passeio de exemplo", r.stdout + r.stderr
+    )
+
     # As cópias, linha a linha: o nome de cada uma só existe depois de feita.
-    for linha in blocos(seccao("Cópias de segurança"), "bash")[0].splitlines():
-        copias = trabalho / "copias/dados"
-        if copias.is_dir():
-            linha = linha.replace("<cópia>", max(p.name for p in copias.iterdir()))
+    for linha in blocos(seccao("Cópias de segurança"), "bash")[0].replace("\\\n", "").splitlines():
+        for marca, pasta in (("<cópia>", "copias/dados"), ("<chaves>", "cofre/chaves")):
+            if (trabalho / pasta).is_dir():
+                linha = linha.replace(marca, max(p.name for p in (trabalho / pasta).iterdir()))
         r = shell(linha)
         conferir(r.returncode == 0, linha.replace(str(trabalho), ""), r.stderr[-400:])
-    r = shell("heraclitus verify nova/data 2>&1 || heraclitus verify nova")
+    r = shell("heraclitus verify nova")
     conferir(r.returncode == 0, "a base restaurada confere", r.stdout[-400:] + r.stderr[-400:])
 
     for comando in (
         "heraclitus signing show /var/lib/heraclitusdb",
-        "heraclitus-verify prova.json --key @chave.txt --json | grep -q '{'",
         "openssl rand -hex 32 | tr -d '\\n' > saude.token; heraclitus-server --credential-hash-stdin < saude.token",
         "heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
         "heraclitus-auditor --help; heraclitus-intake http --help; heraclitus-intake postgres --help",
     ):
-        r = shell(comando.replace("--json |", "--json | cat |").replace("set -e", ""))
-        conferir(r.returncode == 0 or "prova.json" in comando, comando[:90], r.stderr[-300:])
+        r = shell(comando)
+        conferir(r.returncode == 0, comando[:90], r.stderr[-300:])
 
 
 if __name__ == "__main__":

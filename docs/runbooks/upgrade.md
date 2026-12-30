@@ -54,19 +54,27 @@ quando alguém tentasse provar um LSN meses depois.
 A alternativa, se não quiser migrar agora, é fixar `storage_format = "legacy"`.
 É suportado e legível — mas fica sem packing, HRKI, tier frio e lakehouse.
 
+## Da versão 3 para a 4
+
+O formato em disco não muda, e `rollback_supported` é verdadeiro. O que muda são os
+valores por omissão e os módulos: leia o [guia de migração](../md/MIGRACAO_v4.md) antes.
+
 ## Sequência num nó único
 
-```powershell
-Stop-Service HeraclitusDB
-# trocar o binário (guardar o anterior!)
-Copy-Item $BIN\heraclitus-service.exe "$BIN\heraclitus-service.exe.bak-$(Get-Date -Format yyyyMMdd-HHmmss)"
-Copy-Item <novo> $BIN\heraclitus-service.exe -Force                     # ESCREVE
-heraclitus-qualifier doctor --config C:\ProgramData\Heraclitus\heraclitus.toml
-Start-Service HeraclitusDB
+Com o instalador, atualizar é instalar outra vez. Ele confere o pacote, guarda os
+programas anteriores ao lado e não toca nos dados, na configuração nem nas credenciais:
+
+```bash
+sudo sh instalar.sh --versao v4.0.0                                     # ESCREVE
+heraclitus-qualifier doctor --config /etc/heraclitusdb/heraclitus.toml
 ```
 
-O `doctor` entre a troca e o arranque apanha o caso em que a versão nova
-renomeou ou passou a exigir uma chave de configuração.
+```powershell
+.\instalar.ps1 -Versao v4.0.0                                            # ESCREVE
+```
+
+O `doctor` vem no pacote de cada release, em `bin/`, e apanha o caso em que a versão nova renomeou ou passou a exigir uma chave de
+configuração.
 
 ## Upgrade rolling num cluster
 

@@ -502,10 +502,13 @@ Com o banco ligado e gravando:
 heraclitus backup create /var/lib/heraclitusdb --to /copias/dados --incremental
 heraclitus backup keys   /var/lib/heraclitusdb --to /cofre/chaves
 heraclitus backup verify /copias/dados/<cópia>
-heraclitus backup restore /copias/dados/<cópia> --to /nova/pasta --keys /cofre/chaves/<cópia>
+heraclitus backup restore /copias/dados/<cópia> --to /nova/pasta \
+  --keys /cofre/chaves/<chaves> --erasures-from /cofre/chaves/<chaves>
 ```
 
-Os dados e as chaves vão para lugares diferentes, e o programa recusa colocá-los juntos. Cada cópia
+No lugar de `<cópia>` e `<chaves>` vai o nome que cada comando mostrou, com a data e a hora. Os dados e
+as chaves vão para lugares diferentes, e o programa recusa colocá-los juntos. Em `--erasures-from` vai
+sempre a cópia de chaves mais recente: é ela que mantém apagado quem foi apagado depois. Cada cópia
 incremental é completa: o que não mudou só não ocupa disco de novo.
 
 Os passos, os prazos e o ensaio de recuperação estão em [backup](docs/runbooks/backup.md) e
@@ -667,7 +670,7 @@ avisos, testes de queda no meio de uma gravação, a instalação de verdade em 
 imagem com TLS e testes de entrada aleatória nos leitores de formato. As propriedades centrais do
 log, do relógio e da árvore têm também [provas formais em Lean](lean/README.md).
 
-O `heraclitus-qualifier` repete na sua máquina os testes de carga e de queda:
+O `heraclitus-qualifier`, que vem no pacote de cada release, repete na sua máquina os testes de carga e de queda:
 
 ```bash
 heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server \

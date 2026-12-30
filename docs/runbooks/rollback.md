@@ -22,17 +22,20 @@ manda declarar `rollback_supported = false` **antes** de instalar.
 
 ## Rollback do binário
 
-```powershell
-Stop-Service HeraclitusDB
-Copy-Item "$BIN\heraclitus-service.exe.bak-<carimbo>" $BIN\heraclitus-service.exe -Force   # ESCREVE
-heraclitus-qualifier doctor --config C:\ProgramData\Heraclitus\heraclitus.toml
-Start-Service HeraclitusDB
+O instalador guarda os programas da versão anterior ao lado dos novos:
+
+```bash
+sudo systemctl stop heraclitusdb
+cd /usr/local/bin
+for p in heraclitus*.anterior; do sudo mv "$p" "${p%.anterior}"; done        # ESCREVE
+sudo systemctl start heraclitusdb
 ```
 
-O `doctor` aqui não é cerimónia: se a versão nova introduziu uma chave de
-configuração que a antiga não conhece, o servidor antigo pode recusar arrancar
-ou — pior — ignorá-la. O doctor lê o TOML em bruto e diz-lhe qual chave ficou
-inerte.
+No Windows ficam em `C:\Program Files\HeraclitusDB`, com o final `.anterior.exe`.
+
+**Da 4 para a 3:** a 3.0.6 e a 3.1.0 abrem a base sem conversão. Antes de as iniciar, tire da
+configuração as chaves que só a 4 conhece: a 3 ignora em silêncio o que não reconhece, e pode
+arrancar com um valor que não é o que lá está escrito.
 
 Depois, sempre:
 

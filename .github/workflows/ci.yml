@@ -245,7 +245,10 @@ jobs:
           set -euo pipefail
           cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-qualifier
           v="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "heraclitus-server") | .version')"
-          bash packaging/test_instalar.sh "$(bash packaging/montar-pacote.sh target/debug "$v" "" "$RUNNER_TEMP/dist")"
+          pacote="$(bash packaging/montar-pacote.sh target/debug "$v" "" "$RUNNER_TEMP/dist")"
+          bash packaging/test_instalar.sh "$pacote"
+          python3 -m pip install --quiet ./sdk/python
+          python3 packaging/test_readme.py "$pacote"
       - name: imagem — TLS, credenciais e cliente Python
         run: |
           set -euo pipefail
