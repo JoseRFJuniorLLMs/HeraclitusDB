@@ -132,6 +132,15 @@ pub const IDEMPOTENCY_KEY_FIELD: &str = "__heraclitus_idempotency_key";
 /// este campo recua para o varrimento (`conhece_campo` diz que não).
 pub const IDEMPOTENCY_HASH_FIELD: &str = "__heraclitus_idempotency_hash";
 
+/// Atributos internos com um valor aleatório por evento: nunca procurados por
+/// valor, ficam fora do índice pela mesma razão do [`IDEMPOTENCY_HASH_FIELD`].
+fn fora_do_indice(campo: &str) -> bool {
+    matches!(
+        campo,
+        IDEMPOTENCY_HASH_FIELD | "__heraclitus_evidence_commitment" | "__heraclitus_evidence_salt"
+    )
+}
+
 /// Pseudo-campo com o `agent_id` dos `AgentEvidence`, que a SPEC-0085 mantém
 /// fora do `_agent` (e de todo o envelope genérico).
 ///
@@ -1454,7 +1463,7 @@ impl View for AttrIndex {
 
         for (field, value) in &event.attrs {
             // Também no replay: logs anteriores podem ter atributos forjados.
-            if PSEUDO_CAMPOS.contains(&field.as_str()) || field == IDEMPOTENCY_HASH_FIELD {
+            if PSEUDO_CAMPOS.contains(&field.as_str()) || fora_do_indice(field) {
                 continue;
             }
             let v = value.trim();

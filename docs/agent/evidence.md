@@ -76,12 +76,45 @@ O verificador faz, por esta ordem:
    está declarado — sem esta segunda metade, acrescentar um ficheiro ao ZIP
    passaria despercebido.
 2. **Registos.** A timeline tem o número de registos que o manifesto declara.
-3. **Provas.** Cada prova fecha contra a raiz que declara, a raiz está em
-   `roots.json`, e o registo a que a prova se refere está na timeline **com o
-   hash canónico que a prova declara**. É esta terceira ligação que torna a
-   alteração de um byte detectável.
-4. **Proveniência.** Pais em falta, decisões de policy sem proveniência
+3. **Provas.** Cada prova fecha contra a raiz que declara e a raiz está em
+   `roots.json` e no manifesto.
+4. **Conteúdo.** A prova traz o registo tal como está gravado
+   (`record_payload`). O verificador recalcula a folha a partir dele e compara
+   o texto da timeline com o que lá está. É esta ligação que torna detectável a
+   troca de um texto por quem refaz digests, manifesto e resumos.
+5. **Resumos.** `identities.json`, `tool-calls.json`, `approvals.json` e
+   `policy-decisions.json` são recalculados da timeline e têm de coincidir.
+6. **Proveniência.** Pais em falta, decisões de policy sem proveniência
    completa, aprovações sem ligação ao assunto.
+
+### Com cifra em repouso
+
+O registo gravado está cifrado, e o pacote leva-o assim: a chave do agente
+nunca sai da base. O texto liga-se à folha por um compromisso
+`H(sal || hash da evidência)` que fica em claro no registo; o pacote traz o sal.
+Depois de um crypto-shred o sal deixa de existir, e o compromisso que resta não
+permite confirmar um palpite sobre o conteúdo.
+
+Registos cifrados gravados por versões sem compromisso saem `PARTIAL`: a prova
+de inclusão vale, e a ligação ao texto não se consegue verificar fora da base.
+
+### A raiz tem de vir de fora
+
+Um pacote inteiramente fabricado, com a sua própria árvore, fecha contra a sua
+própria raiz. Nada lá dentro o denuncia. Guarde a raiz por outro caminho, por
+exemplo a que `admin seal` devolve ou a que consta de um recibo, e compare:
+
+```bash
+heraclitus agent verify evidence.zip --expected-root <raiz em hex>
+```
+
+Sem `--expected-root` o relatório diz `Root trust: SELF-DECLARED`: o pacote é
+coerente, e a origem fica por confirmar.
+
+### Pacotes de versões anteriores
+
+Não trazem o registo gravado e por isso saem `PARTIAL`, com a explicação no
+relatório. Se a base ainda existir, exporte de novo.
 
 ### Códigos de saída
 
@@ -118,8 +151,9 @@ SPEC-0050 §16–§18.
 
 Um bundle exportado imediatamente depois da ingestão sai `PARTIAL`: os registos
 ainda vivem no segmento activo, e uma prova de inclusão contra uma raiz que
-ainda muda seria inútil. Quando o segmento sela — o worker de packing trata
-disso, ou `heraclitus agent demo` sela à mão — as provas aparecem.
+ainda muda seria inútil. As provas aparecem quando o segmento sela: ao encher
+`segment_max_bytes`, ao fim de `v6_seal_interval_secs` (uma hora por omissão) ou
+logo, com o comando administrativo `seal`.
 
 ## O que um bundle prova, e o que não prova
 
@@ -142,6 +176,9 @@ rfc3161 = false
 Quando desligada, `attestations/README.txt` di-lo por extenso em vez de a pasta
 simplesmente não existir — um bundle sem `attestations/` levantaria a pergunta
 "foi removida?".
+
+Um recibo de tempo presente numa prova é contado à parte como **não
+verificado**: este comando não valida tokens RFC 3161.
 
 As provas de Merkle continuam válidas sem ancoragem: provam **integridade e
 inclusão**, não a hora.

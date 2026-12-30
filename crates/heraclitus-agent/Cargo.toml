@@ -15,6 +15,7 @@ heraclitus-log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 blake3 = { workspace = true }
+rand = { workspace = true }
 thiserror = { workspace = true }
 ulid = { workspace = true }
 crc32fast = { workspace = true }
@@ -32,5 +33,6 @@ p256 = { workspace = true }
 rsa = "0.9"
 
 [dev-dependencies]
+heraclitus-crypto = { workspace = true }
 tempfile = { workspace = true }
 proptest = { workspace = true }

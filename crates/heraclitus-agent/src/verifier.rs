@@ -32,7 +32,7 @@ use crate::bundle::{
 };
 use crate::canonical::canonical_evidence_hash;
 use crate::projection;
-use crate::store::{proof_closes, StorageProof, StoredEvidence};
+use crate::store::{content_link, proof_closes, ContentLink, StorageProof, StoredEvidence};
 use crate::zip;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -90,6 +90,39 @@ impl CheckState {
     }
 }
 
+/// De onde vem a confiança na raiz.
+///
+/// Um pacote inteiramente fabricado fecha contra uma raiz igualmente
+/// fabricada: nada dentro dele o denuncia. Só uma raiz obtida por outro
+/// caminho (o `admin seal`, um recibo, uma acta) distingue os dois casos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum RootTrust {
+    /// Só o próprio pacote declara a raiz.
+    SelfDeclared,
+    /// Todas as raízes usadas foram indicadas por quem verifica.
+    External,
+    /// Alguma raiz do pacote não é das indicadas.
+    Mismatch,
+}
+
+impl RootTrust {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SelfDeclared => "SELF-DECLARED (compare with a root obtained elsewhere)",
+            Self::External => "MATCHES THE EXPECTED ROOTS",
+            Self::Mismatch => "DOES NOT MATCH THE EXPECTED ROOTS",
+        }
+    }
+}
+
+/// Opções de quem verifica.
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    /// Raízes lógicas (hex) obtidas fora do pacote. Vazio: não se compara.
+    pub expected_roots: Vec<String>,
+}
+
 /// O relatório completo (§18).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReport {
@@ -103,7 +136,13 @@ pub struct VerifyReport {
     pub file_digests: CheckState,
     pub merkle_proofs: CheckState,
     pub logical_roots: CheckState,
+    pub root_trust: RootTrust,
+    /// Registos cujo texto foi ligado à folha provada.
+    pub content_bound: u64,
+    /// Sempre 0 por agora: este verificador não valida tokens RFC 3161, e um
+    /// recibo por validar conta em `timestamp_receipts_unchecked`.
     pub timestamp_proofs_valid: u64,
+    pub timestamp_receipts_unchecked: u64,
     pub missing_records: u64,
     pub broken_parents: u64,
     pub policy_links: u64,
@@ -143,9 +182,14 @@ impl VerifyReport {
             "Logical roots:    {}\n",
             self.logical_roots.label()
         ));
+        s.push_str(&format!("Root trust:       {}\n", self.root_trust.label()));
         s.push_str(&format!(
-            "Timestamp proofs: {} VALID\n",
-            self.timestamp_proofs_valid
+            "Content bound:    {} of {}\n",
+            self.content_bound, self.records
+        ));
+        s.push_str(&format!(
+            "Timestamp proofs: {} VALID ({} present, not checked here)\n",
+            self.timestamp_proofs_valid, self.timestamp_receipts_unchecked
         ));
         s.push_str(&format!("Missing records:  {}\n", self.missing_records));
         s.push_str(&format!("Broken parents:   {}\n", self.broken_parents));
@@ -186,7 +230,10 @@ fn fail(exit: VerifyExit, problem: impl Into<String>) -> VerifyReport {
         file_digests: CheckState::Invalid,
         merkle_proofs: CheckState::Absent,
         logical_roots: CheckState::Absent,
+        root_trust: RootTrust::SelfDeclared,
+        content_bound: 0,
         timestamp_proofs_valid: 0,
+        timestamp_receipts_unchecked: 0,
         missing_records: 0,
         broken_parents: 0,
         policy_links: 0,
@@ -204,8 +251,13 @@ fn fail(exit: VerifyExit, problem: impl Into<String>) -> VerifyReport {
 
 /// Verifica um ficheiro no disco.
 pub fn verify_bundle(path: &Path) -> VerifyReport {
+    verify_bundle_with(path, &VerifyOptions::default())
+}
+
+/// Como [`verify_bundle`], com as opções de quem verifica.
+pub fn verify_bundle_with(path: &Path, opts: &VerifyOptions) -> VerifyReport {
     match std::fs::read(path) {
-        Ok(bytes) => verify_bundle_bytes(&bytes),
+        Ok(bytes) => verify_bundle_bytes_with(&bytes, opts),
         Err(e) => fail(
             VerifyExit::InvalidBundle,
             format!("não foi possível ler {}: {e}", path.display()),
@@ -215,6 +267,11 @@ pub fn verify_bundle(path: &Path) -> VerifyReport {
 
 /// Verifica os bytes de um bundle. É esta a função que os testes usam.
 pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
+    verify_bundle_bytes_with(bytes, &VerifyOptions::default())
+}
+
+/// Como [`verify_bundle_bytes`], com as opções de quem verifica.
+pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyReport {
     let files = match zip::read_all(bytes) {
         Ok(f) => f,
         Err(e) => return fail(VerifyExit::InvalidBundle, format!("arquivo ilegível: {e}")),
@@ -311,7 +368,6 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
             0,
             0,
             0,
-            0,
         );
         r.exit = VerifyExit::DigestMismatch;
         r.verdict = VerifyExit::DigestMismatch.label().to_string();
@@ -323,6 +379,7 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
         return fail(VerifyExit::InvalidBundle, "timeline.ndjson em falta");
     };
     let mut rows: Vec<StoredEvidence> = Vec::new();
+    let mut linhas_ilegiveis = 0u64;
     for (i, line) in timeline_raw
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
@@ -331,13 +388,15 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
         match serde_json::from_slice::<StoredEvidence>(line) {
             Ok(r) => rows.push(r),
             Err(e) => {
+                linhas_ilegiveis += 1;
                 problems.push(format!("timeline.ndjson linha {}: {e}", i + 1));
             }
         }
     }
     let mut missing_records = 0u64;
     if rows.len() as u64 != manifest.record_count {
-        missing_records = manifest.record_count.saturating_sub(rows.len() as u64);
+        // Nos dois sentidos: um registo a mais é tão grave como um a menos.
+        missing_records = manifest.record_count.abs_diff(rows.len() as u64);
         problems.push(format!(
             "o manifesto declara {} registos e a timeline tem {}",
             manifest.record_count,
@@ -355,12 +414,26 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
 
     let mut proofs_ok = 0u64;
     let mut proofs_bad = 0u64;
-    let mut timestamp_ok = 0u64;
+    let mut content_bound = 0u64;
+    let mut recibos = 0u64;
+    let mut sem_ligacao: BTreeMap<&'static str, u64> = BTreeMap::new();
     let mut roots_state = CheckState::Valid;
-    let by_id: BTreeMap<&str, &StoredEvidence> = rows
-        .iter()
-        .map(|r| (r.evidence.evidence_id.as_str(), r))
-        .collect();
+    let mut root_trust = if opts.expected_roots.is_empty() {
+        RootTrust::SelfDeclared
+    } else {
+        RootTrust::External
+    };
+    let mut by_id: BTreeMap<&str, &StoredEvidence> = BTreeMap::new();
+    for r in &rows {
+        // Dois registos com o mesmo id partilhariam uma só prova.
+        if by_id.insert(r.evidence.evidence_id.as_str(), r).is_some() {
+            proofs_bad += 1;
+            problems.push(format!(
+                "a timeline repete a evidência {}",
+                r.evidence.evidence_id
+            ));
+        }
+    }
 
     for (path, data) in &files {
         let Some(rest) = path.strip_prefix("proofs/") else {
@@ -390,10 +463,15 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
                 "a prova de {evidence_id} aponta para uma raiz que não está em roots.json"
             ));
         }
-        // ...e o registo a que a prova se refere tem de estar na timeline com o
-        // hash canónico que a prova declara. É esta terceira ligação que torna
-        // a adulteração de um byte detectável: mexer no conteúdo muda o hash
-        // canónico da evidência e a ligação parte.
+        if !opts.expected_roots.is_empty()
+            && !opts
+                .expected_roots
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&proof.logical_root))
+        {
+            root_trust = RootTrust::Mismatch;
+        }
+        // ...e o registo da timeline tem de ser o que está na folha provada.
         match by_id.get(evidence_id) {
             None => {
                 proofs_bad += 1;
@@ -404,9 +482,7 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
             }
             Some(row) => {
                 let expected = crate::canonical::hex32(&canonical_evidence_hash(&row.evidence));
-                if !proof.canonical_evidence_hash.is_empty()
-                    && proof.canonical_evidence_hash != expected
-                {
+                if proof.canonical_evidence_hash != expected {
                     proofs_bad += 1;
                     problems.push(format!(
                         "o conteúdo de {evidence_id} não corresponde ao hash provado"
@@ -420,10 +496,40 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
                 }
             }
         }
+        if let Some(row) = by_id.get(evidence_id) {
+            match content_link(&proof, &row.evidence) {
+                ContentLink::Bound => content_bound += 1,
+                ContentLink::Unverifiable(motivo) => *sem_ligacao.entry(motivo).or_default() += 1,
+                ContentLink::Broken(motivo) => {
+                    proofs_bad += 1;
+                    problems.push(format!("{evidence_id}: {motivo}"));
+                    continue;
+                }
+            }
+        }
         if proof.timestamp_receipt.is_some() {
-            timestamp_ok += 1;
+            recibos += 1;
         }
         proofs_ok += 1;
+    }
+    for (motivo, n) in &sem_ligacao {
+        problems.push(format!(
+            "{n} registo(s) com o conteúdo por ligar à prova: {motivo}"
+        ));
+    }
+    if recibos > 0 {
+        problems.push(format!(
+            "{recibos} recibo(s) de tempo presente(s) e não validado(s) por este comando"
+        ));
+    }
+    if root_trust == RootTrust::Mismatch {
+        problems.push("o pacote usa uma raiz que não é das indicadas".into());
+    }
+    let raizes_do_manifesto: std::collections::HashSet<&str> =
+        manifest.logical_roots.iter().map(String::as_str).collect();
+    if raizes_do_manifesto != declared_roots {
+        roots_state = CheckState::Invalid;
+        problems.push("manifest.json e roots.json declaram raízes diferentes".into());
     }
 
     // ── 4. proveniência lógica, policy e aprovações ─────────────────────────
@@ -457,14 +563,16 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
         CheckState::Invalid
     } else if proofs_ok == 0 {
         CheckState::Absent
-    } else if proofs_ok < manifest.record_count {
+    } else if proofs_ok < rows.len() as u64 || content_bound < proofs_ok {
         CheckState::Partial
     } else {
         CheckState::Valid
     };
 
-    let exit = if proofs_bad > 0 {
+    let exit = if proofs_bad > 0 || root_trust == RootTrust::Mismatch {
         VerifyExit::ProofFailure
+    } else if linhas_ilegiveis > 0 {
+        VerifyExit::InvalidBundle
     } else if missing_records > 0 || !broken.is_empty() {
         VerifyExit::IncompleteSelection
     } else if roots_state == CheckState::Invalid {
@@ -491,7 +599,6 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
         file_digests,
         merkle_state,
         roots_state,
-        timestamp_ok,
         missing_records,
         broken.len() as u64,
         policy_links.len() as u64,
@@ -499,25 +606,41 @@ pub fn verify_bundle_bytes(bytes: &[u8]) -> VerifyReport {
         approvals.len() as u64,
     );
     report.approvals_valid = approvals_valid;
+    report.root_trust = root_trust;
+    report.content_bound = content_bound;
+    report.timestamp_receipts_unchecked = recibos;
     report.proofs_present = proofs_ok;
     report.records = rows.len() as u64;
     report.verdict = verdict;
     report.exit = exit;
 
-    // Sanidade dos ficheiros de projecção: se existirem, têm de ser JSON.
-    for name in [
-        FILE_IDENTITIES,
-        FILE_TOOL_CALLS,
-        FILE_APPROVALS,
-        FILE_POLICY,
-    ] {
-        if let Some(data) = files.get(name) {
-            if serde_json::from_slice::<serde_json::Value>(data).is_err() {
-                report.problems.push(format!("{name} não é JSON válido"));
-                report.exit = VerifyExit::InvalidBundle;
-                report.verdict = VerifyExit::InvalidBundle.label().to_string();
-            }
-        }
+    // Os resumos são o que uma pessoa lê primeiro, e saem todos da timeline:
+    // recalculam-se e têm de dizer o mesmo que ela.
+    let resumos = [
+        (
+            FILE_IDENTITIES,
+            serde_json::to_value(projection::project_identities(&rows)),
+        ),
+        (
+            FILE_TOOL_CALLS,
+            serde_json::to_value(projection::project_tool_calls(&rows)),
+        ),
+        (FILE_APPROVALS, serde_json::to_value(&approvals)),
+        (FILE_POLICY, serde_json::to_value(&policy_links)),
+    ];
+    for (name, esperado) in resumos {
+        let lido = files
+            .get(name)
+            .map(|d| serde_json::from_slice::<serde_json::Value>(d));
+        let problema = match lido {
+            None => "em falta",
+            Some(Err(_)) => "não é JSON válido",
+            Some(Ok(lido)) if esperado.is_ok_and(|e| e == lido) => continue,
+            Some(Ok(_)) => "não corresponde à timeline",
+        };
+        report.problems.push(format!("{name} {problema}"));
+        report.exit = VerifyExit::InvalidBundle;
+        report.verdict = VerifyExit::InvalidBundle.label().to_string();
     }
     report
 }
@@ -529,7 +652,6 @@ fn build_report(
     file_digests: CheckState,
     merkle_proofs: CheckState,
     logical_roots: CheckState,
-    timestamp_proofs_valid: u64,
     missing_records: u64,
     broken_parents: u64,
     policy_links: u64,
@@ -547,7 +669,10 @@ fn build_report(
         file_digests,
         merkle_proofs,
         logical_roots,
-        timestamp_proofs_valid,
+        root_trust: RootTrust::SelfDeclared,
+        content_bound: 0,
+        timestamp_proofs_valid: 0,
+        timestamp_receipts_unchecked: 0,
         missing_records,
         broken_parents,
         policy_links,

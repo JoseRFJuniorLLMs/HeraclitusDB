@@ -51,6 +51,17 @@ const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
 pub const ENCRYPTED_FIELDS_ATTR: &str = "__heraclitus_encrypted_fields_v1";
 const SHREDDED_ATTR: &str = "__heraclitus_shredded";
 
+/// Compromisso `H(sal || hash da evidência)` de uma evidência de agente.
+///
+/// Fica em claro mesmo com cifra em repouso, e portanto dentro da folha do
+/// Merkle: é o que permite a um terceiro ligar o texto que lê ao registo
+/// provado sem receber a chave do agente. O sal ([`EVIDENCE_SALT_ATTR`]) é
+/// cifrado com o resto dos atributos, e um crypto-shred leva-o — o compromisso
+/// que sobra não serve para confirmar um palpite sobre o conteúdo.
+pub const EVIDENCE_COMMITMENT_ATTR: &str = "__heraclitus_evidence_commitment";
+/// Sal do [`EVIDENCE_COMMITMENT_ATTR`]. Nunca fica em claro com cifra ligada.
+pub const EVIDENCE_SALT_ATTR: &str = "__heraclitus_evidence_salt";
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SensitiveFields {
     attrs: std::collections::BTreeMap<String, String>,
@@ -60,7 +71,7 @@ struct SensitiveFields {
 fn is_public_technical_attr(name: &str) -> bool {
     matches!(
         name,
-        "__heraclitus_idempotency_key" | "__heraclitus_idempotency_hash"
+        "__heraclitus_idempotency_key" | "__heraclitus_idempotency_hash" | EVIDENCE_COMMITMENT_ATTR
     )
 }
 

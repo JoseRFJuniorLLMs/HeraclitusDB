@@ -22,9 +22,9 @@ use heraclitus_agent::bundle::{self, BundleSelectionV1, ExportOptions};
 use heraclitus_agent::config::{AgentBlackBoxConfig, AgentGatewayConfig};
 use heraclitus_agent::policy::DeterministicAgentPolicyEngine;
 use heraclitus_agent::store::{AnyLogEvidenceStore, EvidenceLog};
-use heraclitus_agent::verifier::verify_bundle;
 #[cfg(test)]
 use heraclitus_agent::verifier::VerifyExit;
+use heraclitus_agent::verifier::{verify_bundle_with, VerifyOptions};
 use heraclitus_agent::{demo, projection, zip};
 use heraclitus_core::{FsyncPolicy, HeraclitusError, StorageFormat};
 use heraclitus_log::AnyLog;
@@ -84,8 +84,11 @@ fn open_log(data_dir: &Path) -> Result<Arc<AnyLog>, HeraclitusError> {
 ///
 /// Devolve `(saída, código)`. O `main` propaga o código: é a única função desta
 /// CLI que precisa de mais do que 0/1.
-pub fn verify(path: &Path, json: bool) -> (String, i32) {
-    let report = verify_bundle(path);
+///
+/// `expected_roots` são raízes lógicas obtidas fora do pacote: sem elas, um
+/// pacote fabricado de raiz não se distingue de um verdadeiro.
+pub fn verify(path: &Path, json: bool, expected_roots: Vec<String>) -> (String, i32) {
+    let report = verify_bundle_with(path, &VerifyOptions { expected_roots });
     let saida = if json {
         serde_json::to_string_pretty(&report).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     } else {
@@ -469,7 +472,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Bundle:"), "{out}");
 
-        let (texto, codigo) = verify(&zip_path, false);
+        let (texto, codigo) = verify(&zip_path, false, vec![]);
         assert_eq!(codigo, VerifyExit::Verified.code(), "{texto}");
         assert!(texto.contains("VERDICT: VERIFIED"), "{texto}");
 
@@ -484,14 +487,14 @@ mod tests {
         run_demo(dir.path(), "http://localhost:8080").unwrap();
         let zip_path = dir.path().join("evidence.zip");
         export(dir.path(), &zip_path, None, None, None, demo::DEMO_TENANT).unwrap();
-        assert_eq!(verify(&zip_path, false).1, 0);
+        assert_eq!(verify(&zip_path, false, vec![]).1, 0);
 
         let mut bytes = std::fs::read(&zip_path).unwrap();
         let alvo = demo::DEMO_APPROVER.as_bytes();
         let pos = bytes.windows(alvo.len()).position(|w| w == alvo).unwrap();
         bytes[pos] = b'X';
         std::fs::write(&zip_path, &bytes).unwrap();
-        let (texto, codigo) = verify(&zip_path, false);
+        let (texto, codigo) = verify(&zip_path, false, vec![]);
         assert_ne!(codigo, 0, "{texto}");
     }
 
@@ -501,7 +504,7 @@ mod tests {
         run_demo(dir.path(), "http://localhost:8080").unwrap();
         let zip_path = dir.path().join("evidence.zip");
         export(dir.path(), &zip_path, None, None, None, demo::DEMO_TENANT).unwrap();
-        let (texto, _) = verify(&zip_path, true);
+        let (texto, _) = verify(&zip_path, true, vec![]);
         let v: serde_json::Value = serde_json::from_str(&texto).unwrap();
         assert_eq!(v["verdict"], "VERIFIED");
         assert!(v["records"].as_u64().unwrap() > 0);
@@ -509,7 +512,7 @@ mod tests {
 
     #[test]
     fn verificar_um_ficheiro_que_nao_existe_nao_entra_em_panico() {
-        let (texto, codigo) = verify(Path::new("nao-existe-de-certeza.zip"), false);
+        let (texto, codigo) = verify(Path::new("nao-existe-de-certeza.zip"), false, vec![]);
         assert_eq!(codigo, VerifyExit::InvalidBundle.code());
         assert!(texto.contains("INVALID_BUNDLE"), "{texto}");
     }
@@ -564,7 +567,7 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("Registos:"), "{out}");
-        assert_eq!(verify(&zip, false).1, 0);
+        assert_eq!(verify(&zip, false, vec![]).1, 0);
     }
 
     #[test]

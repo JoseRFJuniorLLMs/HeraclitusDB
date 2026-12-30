@@ -20,14 +20,14 @@
 //! evidência recém-ingerida fica em [`ProofAvailability::PendingSeal`] — que a
 //! UI mostra como `UNVERIFIED`, nunca como `VERIFIED` (SPEC-0076 §8).
 
-use crate::canonical::{canonical_evidence_hash, hex32};
+use crate::canonical::{canonical_evidence_hash, evidence_commitment, hex32};
 use crate::dedupe;
 use crate::evidence::AgentEvidenceV1;
 use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_log::v6::error::HARD_MAX_BLOCK_BYTES;
 use heraclitus_log::v6::merkle::ProofStep;
 use heraclitus_log::v6::{prove_lsn, InclusionProof, LsnProof};
-use heraclitus_log::AnyLog;
+use heraclitus_log::{AnyLog, EVIDENCE_COMMITMENT_ATTR, EVIDENCE_SALT_ATTR};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -143,6 +143,107 @@ pub struct StorageProof {
     pub timestamp_receipt: Option<String>,
     /// Se a prova fecha contra a raiz declarada. `false` aqui é um incidente.
     pub verified: bool,
+    /// HLC do registo. Entra na folha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_hlc: Option<u64>,
+    /// Os bytes do registo tal como estão gravados (hex): cifrados, se a base
+    /// cifra. É deles que o verificador recalcula a folha, em vez de acreditar
+    /// no `canonical_record_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_payload: Option<String>,
+    /// Sal que abre o compromisso gravado no registo, para ligar o conteúdo à
+    /// folha quando `record_payload` está cifrado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitment_salt: Option<String>,
+}
+
+/// O que se conseguiu apurar entre o texto que se lê e a folha provada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentLink {
+    /// A folha foi recalculada e contém exactamente esta evidência.
+    Bound,
+    /// Não há com que ligar (pacote de versão anterior, ou registo cifrado
+    /// gravado sem compromisso). Não é adulteração, e também não é prova.
+    Unverifiable(&'static str),
+    /// O texto não é o que foi provado.
+    Broken(&'static str),
+}
+
+/// Liga uma evidência legível à folha de Merkle da prova.
+///
+/// Fechar a árvore só prova que a folha declarada está sob a raiz declarada.
+/// Sem este passo, trocar o texto e deixar a prova intacta passava.
+pub fn content_link(p: &StorageProof, evidence: &AgentEvidenceV1) -> ContentLink {
+    use ContentLink::{Bound, Broken, Unverifiable};
+    let (Some(hlc), Some(payload)) = (p.record_hlc, &p.record_payload) else {
+        return Unverifiable("a prova não traz o registo gravado (pacote de versão anterior)");
+    };
+    let Some(payload) = unhex(payload) else {
+        return Broken("o registo gravado não é hexadecimal");
+    };
+    match heraclitus_log::canonical_hash_storage_payload_v6(p.lsn, hlc, &payload) {
+        Ok(folha) if hex32(&folha) == p.canonical_record_hash => {}
+        _ => return Broken("o registo gravado não corresponde à folha provada"),
+    }
+    let Ok(ep) =
+        heraclitus_log::decode_episode_payload(heraclitus_log::format::FORMAT_VERSION, &payload)
+    else {
+        return Broken("o registo gravado não se descodifica");
+    };
+    if !matches!(&ep.kind, EventKind::Custom(k) if k == AGENT_EVIDENCE_KIND) {
+        return Broken("o registo provado não é uma evidência de agente");
+    }
+    if let Some(gravada) = episode_to_evidence(&ep) {
+        return if &gravada == evidence {
+            Bound
+        } else {
+            Broken("o conteúdo não é o que está no registo provado")
+        };
+    }
+    if !ep.attrs.contains_key(heraclitus_log::ENCRYPTED_FIELDS_ATTR) {
+        return Broken("o registo provado não contém uma evidência legível");
+    }
+    let Some(compromisso) = ep.attrs.get(EVIDENCE_COMMITMENT_ATTR) else {
+        return Unverifiable("registo cifrado gravado por uma versão sem compromisso de conteúdo");
+    };
+    let Some(sal) = p
+        .commitment_salt
+        .as_deref()
+        .and_then(crate::canonical::unhex32)
+    else {
+        return Unverifiable("registo cifrado e o pacote não traz o sal do compromisso");
+    };
+    let recalculado = evidence_commitment(&sal, &canonical_evidence_hash(evidence));
+    if hex32(&recalculado) == *compromisso {
+        Bound
+    } else {
+        Broken("o conteúdo não abre o compromisso do registo provado")
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    const D: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push(D[usize::from(x >> 4)] as char);
+        s.push(D[usize::from(x & 15)] as char);
+    }
+    s
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    b.chunks_exact(2)
+        .map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?))
+        .collect()
 }
 
 /// Converte uma evidência num episódio do log.
@@ -166,6 +267,12 @@ pub fn evidence_to_episode(e: &AgentEvidenceV1) -> Result<Episode, HeraclitusErr
     ep.attrs
         .insert(attr::EVIDENCE_ID.into(), e.evidence_id.clone());
     ep.attrs.insert(attr::DEDUPE.into(), e.dedupe_key.clone());
+    let sal: [u8; 32] = rand::random();
+    ep.attrs.insert(
+        EVIDENCE_COMMITMENT_ATTR.into(),
+        hex32(&evidence_commitment(&sal, &canonical_evidence_hash(e))),
+    );
+    ep.attrs.insert(EVIDENCE_SALT_ATTR.into(), hex32(&sal));
     if let Some(run) = e.effective_run_id() {
         ep.attrs.insert(attr::RUN.into(), run.to_string());
     }
@@ -309,18 +416,30 @@ impl EvidenceLog for AnyLogEvidenceStore {
         else {
             return Ok(ProofAvailability::NotFound);
         };
-        let evidence_hash = self
-            .read_evidence(lsn)?
-            .map(|s| s.record_hash())
+        let lido = self.log.read(lsn)?;
+        let evidence_hash = lido
+            .as_ref()
+            .and_then(|(_, ep)| episode_to_evidence(ep))
+            .map(|e| hex32(&canonical_evidence_hash(&e)))
             .unwrap_or_default();
-        let verified = proof.verify();
-        Ok(ProofAvailability::Available(render_proof(
+        let mut p = render_proof(
             &proof,
             desc.segment_id,
             gen.generation,
             evidence_hash,
-            verified,
-        )))
+            proof.verify(),
+        );
+        // O sal só é preciso, e só viaja, quando o registo gravado é ilegível.
+        let cifrado = heraclitus_log::decode_episode_payload(
+            heraclitus_log::format::FORMAT_VERSION,
+            &proof.payload,
+        )?
+        .attrs
+        .contains_key(heraclitus_log::ENCRYPTED_FIELDS_ATTR);
+        if cifrado {
+            p.commitment_salt = lido.and_then(|(_, ep)| ep.attrs.get(EVIDENCE_SALT_ATTR).cloned());
+        }
+        Ok(ProofAvailability::Available(p))
     }
 }
 
@@ -369,6 +488,9 @@ fn render_proof(
         leaf_count: proof.proof.leaf_count,
         timestamp_receipt: None,
         verified,
+        record_hlc: Some(proof.record_hlc),
+        record_payload: Some(hex(&proof.payload)),
+        commitment_salt: None,
     }
 }
 

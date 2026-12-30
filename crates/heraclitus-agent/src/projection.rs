@@ -658,6 +658,9 @@ mod tests {
             leaf_count: 1,
             timestamp_receipt: None,
             verified: true,
+            record_hlc: None,
+            record_payload: None,
+            commitment_salt: None,
         }));
         s.observe(&ProofAvailability::PendingSeal);
         assert_eq!(s.state(), IntegrityState::Partial);

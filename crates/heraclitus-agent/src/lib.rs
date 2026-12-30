@@ -84,4 +84,4 @@ pub use projection::{IntegrityState, RunSummary, RunTimelineEntry, ToolCallSumma
 pub use store::{
     AnyLogEvidenceStore, EvidenceLog, ProofAvailability, StorageProof, StoredEvidence,
 };
-pub use verifier::{verify_bundle, VerifyExit, VerifyReport};
+pub use verifier::{verify_bundle, verify_bundle_with, VerifyExit, VerifyOptions, VerifyReport};

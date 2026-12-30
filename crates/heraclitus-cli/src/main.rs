@@ -252,6 +252,11 @@ enum AgentCmd {
         /// Saída para automação.
         #[arg(long)]
         json: bool,
+        /// Raiz lógica (hex) obtida fora do pacote, por exemplo de `admin
+        /// seal` ou de `heraclitus verify` sobre a base. Repetível. Se alguma
+        /// raiz do pacote não estiver na lista, o resultado é PROOF_FAILURE.
+        #[arg(long = "expected-root")]
+        expected_roots: Vec<String>,
     },
     /// Mostra o conteúdo de um bundle sem o verificar.
     Inspect { bundle: PathBuf },
@@ -346,7 +351,11 @@ enum ManifestCmd {
 fn run_agent(command: AgentCmd) -> Result<(String, i32), String> {
     use heraclitus_cli::agent;
     Ok(match command {
-        AgentCmd::Verify { bundle, json } => agent::verify(&bundle, json),
+        AgentCmd::Verify {
+            bundle,
+            json,
+            expected_roots,
+        } => agent::verify(&bundle, json, expected_roots),
         AgentCmd::Inspect { bundle } => (agent::inspect(&bundle)?, 0),
         AgentCmd::Export {
             data_dir,

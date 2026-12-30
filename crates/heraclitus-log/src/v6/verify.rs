@@ -280,6 +280,10 @@ pub fn verify_packed_reader<S: BlockSource>(
 pub struct LsnProof {
     pub lsn: Lsn,
     pub canonical_record_hash: [u8; 32],
+    /// HLC e payload persistido (cifrado, se a base cifra): o que é preciso
+    /// para recalcular `canonical_record_hash` sem acreditar nele.
+    pub record_hlc: u64,
+    pub payload: Vec<u8>,
     pub proof: InclusionProof,
     pub logical_root: [u8; 32],
     pub envelope: AttestationEnvelopeV1,
@@ -298,6 +302,7 @@ pub fn prove_lsn(
 ) -> V6Result<Option<LsnProof>> {
     const CTX: &str = "hrkl v6 prove";
     let layout = read_head(path)?;
+    let mut registo = None;
     let (hashes, index, footer, segment_id, namespace) = match layout {
         PhysicalLayout::Raw => {
             let scan = scan_raw_segment(path)?;
@@ -309,6 +314,7 @@ pub fn prove_lsn(
             for (i, r) in scan.records.iter().enumerate() {
                 if r.lsn == lsn {
                     index = Some(i);
+                    registo = Some((r.hlc, r.payload.to_vec()));
                 }
                 hashes.push(hasher(r.lsn, r.hlc, &r.payload)?);
             }
@@ -334,6 +340,7 @@ pub fn prove_lsn(
             reader.for_each_record(&mut counters, |r| {
                 if r.lsn == lsn {
                     index = Some(hashes.len());
+                    registo = Some((r.hlc, r.payload.to_vec()));
                 }
                 hashes.push(hasher(r.lsn, r.hlc, r.payload)?);
                 Ok(())
@@ -347,12 +354,16 @@ pub fn prove_lsn(
             )
         }
     };
-    let Some(index) = index else { return Ok(None) };
+    let (Some(index), Some((record_hlc, payload))) = (index, registo) else {
+        return Ok(None);
+    };
     let proof = build_inclusion_proof(&hashes, index)
         .ok_or_else(|| corrupt(CTX, "inclusion proof index out of range"))?;
     Ok(Some(LsnProof {
         lsn,
         canonical_record_hash: hashes[index],
+        record_hlc,
+        payload,
         proof,
         logical_root: footer.logical_root,
         envelope: attestation_for(namespace, segment_id, &footer),
