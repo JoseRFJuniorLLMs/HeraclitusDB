@@ -14,7 +14,8 @@ enum Cmd {
     LogInspect { dir: PathBuf },
     /// Inspect one HRKL v6 segment without opening a database directory.
     Inspect { segment: PathBuf },
-    /// Verify a legacy log directory or an HRKL v6 segment.
+    /// Verify a data directory, a log directory (HRKL v6 or legacy) or one
+    /// HRKL v6 segment. Read-only for v6; exits 1 when there is nothing to verify.
     Verify {
         target: PathBuf,
         /// Recompute the canonical root for one HRKL v6 segment.
@@ -133,9 +134,9 @@ enum Cmd {
     },
     /// Anchor the sealed state as development evidence (not ICP-Brasil validated).
     Anchor {
-        /// Log directory.
+        /// Data directory or log directory.
         dir: PathBuf,
-        /// Where to write the receipt (default: <dir>/../receipts).
+        /// Where to write the receipt (default: next to the log directory).
         #[arg(long)]
         receipts: Option<PathBuf>,
         /// Endpoint RFC 3161 externo. Um URL `https://` usa o cliente que
@@ -195,9 +196,9 @@ enum Cmd {
         /// revogação NÃO é consultada e o relatório di-lo (SPEC-0046 §9).
         #[arg(long)]
         crl_dir: Option<PathBuf>,
-        /// Log directory.
+        /// Data directory or log directory.
         dir: PathBuf,
-        /// Receipts directory (default: <dir>/../receipts).
+        /// Receipts directory (default: next to the log directory).
         #[arg(long)]
         receipts: Option<PathBuf>,
         /// OID da política que todos os tokens externos têm de declarar.
@@ -379,7 +380,13 @@ fn run_agent(command: AgentCmd) -> Result<(String, i32), String> {
 
 fn receipts_dir_for(dir: &std::path::Path, receipts: Option<PathBuf>) -> PathBuf {
     receipts.unwrap_or_else(|| {
-        dir.parent()
+        // Ao lado da raiz do LOG, que é onde o servidor os escreve, também
+        // quando o operador indica o directório de dados. Um `dir` sem log é
+        // recusado pelo comando logo a seguir, com a mensagem própria.
+        let raiz = heraclitus_cli::raiz_do_log(dir)
+            .map(|r| r.caminho().to_path_buf())
+            .unwrap_or_else(|_| dir.to_path_buf());
+        raiz.parent()
             .map(|p| p.join("receipts"))
             .unwrap_or_else(|| PathBuf::from("receipts"))
     })

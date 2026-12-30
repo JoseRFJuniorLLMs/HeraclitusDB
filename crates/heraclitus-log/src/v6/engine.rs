@@ -381,10 +381,10 @@ enum SegmentFile {
 }
 
 #[derive(Default)]
-struct Inventory {
-    active: Vec<(SegmentId, PathBuf)>,
-    raw: Vec<(SegmentId, PathBuf)>,
-    packed: Vec<(SegmentId, u32, PathBuf)>,
+pub(super) struct Inventory {
+    pub(super) active: Vec<(SegmentId, PathBuf)>,
+    pub(super) raw: Vec<(SegmentId, PathBuf)>,
+    pub(super) packed: Vec<(SegmentId, u32, PathBuf)>,
 }
 
 impl V6Log {
@@ -3427,7 +3427,7 @@ fn validate_manifest_ranges(manifest: &DatabaseManifest) -> V6Result<()> {
     Ok(())
 }
 
-fn next_lsn_from_manifest(manifest: &DatabaseManifest) -> V6Result<Lsn> {
+pub(super) fn next_lsn_from_manifest(manifest: &DatabaseManifest) -> V6Result<Lsn> {
     validate_manifest_ranges(manifest)?;
     manifest
         .segments_v2
@@ -3574,7 +3574,7 @@ fn validate_active_records(scan: &super::raw::RawScan, expected_first: Lsn) -> V
     Ok(())
 }
 
-fn check_header_identity(
+pub(super) fn check_header_identity(
     header: &FileHeaderV6,
     id: SegmentId,
     namespace: [u8; 16],
@@ -3645,7 +3645,7 @@ pub(crate) fn new_namespace(root: &Path) -> [u8; 16] {
     namespace
 }
 
-fn discover(segments_dir: &Path) -> V6Result<Inventory> {
+pub(super) fn discover(segments_dir: &Path) -> V6Result<Inventory> {
     let mut out = Inventory::default();
     for entry in std::fs::read_dir(segments_dir)? {
         let entry = entry?;
@@ -3738,7 +3738,7 @@ fn reject_legacy_root(root: &Path) -> V6Result<()> {
     Ok(())
 }
 
-fn resolve_location(root: &Path, location: &str) -> V6Result<PathBuf> {
+pub(super) fn resolve_location(root: &Path, location: &str) -> V6Result<PathBuf> {
     let relative = Path::new(location);
     if relative.is_absolute()
         || relative.components().any(|component| {

@@ -1,15 +1,18 @@
 pub mod agent;
 pub mod top;
 
+use heraclitus_core::runtime::DatabaseManifest;
 use heraclitus_core::{EventId, FsyncPolicy, HeraclitusConfig, ProductPoint};
 use heraclitus_crypto::KeyStore;
 use heraclitus_index_vector::VectorIndex;
+use heraclitus_log::v6::auditar_raiz;
 use heraclitus_log::v6::error::HARD_MAX_BLOCK_BYTES;
 use heraclitus_log::v6::verify::{
     hex32, inspect as inspect_v6_segment, prove_lsn, verify_segment, IntegrityLevel,
 };
 use heraclitus_log::Log;
 use heraclitus_manifold::{dist_hyp, project_to_ball, ProductMetric};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Tamanho de segmento para os `Log::open` do CLI.
@@ -101,8 +104,76 @@ pub fn init_credentials(
     ))
 }
 
+/// A raiz do log que um caminho dado pelo operador designa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RaizDoLog {
+    V6(PathBuf),
+    Legado(PathBuf),
+}
+
+impl RaizDoLog {
+    pub fn caminho(&self) -> &std::path::Path {
+        match self {
+            Self::V6(p) | Self::Legado(p) => p,
+        }
+    }
+}
+
+/// Encontra o log em `dir`, que pode ser o directório de dados (o `$DATA` dos
+/// runbooks, com `log/` dentro) ou a própria raiz do log. Só lê.
+///
+/// Não encontrar nada é erro, e é essa a correcção: abrir um directório sem log
+/// criava ali um log vazio e respondia que todas as verificações passaram.
+///
+/// O v6 é procurado primeiro nos dois sítios porque essa versão antiga da
+/// ferramenta deixou, em directórios de dados v6, um segmento legado vazio que
+/// de outra forma os faria passar por legados.
+pub fn raiz_do_log(dir: &std::path::Path) -> Result<RaizDoLog, heraclitus_core::HeraclitusError> {
+    let candidatos = [dir.to_path_buf(), dir.join("log")];
+    for c in &candidatos {
+        if c.join("segments").is_dir() {
+            return Ok(RaizDoLog::V6(c.clone()));
+        }
+    }
+    for c in &candidatos {
+        if tem_segmentos_legados(c)? {
+            return Ok(RaizDoLog::Legado(c.clone()));
+        }
+    }
+    Err(heraclitus_core::HeraclitusError::Config(format!(
+        "nenhum log do HeraclitusDB em {} (nem em {}): nada foi verificado",
+        candidatos[0].display(),
+        candidatos[1].display()
+    )))
+}
+
+fn tem_segmentos_legados(dir: &std::path::Path) -> std::io::Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entrada in std::fs::read_dir(dir)? {
+        let nome = entrada?.file_name();
+        let id = nome.to_str().and_then(|n| n.strip_suffix(".hrkl"));
+        if id.is_some_and(|id| id.parse::<u64>().is_ok()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn sem_registos(dir: &std::path::Path) -> heraclitus_core::HeraclitusError {
+    heraclitus_core::HeraclitusError::Config(format!(
+        "o log em {} não tem nenhum registo: nada foi verificado",
+        dir.display()
+    ))
+}
+
 pub fn log_inspect(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
-    let log = Log::open(dir, segmento(), FsyncPolicy::Always)?;
+    let raiz = match raiz_do_log(dir)? {
+        RaizDoLog::V6(raiz) => return log_inspect_v6(&raiz),
+        RaizDoLog::Legado(raiz) => raiz,
+    };
+    let log = Log::open(&raiz, segmento(), FsyncPolicy::Always)?;
     let sealed = log.sealed_segments();
     let mut out = format!(
         "head lsn: {}\nsealed segments: {}\n",
@@ -123,15 +194,105 @@ pub fn log_inspect(dir: &std::path::Path) -> Result<String, heraclitus_core::Her
     Ok(out)
 }
 
+fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+    let a = auditar_raiz(raiz)?;
+    let mut out = format!(
+        "formato: HRKL v6\nhead lsn: {}\nsealed segments: {}\n",
+        a.registos(),
+        a.segmentos_selados
+    );
+    for s in a.manifesto.iter().flat_map(|m| &m.segments_v2) {
+        out += &format!(
+            "  seg {:06}  lsn [{}, {}]  raiz lógica {}\n",
+            s.segment_id,
+            s.first_lsn,
+            s.last_lsn,
+            hex32(&s.logical_root)
+        );
+    }
+    out += &format!("registos ainda por selar: {}\n", a.registos_por_selar);
+    Ok(out)
+}
+
 pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
-    let log = Log::open(dir, segmento(), FsyncPolicy::Always)?;
+    let raiz = match raiz_do_log(dir)? {
+        RaizDoLog::V6(raiz) => return verify_raiz_v6(&raiz),
+        RaizDoLog::Legado(raiz) => raiz,
+    };
+    let log = Log::open(&raiz, segmento(), FsyncPolicy::Always)?;
     // `log.verify()` já devolve `Err(Corruption)` numa raiz Merkle divergente
     // (o `?` propaga) — e `main` agora sai com código 1 em qualquer `Err`.
     let r = log.verify()?;
+    if r.records == 0 {
+        return Err(sem_registos(&raiz));
+    }
     Ok(format!(
         "segments: {}  records: {}  merkle ok: {}\nall crc checks passed",
         r.segments, r.records, r.merkle_ok
     ))
+}
+
+/// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
+fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+    let a = auditar_raiz(raiz)?;
+    if a.registos() == 0 {
+        return Err(sem_registos(raiz));
+    }
+    let mut out = format!(
+        "HRKL v6: conferência completa de {}\nregistos lidos: {}\n",
+        raiz.display(),
+        a.registos()
+    );
+    if a.segmentos_selados == 0 {
+        out += "segmentos selados: 0 — nenhuma raiz para conferir\n";
+    } else {
+        out += &format!(
+            "segmentos selados: {} ({} ficheiros), com {} registos; raízes recalculadas e iguais às do catálogo\n",
+            a.segmentos_selados, a.geracoes, a.registos_selados
+        );
+    }
+    if a.registos_por_selar > 0 {
+        out += &format!(
+            "por selar: {} registos, só com CRC e sem prova até o segmento fechar\n",
+            a.registos_por_selar
+        );
+    }
+    for nota in &a.notas {
+        out += &format!("nota: {nota}\n");
+    }
+    out += "Isto prova coerência interna. Uma reescrita total da base só se detecta contra selos \
+            guardados fora dela: use `verify-receipts --receipts <pasta>`.";
+    Ok(out)
+}
+
+/// O catálogo de um log cujos registos acabaram de ser conferidos contra ele.
+fn catalogo_conferido(dir: &std::path::Path) -> Result<(DatabaseManifest, String), String> {
+    match raiz_do_log(dir).map_err(|e| e.to_string())? {
+        RaizDoLog::V6(raiz) => {
+            let a = auditar_raiz(&raiz).map_err(|e| e.to_string())?;
+            if a.registos() == 0 {
+                return Err(sem_registos(&raiz).to_string());
+            }
+            let resumo = format!(
+                "segmentos {} · registos selados {} · por selar {}",
+                a.segmentos_selados, a.registos_selados, a.registos_por_selar
+            );
+            Ok((a.manifesto.unwrap_or_default(), resumo))
+        }
+        RaizDoLog::Legado(raiz) => {
+            let log =
+                Log::open(&raiz, segmento(), FsyncPolicy::Always).map_err(|e| e.to_string())?;
+            let r = log.verify().map_err(|e| e.to_string())?;
+            if r.records == 0 {
+                return Err(sem_registos(&raiz).to_string());
+            }
+            let resumo = format!(
+                "segmentos {} · registos {} · merkle recalculado {}",
+                r.segments, r.records, r.merkle_ok
+            );
+            Ok((heraclitus_log::EpisodeLog::manifest(&log), resumo))
+        }
+    }
 }
 
 /// Inspeciona um segmento HRKL v6 sem abrir o directório do banco.
@@ -143,24 +304,25 @@ pub fn inspect_v6(segment: &std::path::Path) -> Result<String, heraclitus_core::
     inspect_v6_segment(segment, HARD_MAX_BLOCK_BYTES)
 }
 
-/// Mantém `heraclitus verify <log-dir>` retrocompatível e acrescenta o caminho
-/// físico, somente-leitura, para um único segmento HRKL v6.
+/// `heraclitus verify` sobre um directório de dados, uma raiz de log ou um único
+/// segmento HRKL v6. Em v6 é sempre somente-leitura.
 pub fn verify_target(target: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
     verify_target_with_level(target, false)
 }
 
 /// Variante de [`verify_target`] que habilita a recomputação da raiz canónica
-/// para um segmento v6 com `StoragePayload` actual. Um directório legado
-/// continua a usar o verificador v1--v5; `--logical` não muda em silêncio a
-/// semântica desse caminho.
+/// para um segmento v6 com `StoragePayload` actual. Sobre um directório v6 a
+/// raiz é sempre recalculada e `--logical` é redundante; um directório legado
+/// continua a recusá-lo, para não mudar em silêncio a semântica desse caminho.
 pub fn verify_target_with_level(
     target: &std::path::Path,
     logical: bool,
 ) -> Result<String, heraclitus_core::HeraclitusError> {
     if target.is_dir() {
-        if logical {
+        if logical && matches!(raiz_do_log(target)?, RaizDoLog::Legado(_)) {
             return Err(heraclitus_core::HeraclitusError::Config(
-                "--logical só é suportado para um arquivo HRKL v6; para um diretório legado use `verify <dir>`".into(),
+                "--logical só é suportado para HRKL v6; para um diretório legado use `verify <dir>`"
+                    .into(),
             ));
         }
         return verify(target);
@@ -774,9 +936,15 @@ pub fn anchor(
 ) -> Result<String, String> {
     use heraclitus_compliance::secure_tsa::{SecureTsaClient, TlsPolicy};
     use heraclitus_compliance::trust_store::TrustStore;
-    use heraclitus_compliance::{anchor, current_watermark, HttpTsa, LocalTsa, TsaClient};
-    let log = Log::open(log_dir, segmento(), FsyncPolicy::Always).map_err(|e| e.to_string())?;
-    if current_watermark(&log) == 0 {
+    use heraclitus_compliance::{anchor_manifest, HttpTsa, LocalTsa, TsaClient};
+    let (catalogo, _) = catalogo_conferido(log_dir)?;
+    if heraclitus_compliance::commit_at_manifest(
+        &catalogo,
+        heraclitus_compliance::current_watermark_of(&catalogo),
+    )
+    .segments
+        == 0
+    {
         return Ok(
             "nada selado para ancorar (sem segmentos selados); apenda mais eventos primeiro".into(),
         );
@@ -848,7 +1016,8 @@ pub fn anchor(
     };
     let verificado = tsa.validation_state()
         == heraclitus_compliance::TimestampValidationState::ExternalTokenVerified;
-    let r = anchor(&log, tsa.as_ref(), receipts_dir, None).map_err(|e| e.to_string())?;
+    let r =
+        anchor_manifest(&catalogo, tsa.as_ref(), receipts_dir, None).map_err(|e| e.to_string())?;
     let timestamp_note = if verificado && crl_dir.is_some() {
         "token externo VERIFICADO contra as âncoras instaladas; hora é a da autoridade · \
          revogação consultada por CRL"
@@ -888,13 +1057,18 @@ pub fn verify_receipts(
     use heraclitus_compliance::icp::IcpBrasilTimestampVerifier;
     use heraclitus_compliance::trust_store::TrustStore;
     use heraclitus_compliance::{
-        load_manifest, verify_receipt, verify_receipt_with_verifier, ReceiptVerification,
-        TimestampValidationState,
+        load_manifest, verify_receipt_on_manifest, verify_receipt_on_manifest_with_verifier,
+        ReceiptVerification, TimestampValidationState,
     };
-    let log = Log::open(log_dir, segmento(), FsyncPolicy::Always).map_err(|e| e.to_string())?;
     let receipts = load_manifest(receipts_dir).map_err(|e| e.to_string())?;
     if receipts.is_empty() {
-        return Ok("nenhum recibo encontrado (manifest.jsonl vazio ou ausente)".into());
+        // Erro e não sucesso: quem corre isto pediu uma conferência, e nenhuma
+        // foi feita. Com código 0, um script ou um perito liam aprovação.
+        return Err(format!(
+            "nenhum recibo em {} (manifest.jsonl vazio ou ausente): nada foi conferido. Indique \
+             a pasta com --receipts",
+            receipts_dir.display()
+        ));
     }
     // §11 — as âncoras vêm de uma pasta que o OPERADOR indica. Uma falha a
     // carregá-las é fatal e não silenciosa: continuar sem verificador daria um
@@ -943,16 +1117,13 @@ pub fn verify_receipts(
     // Forensic step 1: recompute every sealed-segment Merkle root from the
     // actual records (the M0 guarantee). This catches record-level tampering
     // that a stale footer root would otherwise hide.
-    // `log.verify()` devolve `Err` numa raiz Merkle divergente (adulteração de
-    // registos) — nesse caso os recibos não são confiáveis; falhar o processo.
-    let mut out = match log.verify() {
-        Ok(r) => format!(
-            "integridade do log: OK (segmentos {} · registos {} · merkle recalculado {})\n",
-            r.segments, r.records, r.merkle_ok
-        ),
+    // Falha numa raiz divergente (adulteração de registos) — nesse caso os
+    // recibos não são confiáveis; falhar o processo.
+    let (catalogo, mut out) = match catalogo_conferido(log_dir) {
+        Ok((catalogo, resumo)) => (catalogo, format!("integridade do log: OK ({resumo})\n")),
         Err(e) => {
             return Err(format!(
-                "*** INTEGRIDADE DO LOG FALHOU: {e} — o log foi adulterado; recibos não confiáveis. ***"
+                "*** INTEGRIDADE DO LOG NÃO CONFIRMADA: {e} — recibos não confiáveis. ***"
             ))
         }
     };
@@ -964,8 +1135,8 @@ pub fn verify_receipts(
     let mut revogacao_nao_consultada = 0usize;
     for r in &receipts {
         let resultado = match &verificador {
-            Some(v) => verify_receipt_with_verifier(&log, receipts_dir, r, v),
-            None => verify_receipt(&log, receipts_dir, r),
+            Some(v) => verify_receipt_on_manifest_with_verifier(&catalogo, receipts_dir, r, v),
+            None => verify_receipt_on_manifest(&catalogo, receipts_dir, r),
         };
         match resultado {
             Ok(ReceiptVerification::AuthorityVerified(v)) => {

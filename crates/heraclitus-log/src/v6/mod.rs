@@ -91,6 +91,7 @@
 //! 8. Uma geração publicada — de segmento ou de manifesto — nunca é
 //!    sobrescrita; muda-se de geração, não de bytes.
 
+pub mod auditoria;
 pub mod block;
 pub mod block_directory;
 pub mod canonical;
@@ -112,6 +113,7 @@ pub mod receipts;
 pub mod varint;
 pub mod verify;
 
+pub use auditoria::{auditar_raiz, AuditoriaDaRaiz};
 pub use canonical::{
     canonical_record_bytes, canonical_record_hash, CanonicalRecordHasherV1, CanonicalRecordV1,
     CANONICAL_CODEC_V1,
