@@ -97,6 +97,7 @@ pub mod block_directory;
 pub mod canonical;
 pub mod compress;
 pub mod doctor;
+pub mod duravel;
 pub mod engine;
 pub mod error;
 pub mod footer;

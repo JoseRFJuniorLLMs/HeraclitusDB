@@ -148,6 +148,48 @@ pub fn raiz_do_log(dir: &std::path::Path) -> Result<RaizDoLog, heraclitus_core::
     )))
 }
 
+/// `heraclitus recover-tail`: relata o dano no fim do log e, só com `aceitar`,
+/// continua sem ele.
+pub fn recuperar_cauda(
+    dir: &std::path::Path,
+    aceitar: bool,
+) -> Result<String, heraclitus_core::HeraclitusError> {
+    use heraclitus_log::v6::duravel;
+    let raiz = match raiz_do_log(dir)? {
+        RaizDoLog::V6(raiz) => raiz,
+        RaizDoLog::Legado(p) => {
+            return Err(heraclitus_core::HeraclitusError::Config(format!(
+                "{} é um log v1–v5; este comando só trata o HRKL v6",
+                p.display()
+            )))
+        }
+    };
+    let descrever = |d: &duravel::CaudaDanificada| {
+        format!(
+            "segmento {}: {}\nperdem-se os registos a partir do LSN {} ({} bytes a partir do offset {})",
+            d.segmento, d.motivo, d.primeiro_lsn_perdido, d.bytes, d.offset
+        )
+    };
+    if !aceitar {
+        return Ok(match duravel::analisar_cauda(&raiz)? {
+            None => "o fim do log não tem dano que impeça o arranque; nada a fazer".into(),
+            Some(d) => format!(
+                "{}\nNada foi alterado. Se houver cópia ou réplica, restaure-a. Para continuar \
+                 sem estes registos, repita com --accept-loss.",
+                descrever(&d)
+            ),
+        });
+    }
+    Ok(match duravel::abandonar_cauda(&raiz)? {
+        None => "o fim do log não tem dano que impeça o arranque; nada foi alterado".into(),
+        Some((d, copia)) => format!(
+            "{}\nOs bytes ficaram em {}. O servidor já pode arrancar.",
+            descrever(&d),
+            copia.display()
+        ),
+    })
+}
+
 fn tem_segmentos_legados(dir: &std::path::Path) -> std::io::Result<bool> {
     if !dir.is_dir() {
         return Ok(false);

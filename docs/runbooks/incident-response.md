@@ -119,3 +119,33 @@ Todo incidente termina com:
 - o que estava errado neste runbook.
 
 A última linha é a que o torna melhor da próxima vez.
+
+## O servidor não arranca depois de um corte de energia
+
+O log guarda, em `$DATA/log/durable.hrkd`, até onde o disco já confirmou a
+gravação. É isso que separa os dois casos:
+
+| no fim do log | o que o arranque faz |
+|---|---|
+| bytes estragados **depois** do ponto confirmado (gravação interrompida) | retira-os para `$DATA/log/quarentena/`, avisa no log do servidor e arranca |
+| bytes estragados ou em falta **antes** desse ponto | recusa arrancar: há registos confirmados em causa |
+
+No segundo caso, por esta ordem:
+
+1. Copie `$DATA` inteiro para outro sítio antes de mexer.
+2. Se há cópia de segurança ou réplica, restaure-a ([restore.md](restore.md)).
+3. Se não há, veja o que se perderia, sem alterar nada:
+
+   ```bash
+   heraclitus recover-tail $DATA
+   ```
+
+4. Para continuar sem esses registos (os bytes vão para a quarentena):
+
+   ```bash
+   heraclitus recover-tail $DATA --accept-loss      # ESCREVE
+   ```
+
+Perder registos já confirmados com `fsync = "always"` quer dizer que o disco, o
+controlador ou a máquina virtual disse que gravou e não gravou. Reveja a cache
+de escrita do armazenamento antes de voltar ao serviço.

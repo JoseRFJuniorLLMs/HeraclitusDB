@@ -329,6 +329,9 @@ fn cortar_depois_de_imagem_de_footer(record_count: u64) -> (tempfile::TempDir, P
     let f = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
     f.set_len((pos + imagem.len()) as u64).unwrap();
     drop(f);
+    // O 2.º `fsync` nunca voltou: a escrita foi cortada antes dele. Sem o limite
+    // confirmado decide só o conteúdo, que é o que estes testes cobrem.
+    std::fs::remove_file(dir.path().join(heraclitus_log::v6::duravel::FICHEIRO)).unwrap();
     (dir, a)
 }
 

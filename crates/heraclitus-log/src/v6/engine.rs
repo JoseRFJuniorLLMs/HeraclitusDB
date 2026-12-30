@@ -274,6 +274,8 @@ struct V6State {
     active: Option<ActiveSegment>,
     next_lsn: Lsn,
     last_sync: Instant,
+    /// Até onde um `fsync` já confirmou a cauda activa (ver `duravel`).
+    marcador: super::duravel::Marcador,
     dirty: bool,
     sync_error: Option<String>,
     /// Um seal CHEGOU a ser publicado no manifesto mas a criação do segmento
@@ -284,6 +286,28 @@ struct V6State {
     /// reconcile, commit): o directório e o manifesto podem divergir e só o
     /// arranque os reconcilia. Os appends recusam com este motivo.
     degradado: Option<String>,
+}
+
+impl V6State {
+    /// `fsync` da cauda activa e, só depois de ele voltar, o limite confirmado.
+    fn sincronizar(&mut self) -> V6Result<()> {
+        let active = self
+            .active
+            .as_mut()
+            .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
+        active.writer.sync()?;
+        self.marcador
+            .publicar(active.id, active.writer.bytes_written(), false);
+        Ok(())
+    }
+
+    /// Antes da primeira gravação de um segmento o limite já aponta para ele.
+    fn confirmar_segmento_novo(&mut self) {
+        if let Some(active) = &self.active {
+            self.marcador
+                .publicar(active.id, active.writer.bytes_written(), true);
+        }
+    }
 }
 
 struct ActiveSegment {
@@ -594,12 +618,20 @@ impl V6Log {
             )?,
         };
 
+        // Tudo o que sobreviveu ao arranque passa a confirmado: o que a cache de
+        // páginas ainda tivesse vai agora ao disco, e o limite com ele.
+        let mut active = active;
+        active.writer.sync()?;
+        let mut marcador = super::duravel::Marcador::abrir(&root)?;
+        marcador.publicar(active.id, active.writer.bytes_written(), true);
+
         let (tail_tx, _) = broadcast::channel(4096);
         let state = Arc::new(Mutex::new(V6State {
             manifest,
             active: Some(active),
             next_lsn,
             last_sync: Instant::now(),
+            marcador,
             dirty: false,
             sync_error: None,
             ativo_pendente: None,
@@ -630,8 +662,7 @@ impl V6Log {
                             state.dirty = false;
                         }
                         if state.dirty && (stopping || state.last_sync.elapsed() >= period) {
-                            let result = state.active.as_mut().ok_or_else(|| std::io::Error::other("V6 active segment unavailable"))
-                                .and_then(|active| active.writer.sync().map_err(std::io::Error::other));
+                            let result = state.sincronizar();
                             if let Err(error) = result {
                                 tracing::error!(%error, "V6 background fsync failed; writes disabled");
                                 state.sync_error = Some(error.to_string());
@@ -729,11 +760,7 @@ impl V6Log {
     pub fn flush(&self) -> Result<(), HeraclitusError> {
         let mut state = self.lock_state()?;
         self.repor_ativo(&mut state)?;
-        let active = state
-            .active
-            .as_mut()
-            .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
-        active.writer.sync()?;
+        state.sincronizar()?;
         state.last_sync = Instant::now();
         state.dirty = false;
         Ok(())
@@ -2838,7 +2865,7 @@ impl V6Log {
             }
             active.writer.append(lsn, episode.ts_hlc, &payload, &hash)?;
             if sync_now {
-                if let Err(err) = active.writer.sync() {
+                if let Err(err) = state.sincronizar() {
                     // Auditoria recursiva 2026-10-03, iteração 1: o `append`
                     // acima já avançou o writer (registo no ficheiro,
                     // `next_expected_lsn = lsn + 1`) mas `state.next_lsn` não
@@ -2913,6 +2940,7 @@ impl V6Log {
                 &self.hlc,
                 state.manifest.manifest_generation,
             )?);
+            state.confirmar_segmento_novo();
             return Ok(());
         }
 
@@ -3053,6 +3081,7 @@ impl V6Log {
             state.manifest.manifest_generation,
         )?);
         state.ativo_pendente = None;
+        state.confirmar_segmento_novo();
         Ok(())
     }
 

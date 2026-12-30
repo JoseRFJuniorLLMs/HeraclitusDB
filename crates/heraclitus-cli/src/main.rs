@@ -61,6 +61,19 @@ enum Cmd {
         #[arg(long)]
         collect_quarantined: bool,
     },
+    /// Show what the end of a damaged log would lose, and continue without it.
+    ///
+    /// For when the server refuses to start because the open segment is damaged
+    /// or shorter than what was confirmed on disk, and there is no backup or
+    /// replica to restore it from. Without `--accept-loss` it only reports.
+    RecoverTail {
+        /// Data directory or HRKL v6 log directory. The server must be stopped.
+        target: PathBuf,
+        /// Move the damaged bytes to `quarentena/` and cut the log there. Every
+        /// record from the reported LSN on is lost and its LSNs are reused.
+        #[arg(long)]
+        accept_loss: bool,
+    },
     /// Copy, check and restore a data directory. Refused while a server has it
     /// open. Encryption keys are never copied.
     Backup {
@@ -547,6 +560,10 @@ fn main() {
                 policy_oid.as_deref(),
             )
         }
+        Cmd::RecoverTail {
+            target,
+            accept_loss,
+        } => heraclitus_cli::recuperar_cauda(&target, accept_loss).map_err(|e| e.to_string()),
         Cmd::Backup { command } => match command {
             BackupCmd::Create { data_dir, to } => heraclitus_cli::backup::criar(&data_dir, &to),
             BackupCmd::Verify { backup } => heraclitus_cli::backup::conferir(&backup),

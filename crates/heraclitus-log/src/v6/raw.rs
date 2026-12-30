@@ -19,11 +19,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use heraclitus_core::Lsn;
 
 use super::canonical::CANONICAL_CODEC_V1;
+use super::duravel::Confirmado;
 use super::error::{corrupt, V6Result, HARD_MAX_RECORD_BYTES};
 use super::footer::{footer_flags, FooterV6, FOOTER_LEN, FOOTER_MAGIC};
 use super::header::{
@@ -1004,6 +1005,25 @@ fn validate_raw_footer(footer: &FooterV6, records: &[RawRecord]) -> V6Result<()>
     Ok(())
 }
 
+/// Quarentena seguida de corte em `at`.
+pub(super) fn cortar_cauda(path: &Path, scan: &RawScan, at: u64) -> V6Result<PathBuf> {
+    let raiz = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| corrupt("hrkl v6 raw recovery", "segment path has no log root"))?;
+    let bytes = std::fs::metadata(path)?.len().saturating_sub(at);
+    let copia = super::duravel::por_em_quarentena(raiz, path, scan.header.segment_id, at)?;
+    tracing::warn!(
+        segmento = scan.header.segment_id,
+        offset = at,
+        bytes,
+        copia = %copia.display(),
+        "o fim do log não estava confirmado no disco (queda a meio de uma gravação) e foi \
+         retirado; os bytes ficaram na quarentena"
+    );
+    Ok(copia)
+}
+
 /// Um ficheiro curto demais para conter sequer o header é um **toco de crash**,
 /// não um segmento.
 ///
@@ -1046,6 +1066,9 @@ pub fn is_crash_stub(path: &Path) -> V6Result<bool> {
 /// Pressupõe um segmento com header. Um toco de crash (ver [`is_crash_stub`])
 /// não é reparável — não há prefixo válido para preservar — e o chamador deve
 /// filtrá-lo antes, como o motor faz no arranque.
+///
+/// Os bytes cortados vão primeiro para a quarentena (ver [`super::duravel`]):
+/// não estavam confirmados, mas quem decide que não fazem falta é o operador.
 pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
     let scan = scan_raw_segment(path)?;
     if scan.footer.is_some() {
@@ -1057,21 +1080,25 @@ pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
     // Varredura limpa até ao EOF numa fronteira de registo: não há cauda nem
     // footer. Seja o que for que esteja em EOF-128, está dentro de um registo
     // com CRC válido.
-    let Some(at) = scan.torn_at else {
-        return Ok(None);
-    };
-    if let Some(motivo) = rasgo_corrompido(path, &scan)? {
+    let motivo = rasgo_corrompido(path, &scan)?;
+    if let Some(motivo) = motivo {
+        let onde = match scan.torn_at {
+            Some(at) => format!("refusing to truncate at offset {at}"),
+            None => "refusing to open the active segment".into(),
+        };
         return Err(corrupt(
             "hrkl v6 raw recovery",
             format!(
-                "refusing to truncate at offset {at}: {motivo}; the file is preserved, \
-                 restore the segment from a backup or a replica"
+                "{onde}: {motivo}; the file is preserved, restore the segment from a backup \
+                 or a replica, or run `heraclitus recover-tail` to see exactly what would be \
+                 lost by continuing without it"
             ),
         ));
     }
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(at)?;
-    file.sync_all()?;
+    let Some(at) = scan.torn_at else {
+        return Ok(None);
+    };
+    cortar_cauda(path, &scan, at)?;
     Ok(Some(at))
 }
 
@@ -1094,7 +1121,24 @@ pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
 /// Partilhado por [`repair_active_tail`] e pelo `verify` (auditoria recursiva
 /// 2026-10-03, iteração 1): o `verify` não pode chamar "cauda activa" àquilo que
 /// o arranque se recusa a truncar.
+///
+/// Com o limite confirmado de [`super::duravel`] a pergunta deixa de ser um
+/// palpite sobre os bytes: dano abaixo do limite é corrupção mesmo que pareça
+/// uma escrita cortada, e acima dele é cauda que nenhum `fsync` cobriu mesmo que
+/// pareça bit rot (páginas perdidas num corte de energia).
 pub(super) fn rasgo_corrompido(path: &Path, scan: &RawScan) -> V6Result<Option<String>> {
+    let confirmado = confirmado_de(path, scan.header.segment_id)?;
+    if let Confirmado::Ate(n) = confirmado {
+        // O tamanho lê-se agora, não na varredura: com o servidor a gravar, o
+        // limite pode ter avançado entretanto, e o ficheiro com ele.
+        let tamanho = std::fs::metadata(path)?.len();
+        if tamanho < n {
+            return Ok(Some(format!(
+                "the file has {tamanho} bytes but {n} were already confirmed on disk: \
+                 confirmed records are missing from the end"
+            )));
+        }
+    }
     let Some(at) = scan.torn_at else {
         return Ok(None);
     };
@@ -1123,12 +1167,34 @@ pub(super) fn rasgo_corrompido(path: &Path, scan: &RawScan) -> V6Result<Option<S
         registo_integro: &registo_integro,
         footer_declara: &footer_declara,
     };
-    Ok(
-        match crate::rasgo::classificar(&resto, esperado, &formato) {
-            crate::rasgo::Rasgo::Cauda => None,
-            crate::rasgo::Rasgo::Corrupcao(motivo) => Some(motivo),
-        },
-    )
+    let motivo = match crate::rasgo::classificar(&resto, esperado, &formato) {
+        crate::rasgo::Rasgo::Cauda => None,
+        crate::rasgo::Rasgo::Corrupcao(motivo) => Some(motivo),
+    };
+    Ok(match confirmado {
+        Confirmado::Ate(n) if at >= n => None,
+        // O registo está inteiro agora: a varredura apanhou-o a ser escrito.
+        Confirmado::Ate(_) if registo_integro(&resto) == Some(esperado) => None,
+        Confirmado::Ate(n) => Some(format!(
+            "{}; everything before offset {n} was already confirmed on disk",
+            motivo.unwrap_or_else(|| "the record there is cut short".into())
+        )),
+        // Base de uma versão anterior: não se sabe o que estava confirmado, e na
+        // dúvida não se corta. `recover-tail` deixa a decisão ao operador.
+        Confirmado::Desconhecido => motivo,
+    })
+}
+
+/// O limite confirmado que se aplica a `path`: só há um para a cauda activa do
+/// directório `<raiz>/segments`.
+fn confirmado_de(path: &Path, id: heraclitus_core::SegmentId) -> V6Result<Confirmado> {
+    let activa = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with(".active.hrkl"));
+    match path.parent().and_then(Path::parent) {
+        Some(raiz) if activa => super::duravel::confirmado(raiz, id),
+        _ => Ok(Confirmado::Desconhecido),
+    }
 }
 
 /// `true` se os últimos 128 bytes de `path` parecem um footer (válido, ou com
