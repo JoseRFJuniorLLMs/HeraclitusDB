@@ -1,0 +1,177 @@
+[
+ {
+  "ficheiro": "adulterados/texto-trocado.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 1: o LSN 0 não está no estado assinado"
+ },
+ {
+  "ficheiro": "adulterados/atributo-trocado.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 1"
+ },
+ {
+  "ficheiro": "adulterados/lsn-trocado.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 2: o LSN 3"
+ },
+ {
+  "ficheiro": "adulterados/lsn-fora-do-estado.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 2: o LSN 200"
+ },
+ {
+  "ficheiro": "adulterados/caminhos-trocados.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 1"
+ },
+ {
+  "ficheiro": "adulterados/no-a-mais.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 1"
+ },
+ {
+  "ficheiro": "adulterados/no-a-menos.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "registo 1"
+ },
+ {
+  "ficheiro": "adulterados/registo-repetido.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "duas vezes"
+ },
+ {
+  "ficheiro": "adulterados/sem-registos.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "nenhum registo"
+ },
+ {
+  "ficheiro": "adulterados/bytes-a-mais.json",
+  "chave": "chave.txt",
+  "saida": 2,
+  "diz": "bytes a mais"
+ },
+ {
+  "ficheiro": "adulterados/tamanho-do-estado-trocado.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "assinatura do estado não confere"
+ },
+ {
+  "ficheiro": "adulterados/raiz-trocada.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "assinatura do estado não confere"
+ },
+ {
+  "ficheiro": "adulterados/data-do-estado-trocada.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "assinatura do estado não confere"
+ },
+ {
+  "ficheiro": "adulterados/sem-assinatura.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "não está assinado"
+ },
+ {
+  "ficheiro": "adulterados/chave-de-outra-base.json",
+  "chave": "chave-cifrado.txt",
+  "saida": 1,
+  "diz": "não está assinado pela chave"
+ },
+ {
+  "ficheiro": "adulterados/formato-de-outra-versao.json",
+  "chave": "chave.txt",
+  "saida": 2,
+  "diz": "formato desconhecido"
+ },
+ {
+  "ficheiro": "adulterados/campo-a-mais.json",
+  "chave": "chave.txt",
+  "saida": 2,
+  "diz": "verified"
+ },
+ {
+  "ficheiro": "adulterados/cortado.json",
+  "chave": "chave.txt",
+  "saida": 2,
+  "diz": "pacote"
+ },
+ {
+  "ficheiro": "adulterados/conteudo-aberto-trocado.json",
+  "chave": "chave-cifrado.txt",
+  "saida": 1,
+  "diz": "não é o que foi gravado"
+ },
+ {
+  "ficheiro": "adulterados/sal-trocado.json",
+  "chave": "chave-cifrado.txt",
+  "saida": 1,
+  "diz": "não é o que foi gravado"
+ },
+ {
+  "ficheiro": "adulterados/abertura-num-registo-em-claro.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "não está cifrado"
+ },
+ {
+  "ficheiro": "adulterados/historico-reescrito.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "foi reescrito",
+  "estado_antigo": "estado-antigo.txt"
+ },
+ {
+  "ficheiro": "adulterados/continuidade-com-no-a-menos.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "foi reescrito",
+  "estado_antigo": "estado-antigo.txt"
+ },
+ {
+  "ficheiro": "adulterados/historico-encolhido.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "encolheu",
+  "estado_antigo": "estado-novo.txt"
+ },
+ {
+  "ficheiro": "adulterados/prova-de-outro-ponto.json",
+  "chave": "chave.txt",
+  "saida": 2,
+  "diz": "parte de 4",
+  "estado_antigo": "estado-antigo.txt"
+ },
+ {
+  "ficheiro": "adulterados/troca-sem-a-chave-antiga.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "não está assinado",
+  "estado_antigo": "estado-antigo.txt"
+ },
+ {
+  "ficheiro": "adulterados/troca-calada.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "não está assinado",
+  "estado_antigo": "estado-antigo.txt"
+ },
+ {
+  "ficheiro": "continuacao.json",
+  "chave": "chave.txt",
+  "saida": 1,
+  "diz": "assinatura do estado não confere",
+  "estado_antigo": "adulterados/estado-antigo-trocado.txt"
+ }
+]
