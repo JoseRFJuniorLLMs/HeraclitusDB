@@ -34,6 +34,7 @@ Data: 2026-12-30. Recomendamos a atualização a todos. Quem vem da versão 3 de
 
 - **Alcance por órgão, processo ou qualquer atributo** em cada credencial, e registro de quem foi
   barrado.
+- **Pseudônimos** para o titular dos dados, no cliente Python e na entrada de dados, no lugar do CPF.
 - **Limites por cliente** de conexões e pedidos.
 - **Cópia de segurança com o banco ligado**, completa ou incremental, em Linux e Windows.
 - **Vigia interno,** que relê o disco aos poucos e avisa quando um byte mudou.
@@ -51,8 +52,13 @@ Data: 2026-12-30. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - `peers` da replicação não funcionava no arquivo de configuração, só por variável de ambiente.
 - Consultas ficavam lentas depois de reiniciar uma base grande.
 - Arquivos temporários se acumulavam no disco.
+- Com vários servidores, um reenvio podia ser gravado duas vezes se o líder mudasse naquele instante.
+  Quem decide agora são todos os nós, ao aplicar.
+- Em Windows, um segmento podia não fechar se outro programa, como um antivírus, o estivesse lendo.
 - Duas limpezas de disco simultâneas podiam terminar em erro.
 - `connect(..., root_certificates=...)`, no cliente Python, ligava sem TLS se faltasse `tls=True`.
+- Bibliotecas de terceiros com avisos de segurança publicados foram atualizadas, entre elas a que lê
+  JSON. As exceções que restam estão explicadas na [política de segurança](../../SECURITY.md).
 - Mais de vinte falhas menores de conferência, de limites e de mensagens de erro.
 
 ## O que muda ao atualizar
@@ -70,7 +76,7 @@ O [guia de migração](MIGRACAO_v4.md) tem a lista completa. O essencial:
 
 ## O que não foi testado
 
-- O instalador do Windows passa pela CI em um Windows Server; não foi experimentado em outras edições.
+- O instalador do Windows é testado na CI, em um Windows Server; não foi experimentado em outras edições.
 - Kubernetes: o chart é validado e desenhado, mas não foi instalado em um cluster.
 - O painel foi testado por programa; a aparência não foi conferida em navegadores diferentes.
 - `production_mode`, com HSM e autoridade de carimbo reais, segue com

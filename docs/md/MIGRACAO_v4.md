@@ -69,6 +69,10 @@ compose e o chart publicam só o gRPC.
 **Chaves de idempotência.** Numa credencial com alcance, a chave é só dela: a mesma chave
 noutro alcance é outra.
 
+**Titulares.** O `agent_id` continua a ser a etiqueta da chave de cada titular, e legível no
+disco. Se lá põe CPF, passe a usar `heraclitusdb.pseudonym` ou `--pseudonym-key-file` no
+`heraclitus-intake`. O que já está gravado fica como está.
+
 **Tipos reservados.** `IntegrityAlert` e `PrivacyErasureReceipt` só o servidor os grava.
 
 **Uma chave de assinatura.** Fica em `<data_dir>/signing`. Quem a lê assina como a base:

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from heraclitusdb import NEW, Client, HeraclitusError
+from heraclitusdb import NEW, Client, HeraclitusError, pseudonym
 from heraclitusdb import client as client_module
 
 
@@ -159,3 +159,10 @@ def test_history_and_why_build_the_query(fake_transport):
     ]
     with pytest.raises(ValueError, match="aspas"):
         db.history('of" WITH PROOF')
+
+
+def test_pseudonym_is_the_one_the_intake_makes():
+    assert pseudonym("k" * 32 + "\n", "12345678901") == "t-7fa4e912e60765169c9bf9e30e66ffe6"
+    assert pseudonym("j" * 32, "12345678901") != pseudonym("k" * 32, "12345678901")
+    with pytest.raises(ValueError):
+        pseudonym("curto", "12345678901")

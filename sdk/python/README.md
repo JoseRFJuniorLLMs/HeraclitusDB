@@ -85,6 +85,7 @@ for ev in db.subscribe(from_lsn=db.head()):
 | `query_df(gql, *, as_of=None)` | idem → `pandas.DataFrame` |
 | `recall(text, k=10)` | recall semântico |
 | `subscribe(from_lsn=0)` | gerador de eventos (stream) |
+| `pseudonym(segredo, valor)` | pseudónimo para pôr em `agent_id`, que fica legível no disco, no lugar de um CPF |
 | `head()` | LSN da cabeça do log |
 | `verify()` / `stats()` | Admin (Merkle / estatísticas) |
 

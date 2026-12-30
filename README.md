@@ -191,8 +191,8 @@ Um registro é um evento: quem, que tipo, o conteúdo e os atributos.
 
 | Campo | |
 |---|---|
-| `agent_id` | quem fala: a pessoa, o sistema ou o titular dos dados. Cada um tem a sua chave de cifra |
-| `session_id` | o que agrupa eventos: um processo, um atendimento, uma conversa |
+| `agent_id` | quem fala: a pessoa, o sistema ou o titular dos dados. Cada um tem a sua chave de cifra. Fica legível no disco: para pessoas, use um [pseudônimo](#apagar-uma-pessoa-lgpd) |
+| `session_id` | o que agrupa eventos: um processo, um atendimento, uma conversa. Também fica legível |
 | `kind` | o tipo, à sua escolha: `Oficio`, `Despacho`, `Acesso` |
 | `content` | texto ou JSON; para bytes, `content_base64` |
 | `attrs` | atributos para procurar: `{"doc_id": "of-12", "orgao": "saude"}` |
@@ -469,12 +469,24 @@ um sistema com defeito não derrubar os outros.
 ### No disco
 
 Com `encryption_at_rest`, que o instalador liga, conteúdo e atributos ficam cifrados com
-ChaCha20-Poly1305 e uma chave por `agent_id`.
+ChaCha20-Poly1305 e uma chave por `agent_id`. Ficam legíveis a ordem, a hora,
+o `kind`, o `session_id` e o próprio `agent_id`: não ponha neles nada que identifique uma pessoa.
 
 ### Apagar uma pessoa (LGPD)
 
+O que se apaga é o que está sob um `agent_id`, a etiqueta da chave de cada titular. Ela **não** é
+cifrada e continua no disco depois do apagamento. Nunca ponha ali um CPF ou um nome: use um pseudônimo.
+
 ```python
-db.shred("cpf-ou-codigo-do-titular")    # credencial de administração
+segredo = open("pseudonimos.segredo").read()              # 32 ou mais caracteres; guarde com as chaves
+titular = heraclitusdb.pseudonym(segredo, "123.456.789-01")
+db.append("Cadastro", "dados da pessoa", agent_id=titular)
+```
+
+E para apagar, com a credencial de administração:
+
+```python
+db.shred(heraclitusdb.pseudonym(segredo, "123.456.789-01"))
 ```
 
 Destrói a chave daquele titular. O conteúdo dele deixa de ser legível para sempre, o histórico não é
@@ -482,7 +494,8 @@ reescrito, e todas as provas continuam conferindo. Uma cópia de segurança rest
 pessoa de volta, e o servidor avisa se alguém repuser uma chave antiga. O apagamento fica registrado
 e tem a sua própria prova.
 
-Só funciona com a cifra ligada desde a gravação, e com o titular em `agent_id`.
+Só funciona com a cifra ligada desde a gravação. O `heraclitus-intake` faz os mesmos pseudônimos com
+`--pseudonym-key-file`.
 
 ---
 

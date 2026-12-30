@@ -15,6 +15,7 @@ pub struct Porta {
     pub fila: Arc<Fila>,
     /// BLAKE3 do token que se exige a quem envia.
     pub token: Option<blake3::Hash>,
+    pub pseudonimos: Option<crate::envio::Pseudonimos>,
 }
 
 pub fn rotas(porta: Arc<Porta>) -> Router {
@@ -95,6 +96,12 @@ async fn receber(
         if let Err(m) = e.clone().pedido() {
             let m = format!("events[{i}]: {m}");
             return erro(StatusCode::BAD_REQUEST, "invalid_argument", m);
+        }
+    }
+    // Antes da fila: também ela fica em disco.
+    if let Some(p) = &p.pseudonimos {
+        for e in &mut eventos {
+            e.agent_id = p.de(&e.agent_id);
         }
     }
     let chaves: Vec<_> = eventos.iter().map(|e| e.idempotency_key.clone()).collect();

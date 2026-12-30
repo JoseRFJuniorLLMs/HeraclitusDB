@@ -18,6 +18,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 ulid = { workspace = true }
 # O protocolo do PostgreSQL e o TLS dele. Só este programa os leva: o servidor
 # continua sem saber que o PostgreSQL existe.

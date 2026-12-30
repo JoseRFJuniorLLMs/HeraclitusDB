@@ -95,6 +95,36 @@ pub struct Base {
     /// O nome no certificado, se não for o do endereço.
     #[arg(long)]
     pub tls_name: Option<String>,
+    /// Ficheiro com um segredo de 32 ou mais caracteres. O `agent_id` passa a ser um
+    /// pseudónimo feito com ele. É a etiqueta da chave de cada titular e fica legível
+    /// no disco: sem isto, nunca ponha lá um CPF. Guarde o segredo com as chaves.
+    #[arg(long)]
+    pub pseudonym_key_file: Option<PathBuf>,
+}
+
+/// Dá sempre o mesmo pseudónimo à mesma pessoa, e só quem tem o segredo o refaz.
+#[derive(Debug, Clone)]
+pub struct Pseudonimos(ring::hmac::Key);
+
+impl Pseudonimos {
+    pub fn novo(segredo: &str) -> Result<Self, String> {
+        let segredo = segredo.trim().as_bytes();
+        if segredo.len() < 32 {
+            return Err("o segredo dos pseudónimos tem de ter pelo menos 32 caracteres".into());
+        }
+        let algoritmo = ring::hmac::HMAC_SHA256;
+        Ok(Self(ring::hmac::Key::new(algoritmo, segredo)))
+    }
+
+    /// Os 128 primeiros bits do HMAC-SHA256: o mesmo que `heraclitusdb.pseudonym`.
+    pub fn de(&self, valor: &str) -> String {
+        let h = ring::hmac::sign(&self.0, valor.as_bytes());
+        let hex: String = h.as_ref()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("t-{hex}")
+    }
 }
 
 pub fn ler(p: &PathBuf) -> Result<String, String> {
@@ -102,6 +132,13 @@ pub fn ler(p: &PathBuf) -> Result<String, String> {
 }
 
 impl Base {
+    pub fn pseudonimos(&self) -> Result<Option<Pseudonimos>, String> {
+        self.pseudonym_key_file
+            .as_ref()
+            .map(|f| Pseudonimos::novo(&ler(f)?))
+            .transpose()
+    }
+
     async fn ligar(&self) -> Result<Client, String> {
         // Relido em cada ligação: trocar o token não obriga a reiniciar.
         let token = match &self.token_file {

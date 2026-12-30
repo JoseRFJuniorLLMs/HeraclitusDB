@@ -116,6 +116,7 @@ async fn correr(cmd: Cmd) -> Result<(), String> {
             let (fila, mut leitor) = fila::Fila::abrir(&queue, max_queue_mib << 20)?;
             let porta = Arc::new(http::Porta {
                 fila: fila.clone(),
+                pseudonimos: base.pseudonimos()?,
                 token: token.map(|t| blake3::hash(t.as_bytes())),
             });
             let escuta = tokio::net::TcpListener::bind(listen)
@@ -129,11 +130,12 @@ async fn correr(cmd: Cmd) -> Result<(), String> {
         }
         Cmd::Postgres {
             base,
-            mapa,
+            mut mapa,
             dsn_file,
             pg_ca,
             interval_ms,
         } => {
+            mapa.pseudonimos = base.pseudonimos()?;
             let dsn = match &dsn_file {
                 Some(f) => ler(f)?,
                 None => std::env::var("HERACLITUS_PG_DSN")

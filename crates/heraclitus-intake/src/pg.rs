@@ -78,6 +78,8 @@ pub struct Mapa {
     /// Coluna com a data em que deixa de valer.
     #[arg(long)]
     pub valid_to_column: Option<String>,
+    #[arg(skip)]
+    pub pseudonimos: Option<crate::envio::Pseudonimos>,
 }
 
 fn par(s: &str) -> Result<(String, String), String> {
@@ -161,6 +163,7 @@ impl Mapa {
         Evento {
             agent_id: da_coluna(&self.agent_column)
                 .filter(|a| !a.is_empty())
+                .map(|a| self.pseudonimos.as_ref().map_or(a.clone(), |p| p.de(&a)))
                 .unwrap_or_else(|| self.agent.clone()),
             kind: "TableChange".into(),
             idempotency_key: format!("pg:{}", l.uid),
@@ -468,6 +471,7 @@ mod tests {
             ],
             valid_from_column: Some("desde".into()),
             valid_to_column: Some("ate".into()),
+            pseudonimos: None,
         };
         let r = m.evento(linha(1, 2)).pedido().unwrap();
         assert_eq!(
@@ -477,6 +481,15 @@ mod tests {
         assert_eq!(r.attrs["doc_id"], "public.notas:7");
         assert_eq!(r.attrs["orgao"], "saude");
         assert!(!r.attrs.contains_key("x") && !r.attrs.contains_key("y"));
+        let com = Mapa {
+            pseudonimos: Some(crate::envio::Pseudonimos::novo(&"k".repeat(32)).unwrap()),
+            ..m.clone()
+        };
+        assert_ne!(com.evento(linha(1, 2)).agent_id, "42");
+        assert_eq!(
+            com.pseudonimos.as_ref().unwrap().de("12345678901"),
+            "t-7fa4e912e60765169c9bf9e30e66ffe6"
+        );
         // Nem um dígito a menos.
         assert_eq!(r.attrs["valor"], "12345678901234567890.12");
         let texto = String::from_utf8(r.content).unwrap();

@@ -18,6 +18,8 @@ Exemplo:
 """
 
 import datetime
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -461,6 +463,21 @@ class Client:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def pseudonym(secret, value):
+    """Um pseudónimo para usar em `agent_id` no lugar de um CPF ou de um nome.
+
+    O `agent_id` é a etiqueta da chave de cada titular: fica legível no disco,
+    mesmo com a cifra, e continua lá depois do apagamento. O mesmo segredo (32 ou
+    mais caracteres) e o mesmo valor dão sempre o mesmo pseudónimo; sem o segredo
+    não se volta atrás. Guarde-o com as chaves.
+    """
+    secret = secret.encode() if isinstance(secret, str) else bytes(secret)
+    if len(secret.strip()) < 32:
+        raise ValueError("o segredo tem de ter pelo menos 32 caracteres")
+    mac = hmac.new(secret.strip(), str(value).encode(), hashlib.sha256)
+    return "t-" + mac.hexdigest()[:32]
 
 
 def connect(addr="127.0.0.1:7474", **kw):

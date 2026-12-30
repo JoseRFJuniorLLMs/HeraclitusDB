@@ -119,11 +119,12 @@ def correr(base, trabalho):
     for bloco in blocos(README, "python"):
         if "subscribe" in bloco:
             continue
+        if "pseudonimos.segredo" in bloco:
+            (trabalho / "pseudonimos.segredo").write_text("s" * 40)
         if "shred" in bloco:
             espaco["db"] = heraclitusdb.connect(
                 "127.0.0.1:7474", token=(trabalho / "admin.token").read_text()
             )
-            bloco = bloco.replace("cpf-ou-codigo-do-titular", "chefia")
         try:
             exec(compile(bloco, "README.md", "exec"), espaco)  # noqa: S102
             conferir(True, "python: " + bloco.strip().splitlines()[0][:70])
