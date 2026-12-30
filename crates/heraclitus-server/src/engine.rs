@@ -1036,9 +1036,12 @@ impl Engine {
     /// Meta-auditoria: regista a execução de uma query como EVENTO no log
     /// (best-effort — auditar nunca pode falhar a query auditada). O texto é
     /// truncado para não inchar o log com queries gigantes.
-    pub fn audit_query(&self, gql: &str, ok: bool, principal: &str) {
+    ///
+    /// Com erro, o acesso não ficou registado: quem lê deve recusar a resposta
+    /// (ver [`Self::leitura_auditada`]). Com a auditoria desligada é `Ok`.
+    pub fn audit_query(&self, gql: &str, ok: bool, principal: &str) -> Result<(), HeraclitusError> {
         if !self.audit_queries {
-            return;
+            return Ok(());
         }
         let mut text: String = gql.chars().take(500).collect();
         if gql.len() > text.len() {
@@ -1055,7 +1058,23 @@ impl Engine {
             .insert("ok".into(), if ok { "true".into() } else { "false".into() });
         // `append_internal`: os kinds de auditoria são reservados no `append`
         // externo (auditoria recursiva 2026-10-03, iteração 2).
-        let _ = self.append_internal(e);
+        self.append_internal(e).map(|_| ()).map_err(|erro| {
+            tracing::error!(principal, %erro, "acesso não registado na auditoria");
+            HeraclitusError::Config(format!(
+                "a auditoria de consultas está ligada e este acesso não pôde ser registado: {erro}"
+            ))
+        })
+    }
+
+    /// Regista a leitura e só devolve o resultado se o registo ficou no log.
+    pub fn leitura_auditada<T>(
+        &self,
+        texto: &str,
+        principal: &str,
+        resultado: Result<T, HeraclitusError>,
+    ) -> Result<T, HeraclitusError> {
+        self.audit_query(texto, resultado.is_ok(), principal)?;
+        resultado
     }
 
     /// Registra toda tentativa de operação administrativa, inclusive falhas (auditoria C3/B2).
@@ -4782,9 +4801,13 @@ mod tests {
         };
         let engine = Engine::open(&cfg).unwrap();
         for _ in 0..5 {
-            engine.audit_query("REST GET /titular/maria-x", true, "auditora");
+            engine
+                .audit_query("REST GET /titular/maria-x", true, "auditora")
+                .unwrap();
         }
-        engine.audit_query("REST GET /titular/maria-x", true, "intruso");
+        engine
+            .audit_query("REST GET /titular/maria-x", true, "intruso")
+            .unwrap();
 
         let r = engine.titular_acessos("maria-x", 3);
         let lista = r["acessos"].as_array().unwrap();

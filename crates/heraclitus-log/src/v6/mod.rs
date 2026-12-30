@@ -159,7 +159,7 @@ pub use receipts::{
 };
 pub use verify::{
     inspect, prove_lsn, verify_packed_reader, verify_segment, IntegrityLevel, LsnProof,
-    VerifyReport,
+    SegmentoProvavel, VerifyReport,
 };
 
 /// CRC-32C partilhado com o resto do crate — a mesma via acelerada por

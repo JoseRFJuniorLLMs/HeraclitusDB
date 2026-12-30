@@ -460,15 +460,22 @@ fn aplicar_meta_auditoria(routes: Router, engine: Arc<Engine>) -> Router {
                 let ok = resposta.status().is_success();
                 // Append bloqueante (fsync em Always): fora do reactor, e
                 // aguardado para o registo existir antes de a resposta sair.
-                let _ = tokio::task::spawn_blocking(move || {
+                let auditada = tokio::task::spawn_blocking(move || {
                     if admin {
                         engine.audit_admin(&texto, ok, &principal);
+                        Ok(())
                     } else {
-                        engine.audit_query(&texto, ok, &principal);
+                        engine
+                            .audit_query(&texto, ok, &principal)
+                            .map_err(|e| e.to_string())
                     }
                 })
-                .await;
-                resposta
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                match auditada {
+                    Ok(()) => resposta,
+                    Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+                }
             });
             match tarefa.await {
                 Ok(resposta) => resposta,
@@ -1707,7 +1714,13 @@ async fn sql(
     let ok = resultado.is_ok();
     let auditor = engine.clone();
     let quem = principal.name.clone();
-    let _ = tokio::task::spawn_blocking(move || auditor.audit_query(&texto, ok, &quem)).await;
+    let auditada = tokio::task::spawn_blocking(move || auditor.audit_query(&texto, ok, &quem))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| e.to_string()));
+    if let Err(e) = auditada {
+        return (StatusCode::SERVICE_UNAVAILABLE, e).into_response();
+    }
     match resultado {
         Ok(rows) => Json(serde_json::Value::Array(rows)).into_response(),
         Err((code, msg)) => (code, msg).into_response(),

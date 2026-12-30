@@ -26,7 +26,7 @@ use crate::evidence::AgentEvidenceV1;
 use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_log::v6::error::HARD_MAX_BLOCK_BYTES;
 use heraclitus_log::v6::merkle::ProofStep;
-use heraclitus_log::v6::{prove_lsn, InclusionProof, LsnProof};
+use heraclitus_log::v6::{InclusionProof, LsnProof, SegmentoProvavel};
 use heraclitus_log::{AnyLog, EVIDENCE_COMMITMENT_ATTR, EVIDENCE_SALT_ATTR};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -318,12 +318,21 @@ pub trait EvidenceLog: Send + Sync {
     fn flush(&self) -> Result<(), HeraclitusError>;
     /// Prova de armazenamento para um LSN, quando o segmento já está selado.
     fn prove(&self, lsn: Lsn) -> Result<ProofAvailability, HeraclitusError>;
+    /// As provas de vários LSN, pela mesma ordem. Um armazenamento que leia o
+    /// segmento inteiro para provar um registo deve lê-lo uma vez só aqui.
+    fn prove_many(&self, lsns: &[Lsn]) -> Result<Vec<ProofAvailability>, HeraclitusError> {
+        lsns.iter().map(|lsn| self.prove(*lsn)).collect()
+    }
 }
 
 /// Implementação sobre o log do banco ([`AnyLog`]).
 pub struct AnyLogEvidenceStore {
     log: Arc<AnyLog>,
 }
+
+/// O último segmento lido; vale só durante uma chamada, para uma prova pedida
+/// depois voltar a ler o que está em disco.
+type Lido = Option<(std::path::PathBuf, SegmentoProvavel)>;
 
 impl AnyLogEvidenceStore {
     pub fn new(log: Arc<AnyLog>) -> Self {
@@ -332,6 +341,87 @@ impl AnyLogEvidenceStore {
 
     pub fn log(&self) -> &Arc<AnyLog> {
         &self.log
+    }
+
+    fn provar(&self, lsn: Lsn, lido: &mut Lido) -> Result<ProofAvailability, HeraclitusError> {
+        let Some(v6) = self.log.v6_arc() else {
+            // O formato legado não tem `prove_lsn`. Dizê-lo é melhor do que
+            // inventar uma prova: o produto promete verificação, e uma
+            // verificação que não existe tem de aparecer como não existindo.
+            return Ok(ProofAvailability::NotFound);
+        };
+        let manifest = v6.manifest();
+        let Some(desc) = manifest
+            .segments_v2
+            .iter()
+            .find(|s| s.first_lsn <= lsn && lsn <= s.last_lsn && s.record_count > 0)
+        else {
+            // Não está em segmento selado nenhum: ou não existe, ou ainda está
+            // no activo. Distinguir os dois exige ler o log.
+            return Ok(match self.log.read(lsn)? {
+                Some(_) => ProofAvailability::PendingSeal,
+                None => ProofAvailability::NotFound,
+            });
+        };
+        let Some(gen) = desc.active() else {
+            return Ok(ProofAvailability::NotFound);
+        };
+        // `location` é relativa à raiz do log, e o manifesto é dados em disco —
+        // dados que um atacante com acesso ao ficheiro poderia ter escrito. A
+        // mesma validação que o motor faz em `resolve_location` tem de ser
+        // feita aqui: um caminho absoluto ou com `..` é corrupção, não um
+        // caminho a seguir.
+        let path =
+            safe_join(v6.dir(), &gen.location).ok_or_else(|| HeraclitusError::Corruption {
+                context: "agent evidence proof".into(),
+                detail: format!(
+                    "localização de geração insegura no manifesto: {}",
+                    gen.location
+                ),
+            })?;
+        if lido.as_ref().is_none_or(|(p, _)| *p != path) {
+            // Solta o anterior antes de ler o seguinte.
+            *lido = None;
+        }
+        let (_, segmento) = match lido {
+            Some(l) => l,
+            None => lido.insert((
+                path.clone(),
+                SegmentoProvavel::abrir(
+                    &path,
+                    HARD_MAX_BLOCK_BYTES,
+                    &heraclitus_log::canonical_hash_storage_payload_v6,
+                )?,
+            )),
+        };
+        let Some(proof) = segmento.provar(lsn)? else {
+            return Ok(ProofAvailability::NotFound);
+        };
+        let registo = self.log.read(lsn)?;
+        let evidence_hash = registo
+            .as_ref()
+            .and_then(|(_, ep)| episode_to_evidence(ep))
+            .map(|e| hex32(&canonical_evidence_hash(&e)))
+            .unwrap_or_default();
+        let mut p = render_proof(
+            &proof,
+            desc.segment_id,
+            gen.generation,
+            evidence_hash,
+            proof.verify(),
+        );
+        // O sal só é preciso, e só viaja, quando o registo gravado é ilegível.
+        let cifrado = heraclitus_log::decode_episode_payload(
+            heraclitus_log::format::FORMAT_VERSION,
+            &proof.payload,
+        )?
+        .attrs
+        .contains_key(heraclitus_log::ENCRYPTED_FIELDS_ATTR);
+        if cifrado {
+            p.commitment_salt =
+                registo.and_then(|(_, ep)| ep.attrs.get(EVIDENCE_SALT_ATTR).cloned());
+        }
+        Ok(ProofAvailability::Available(Box::new(p)))
     }
 }
 
@@ -372,74 +462,14 @@ impl EvidenceLog for AnyLogEvidenceStore {
     }
 
     fn prove(&self, lsn: Lsn) -> Result<ProofAvailability, HeraclitusError> {
-        let Some(v6) = self.log.v6_arc() else {
-            // O formato legado não tem `prove_lsn`. Dizê-lo é melhor do que
-            // inventar uma prova: o produto promete verificação, e uma
-            // verificação que não existe tem de aparecer como não existindo.
-            return Ok(ProofAvailability::NotFound);
-        };
-        let manifest = v6.manifest();
-        let Some(desc) = manifest
-            .segments_v2
-            .iter()
-            .find(|s| s.first_lsn <= lsn && lsn <= s.last_lsn && s.record_count > 0)
-        else {
-            // Não está em segmento selado nenhum: ou não existe, ou ainda está
-            // no activo. Distinguir os dois exige ler o log.
-            return Ok(match self.log.read(lsn)? {
-                Some(_) => ProofAvailability::PendingSeal,
-                None => ProofAvailability::NotFound,
-            });
-        };
-        let Some(gen) = desc.active() else {
-            return Ok(ProofAvailability::NotFound);
-        };
-        // `location` é relativa à raiz do log, e o manifesto é dados em disco —
-        // dados que um atacante com acesso ao ficheiro poderia ter escrito. A
-        // mesma validação que o motor faz em `resolve_location` tem de ser
-        // feita aqui: um caminho absoluto ou com `..` é corrupção, não um
-        // caminho a seguir.
-        let path =
-            safe_join(v6.dir(), &gen.location).ok_or_else(|| HeraclitusError::Corruption {
-                context: "agent evidence proof".into(),
-                detail: format!(
-                    "localização de geração insegura no manifesto: {}",
-                    gen.location
-                ),
-            })?;
-        let Some(proof) = prove_lsn(
-            &path,
-            lsn,
-            HARD_MAX_BLOCK_BYTES,
-            &heraclitus_log::canonical_hash_storage_payload_v6,
-        )?
-        else {
-            return Ok(ProofAvailability::NotFound);
-        };
-        let lido = self.log.read(lsn)?;
-        let evidence_hash = lido
-            .as_ref()
-            .and_then(|(_, ep)| episode_to_evidence(ep))
-            .map(|e| hex32(&canonical_evidence_hash(&e)))
-            .unwrap_or_default();
-        let mut p = render_proof(
-            &proof,
-            desc.segment_id,
-            gen.generation,
-            evidence_hash,
-            proof.verify(),
-        );
-        // O sal só é preciso, e só viaja, quando o registo gravado é ilegível.
-        let cifrado = heraclitus_log::decode_episode_payload(
-            heraclitus_log::format::FORMAT_VERSION,
-            &proof.payload,
-        )?
-        .attrs
-        .contains_key(heraclitus_log::ENCRYPTED_FIELDS_ATTR);
-        if cifrado {
-            p.commitment_salt = lido.and_then(|(_, ep)| ep.attrs.get(EVIDENCE_SALT_ATTR).cloned());
-        }
-        Ok(ProofAvailability::Available(Box::new(p)))
+        self.provar(lsn, &mut None)
+    }
+
+    fn prove_many(&self, lsns: &[Lsn]) -> Result<Vec<ProofAvailability>, HeraclitusError> {
+        let mut lido = None;
+        lsns.iter()
+            .map(|lsn| self.provar(*lsn, &mut lido))
+            .collect()
     }
 }
 

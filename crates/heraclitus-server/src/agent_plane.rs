@@ -238,6 +238,10 @@ impl EvidenceLog for EngineEvidenceStore {
     fn prove(&self, lsn: Lsn) -> Result<ProofAvailability, HeraclitusError> {
         self.direct.prove(lsn)
     }
+
+    fn prove_many(&self, lsns: &[Lsn]) -> Result<Vec<ProofAvailability>, HeraclitusError> {
+        self.direct.prove_many(lsns)
+    }
 }
 
 /// Constrói o runtime que serve o porto da consola.

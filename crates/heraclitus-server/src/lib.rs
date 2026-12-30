@@ -386,6 +386,8 @@ async fn serve_inner(
     }
     let autenticador_rest = authenticator.clone();
     let autenticador_grpc = authenticator.clone();
+    #[cfg(feature = "analytics")]
+    let autenticador_flight = authenticator.clone();
     let auth = move |req| authenticator.authenticate(req);
     // O cliente (heraclitus-client/src/lib.rs:102) e o transporte do raft
     // (heraclitus-raft/src/grpc.rs:145) assumem 256 MiB nos dois sentidos, mas
@@ -1068,9 +1070,11 @@ async fn serve_inner(
             )));
         }
         let audit_engine = engine.clone();
-        let guard = flight_grpc::FlightGuard::from_config(&config)?.with_audit(Arc::new(
+        let guard = flight_grpc::FlightGuard::new(autenticador_flight).with_audit(Arc::new(
             move |principal: &str, ticket: &str, ok: bool| {
-                audit_engine.audit_query(ticket, ok, principal)
+                audit_engine
+                    .audit_query(ticket, ok, principal)
+                    .map_err(|e| e.to_string())
             },
         ));
         match flight_grpc::serve_flight(engine.log.clone(), &addr, guard).await {

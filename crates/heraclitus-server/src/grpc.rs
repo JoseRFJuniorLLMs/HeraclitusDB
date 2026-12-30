@@ -328,16 +328,20 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // replicação está ativa. Corre o bloco inteiro em `spawn_blocking` para
         // não estagnar o reactor (mesmo motivo do `append`).
         let engine = self.engine.clone();
-        let result = tokio::task::spawn_blocking(move || {
+        let v = tokio::task::spawn_blocking(move || {
             let result = heraclitus_query::execute(&gql, engine.as_ref());
             // Meta-auditoria (quando ligada por config): a execução — com sucesso
             // OU falha — vira um evento AuditQuery no log, antes de responder.
-            engine.audit_query(&gql, result.is_ok(), &principal.name);
-            result
+            // Uma leitura que não ficou registada não se entrega. Uma escrita já
+            // está no log com o seu autor, e recusá-la aqui só a faria repetir.
+            let auditada = engine.audit_query(&gql, result.is_ok(), &principal.name);
+            if required == AccessRole::Reader {
+                auditada.map_err(|e| Status::unavailable(e.to_string()))?;
+            }
+            result.map_err(|e| Status::invalid_argument(e.to_string()))
         })
         .await
-        .map_err(internal)?;
-        let v = result.map_err(|e| Status::invalid_argument(e.to_string()))?;
+        .map_err(internal)??;
         Ok(Response::new(pb::QueryResponse {
             json: v.to_string(),
         }))
@@ -359,12 +363,11 @@ impl pb::heraclitus_server::Heraclitus for Service {
             // pelo Query (GQL), o Flight e o REST ficam auditados — e o
             // `production_mode` exige `audit_queries`. O texto vai no registo
             // para o relatório LGPD art. 18 (`titular_acessos`) o encontrar.
-            engine.audit_query(
+            engine.leitura_auditada(
                 &format!("gRPC Recall k={k} {}", r.text),
-                result.is_ok(),
                 &principal.name,
-            );
-            result
+                result,
+            )
         })
         .await
         .map_err(internal)?
@@ -395,7 +398,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
             audit_engine.audit_query(&format!("gRPC Subscribe from_lsn={from}"), true, &quem)
         })
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .map_err(|e| Status::unavailable(e.to_string()))?;
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let mut live = engine.log.tail_subscribe();
         let autenticador = self.autenticador.clone();

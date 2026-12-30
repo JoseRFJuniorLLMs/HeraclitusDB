@@ -165,6 +165,7 @@ async fn flight_exige_o_bearer_do_grpc_quando_ha_credenciais() {
                 .lock()
                 .unwrap()
                 .push((principal.to_owned(), ticket.to_owned(), ok));
+            Ok(())
         },
     ));
     let (addr, handle) = serve_flight(log, "127.0.0.1:0", guard).await.unwrap();

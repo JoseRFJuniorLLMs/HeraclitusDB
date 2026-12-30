@@ -229,8 +229,9 @@ pub fn build_bundle(
     let mut proofs: BTreeMap<String, StorageProof> = BTreeMap::new();
     let mut roots: BTreeMap<u64, BundleRootV1> = BTreeMap::new();
     let mut pending_seal = 0u64;
-    for row in &rows {
-        match log.prove(row.lsn)? {
+    let lsns: Vec<_> = rows.iter().map(|r| r.lsn).collect();
+    for (row, prova) in rows.iter().zip(log.prove_many(&lsns)?) {
+        match prova {
             ProofAvailability::Available(p) => {
                 roots.entry(p.segment_id).or_insert_with(|| BundleRootV1 {
                     segment_id: p.segment_id,

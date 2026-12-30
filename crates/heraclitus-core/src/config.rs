@@ -1492,6 +1492,17 @@ impl HeraclitusConfig {
                         .into(),
                 ));
             }
+            // O diário e os snapshots do consenso guardam os registos em claro, e
+            // destruir a chave de um titular só tem efeito no nó que recebe o
+            // pedido. Aceitar as duas coisas juntas prometia o que não se cumpre.
+            if self.encryption_at_rest {
+                return Err(invalid(
+                    "replicação e cifra em repouso ainda não funcionam juntas: o diário do \
+                     consenso guarda os registos em claro. Desligue uma das duas, ou cifre o \
+                     disco por fora do banco e mantenha encryption_at_rest = false"
+                        .into(),
+                ));
+            }
             let tls_parts = usize::from(rep.tls_cert_path.is_some())
                 + usize::from(rep.tls_key_path.is_some())
                 + usize::from(rep.tls_ca_path.is_some());
