@@ -466,6 +466,11 @@ pub struct LoadedManifest {
     pub recovered_by_scan: bool,
 }
 
+/// Gerações do manifesto que ficam em disco: a corrente e as anteriores que
+/// servem de recuperação se a corrente se perder.
+pub const MANIFESTOS_MANTIDOS: usize = 32;
+const PODA_A_CADA: u64 = 16;
+
 /// O directório de manifestos, com o protocolo de commit de §75.
 pub struct ManifestStore {
     dir: PathBuf,
@@ -641,6 +646,22 @@ impl ManifestStore {
     /// anterior, que continua completa.
     pub fn commit(&self, manifest: &mut DatabaseManifest) -> V6Result<LoadedManifest> {
         let resultado = self.commit_na_proxima_geracao(manifest);
+        let primeiro_do_processo = self
+            .proxima
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        if let Ok(novo) = &resultado {
+            // Cada geração lista todos os segmentos: guardá-las todas faz o disco
+            // crescer com o quadrado do número de segmentos (com um selo por
+            // hora, vários GB por ano). O varrimento é espaçado para não listar o
+            // directório a cada selo. Falhar aqui não desfaz um commit feito.
+            if primeiro_do_processo || novo.generation % PODA_A_CADA == 0 {
+                if let Err(erro) = self.prune_old_manifests(MANIFESTOS_MANTIDOS) {
+                    tracing::warn!(%erro, "não foi possível apagar manifestos substituídos");
+                }
+            }
+        }
         *self.proxima.lock().unwrap_or_else(|e| e.into_inner()) = match &resultado {
             Ok(carregado) => Some(carregado.generation + 1),
             Err(_) => None,
@@ -1455,6 +1476,28 @@ mod tests {
         assert_eq!(l.generation, 1, "cai para a geração anterior, íntegra");
         assert!(l.recovered_by_scan);
         assert_eq!(l.manifest.cumulative_watermark, 3_000);
+    }
+
+    #[test]
+    fn os_commits_nao_acumulam_manifestos_sem_limite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ManifestStore::open(dir.path()).unwrap();
+        let mut m = manifesto();
+        for _ in 0..200 {
+            store.commit(&mut m).unwrap();
+        }
+        let n = store.generations().unwrap().len();
+        assert!(n <= MANIFESTOS_MANTIDOS + PODA_A_CADA as usize, "{n}");
+        assert_eq!(store.load().unwrap().unwrap().generation, 200);
+        // Uma base antiga com centenas deles fica limpa no primeiro commit.
+        drop(store);
+        for g in 1..100 {
+            std::fs::write(dir.path().join(format!("manifest-{g:010}.hrkm")), b"x").unwrap();
+        }
+        let store = ManifestStore::open(dir.path()).unwrap();
+        store.commit(&mut m).unwrap();
+        assert_eq!(store.generations().unwrap().len(), MANIFESTOS_MANTIDOS);
+        assert_eq!(store.load().unwrap().unwrap().generation, 201);
     }
 
     #[test]
