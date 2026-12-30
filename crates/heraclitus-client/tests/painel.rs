@@ -17,10 +17,12 @@ async fn pedir(addr: &str, caminho: &str) -> (u16, String) {
 async fn so_abre_quando_ligado_e_a_pagina_nao_traz_dados() {
     let tmp = tempfile::tempdir().unwrap();
     for ligado in [false, true] {
-        let mut c = heraclitus_core::HeraclitusConfig::default();
-        c.panel = ligado;
-        c.default_utc_offset = "-03:00".into();
-        c.auth_token = Some("segredo-de-teste-com-tamanho-que-chegue".into());
+        let c = heraclitus_core::HeraclitusConfig {
+            panel: ligado,
+            default_utc_offset: "-03:00".into(),
+            auth_token: Some("segredo-de-teste-com-tamanho-que-chegue".into()),
+            ..Default::default()
+        };
         let s = Servidor::em(tmp.path(), c).await;
         for f in ["/painel", "/painel/painel.css", "/painel/painel.js"] {
             let (codigo, r) = pedir(&s.rest, f).await;
