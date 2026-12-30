@@ -25,6 +25,7 @@ mod rasgo; // auditoria 2026-10-16, B1/B5: a regra única de cauda rasgada
 pub mod skip_scan; // SPEC-010: segment-level skip-I/O scan wired on zone maps
 pub mod store; // SPEC-0050: fachada explícita e neutra entre HRKL legado/v6
 pub mod subscribe; // SPEC-022: StreamSubscriber ligado ao tail do log
+pub mod trava; // exclusão entre processos sobre o directório do log
 pub mod v6; // SPEC-0050: HRKL v6 — canónico, PACKED, sidecars e lakehouse
 pub mod vm_bridge;
 pub mod zone_map; // SPEC-010: per-segment min/max skip-I/O primitive
@@ -946,6 +947,8 @@ pub struct Log {
     /// (auditoria 2026-09-05, A56). O custo é um `fetch_add` relaxado ao lado
     /// de dois preads + CRC-32C + desserialização + decifra: invisível.
     leituras: AtomicU64,
+    /// Posse exclusiva do directório entre processos (ver [`trava`]).
+    _trava: Arc<trava::TravaDoLog>,
 }
 
 /// Leitura posicional: não move o cursor do ficheiro, portanto aceita `&File` e
@@ -1038,6 +1041,7 @@ impl Log {
             reject_v6_root(&dir)?;
         }
         std::fs::create_dir_all(&dir)?;
+        let trava = Arc::new(trava::TravaDoLog::adquirir(&dir)?);
 
         check_and_recover_truncate_intent(&dir)?;
 
@@ -1337,7 +1341,11 @@ impl Log {
         #[cfg(test)]
         let worker_synced_batches = synced_batches.clone();
 
+        // O worker é quem escreve e não é aguardado no drop: a trava só pode cair
+        // quando também ele tiver terminado.
+        let trava_do_worker = trava.clone();
         std::thread::spawn(move || {
+            let _trava = trava_do_worker;
             let _drop_guard = WorkerDropGuard {
                 poisoned: worker_poisoned.clone(),
             };
@@ -1763,6 +1771,7 @@ impl Log {
             stamp_lock: std::sync::Mutex::new(()),
             fds: std::sync::Mutex::new(std::collections::HashMap::new()),
             leituras: AtomicU64::new(0),
+            _trava: trava,
         };
         initialize_legacy_policy_from_log(keystore.as_deref(), log.head(), |from, to| {
             log.scan(from, to)

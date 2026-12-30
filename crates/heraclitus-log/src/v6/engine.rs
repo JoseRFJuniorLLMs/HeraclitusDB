@@ -167,6 +167,10 @@ pub struct V6Log {
     metrics: V6Metrics,
     /// SPEC-0050 §92 — leitores pinados que o GC tem de respeitar.
     pins: super::gc::PinRegistry,
+    /// Posse exclusiva do directório entre processos. É o último campo de
+    /// propósito: os campos caem por ordem de declaração, e a trava só pode
+    /// cair depois de fechado tudo o que escreve.
+    _trava: crate::trava::TravaDoLog,
 }
 
 #[derive(Default)]
@@ -411,6 +415,8 @@ impl V6Log {
         let root = root.into();
         std::fs::create_dir_all(&root)?;
         reject_legacy_root(&root)?;
+        // Antes de qualquer recuperação: tudo abaixo renomeia, trunca ou apaga.
+        let trava = crate::trava::TravaDoLog::adquirir(&root)?;
         let segments_dir = root.join(SEGMENTS_DIR);
         std::fs::create_dir_all(&segments_dir)?;
         let manifest_store = ManifestStore::open(root.join(MANIFESTS_DIR))?;
@@ -659,6 +665,7 @@ impl V6Log {
             tail_tx,
             metrics: V6Metrics::default(),
             pins: super::gc::PinRegistry::new(),
+            _trava: trava,
         };
         crate::initialize_legacy_policy_from_log(keystore.as_deref(), log.head(), |from, to| {
             log.scan(from, to)
