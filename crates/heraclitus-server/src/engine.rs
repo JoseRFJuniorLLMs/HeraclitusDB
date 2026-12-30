@@ -981,7 +981,7 @@ impl Engine {
             .attr
             .read()
             .unwrap()
-            .lookup("kind", ERASURE_KIND)
+            .lookup("_kind", ERASURE_KIND)
             .to_vec();
         let mut voltaram = 0;
         for lsn in recibos {
