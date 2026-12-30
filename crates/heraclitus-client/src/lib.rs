@@ -180,6 +180,35 @@ impl Client {
         })
     }
 
+    /// Liga como o ligaria um programa de linha de comando: com a CA, o nome no
+    /// certificado e o token que lhe derem, e um erro que se pode mostrar.
+    pub async fn open(
+        server: &str,
+        ca_pem: Option<Vec<u8>>,
+        tls_name: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Self, String> {
+        const PRAZO: Duration = Duration::from_secs(10);
+        let c = match ca_pem {
+            Some(ca) => {
+                let sem = server.trim_start_matches("https://").trim_end_matches('/');
+                let host = sem.rsplit_once(':').map_or(sem, |(h, _)| h);
+                let nome = tls_name.unwrap_or(host).to_string();
+                Self::connect_tls(server, ca, nome, None, PRAZO).await
+            }
+            None => Self::connect_with(server, PRAZO).await,
+        }
+        .map_err(|e| {
+            let causa = std::error::Error::source(&e).map(|c| format!(": {c}"));
+            format!("{e}{}", causa.unwrap_or_default())
+        })?
+        .with_request_timeout(PRAZO * 3);
+        match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => c.with_bearer_token(t).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
+    }
+
     /// Aplica `Authorization: Bearer ...` em todas as RPCs, inclusive streams.
     pub fn with_bearer_token(mut self, token: &str) -> Result<Self, InvalidMetadataValue> {
         self.authorization = Some(format!("Bearer {token}").parse()?);
@@ -248,6 +277,15 @@ impl Client {
             r.results.into_iter().map(resultado).collect(),
             (!r.receipt.is_empty()).then_some(r.receipt),
         ))
+    }
+
+    /// Envia um lote já montado.
+    pub async fn append_batch(
+        &mut self,
+        lote: pb::AppendBatchRequest,
+    ) -> Result<pb::AppendBatchResponse, tonic::Status> {
+        let request = self.req(lote);
+        Ok(self.inner.append_batch(request).await?.into_inner())
     }
 
     /// Um pacote de evidência com estes registos, para o `heraclitus-verify`.

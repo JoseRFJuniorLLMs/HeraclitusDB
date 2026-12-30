@@ -54,7 +54,7 @@ pub fn copiar(raiz: &Path, destino: &Path, anterior: Option<&Path>) -> V6Result<
     for _ in 0..VOLTAS {
         match uma_volta(raiz, destino, &mut selados)? {
             Ok(mut c) => {
-                limpar(&destino.join("segments"), &c.ficheiros)?;
+                limpar(destino, &c.ficheiros)?;
                 c.ligados = selados
                     .ligados
                     .intersection(&c.ficheiros)
@@ -225,12 +225,17 @@ fn uma_volta(
 }
 
 /// Tira o que sobrou de voltas anteriores.
-fn limpar(segmentos: &Path, ficheiros: &BTreeSet<String>) -> V6Result<()> {
-    for e in std::fs::read_dir(segmentos)? {
-        let e = e?;
-        if !ficheiros.contains(&format!("segments/{}", e.file_name().to_string_lossy())) {
-            std::fs::remove_file(e.path())?;
+fn limpar(destino: &Path, ficheiros: &BTreeSet<String>) -> V6Result<()> {
+    for pasta in ["segments", "manifests"] {
+        for e in std::fs::read_dir(destino.join(pasta))? {
+            let e = e?;
+            if !ficheiros.contains(&format!("{pasta}/{}", e.file_name().to_string_lossy())) {
+                std::fs::remove_file(e.path())?;
+            }
         }
+    }
+    if !ficheiros.contains(duravel::FICHEIRO) {
+        let _ = std::fs::remove_file(destino.join(duravel::FICHEIRO));
     }
     Ok(())
 }

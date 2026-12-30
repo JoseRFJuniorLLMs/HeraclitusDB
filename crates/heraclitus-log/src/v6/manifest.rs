@@ -743,8 +743,13 @@ impl ManifestStore {
                 continue;
             }
             let path = self.path_for(*g);
-            std::fs::remove_file(&path)?;
-            removed.push(path);
+            // Corre fora da tranca do writer: outra passagem, ou um commit, pode
+            // tê-lo apagado entretanto.
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(removed)
     }

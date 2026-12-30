@@ -98,29 +98,18 @@ impl Ligacao {
     }
 
     async fn ligar(&self) -> Result<Client, String> {
-        const PRAZO: Duration = Duration::from_secs(10);
-        let c = if let Some(ca) = &self.ca {
-            let nome = self.tls_name.clone().unwrap_or_else(|| {
-                let sem = self.server.trim_start_matches("https://");
-                sem.rsplit_once(':').map_or(sem, |(h, _)| h).to_string()
-            });
-            Client::connect_tls(self.server.clone(), ler(ca)?, nome, None, PRAZO).await
-        } else {
-            Client::connect_with(self.server.clone(), PRAZO).await
-        }
-        .map_err(|e| {
-            let causa = std::error::Error::source(&e).map(ToString::to_string);
-            format!("{e}{}", causa.map(|c| format!(": {c}")).unwrap_or_default())
-        })?
-        .with_request_timeout(Duration::from_secs(30));
         let token = match &self.token_file {
             Some(f) => Some(ler(f)?),
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
-        match token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-            Some(t) => c.with_bearer_token(t).map_err(|e| e.to_string()),
-            None => Ok(c),
-        }
+        let ca = self.ca.as_ref().map(ler).transpose()?;
+        Client::open(
+            &self.server,
+            ca.map(String::into_bytes),
+            self.tls_name.as_deref(),
+            token.as_deref(),
+        )
+        .await
     }
 }
 

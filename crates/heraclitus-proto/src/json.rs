@@ -121,22 +121,38 @@ impl Evento {
     }
 }
 
+/// Os eventos de um corpo e se entram todos ou nenhum. Um corpo é um evento, uma
+/// lista, ou `{"events": [...], "atomic": true}`.
+pub fn ler_eventos(corpo: Value) -> Result<(Vec<Evento>, bool), String> {
+    abrir(corpo).map(|(l, _)| (l.events, l.atomic))
+}
+
+fn abrir(corpo: Value) -> Result<(Lote, bool), String> {
+    let err = |e: serde_json::Error| e.to_string();
+    let solto = |events| Lote {
+        events,
+        atomic: false,
+        receipt: false,
+    };
+    if corpo.is_array() {
+        Ok((solto(serde_json::from_value(corpo).map_err(err)?), true))
+    } else if corpo.get("events").is_some() {
+        Ok((serde_json::from_value(corpo).map_err(err)?, true))
+    } else {
+        Ok((
+            solto(vec![serde_json::from_value(corpo).map_err(err)?]),
+            false,
+        ))
+    }
+}
+
 /// Lê o corpo de um pedido.
 pub fn ler(corpo: Value) -> Result<Corpo, String> {
-    let e_lote = corpo.get("events").is_some() || corpo.is_array();
-    if !e_lote {
-        let e: Evento = serde_json::from_value(corpo).map_err(|e| e.to_string())?;
-        return Ok(Corpo::Um(Box::new(e.pedido()?)));
+    let (mut l, varios) = abrir(corpo)?;
+    if !varios {
+        let um = l.events.pop().ok_or("falta o evento")?;
+        return Ok(Corpo::Um(Box::new(um.pedido()?)));
     }
-    let l: Lote = if corpo.is_array() {
-        Lote {
-            events: serde_json::from_value(corpo).map_err(|e| e.to_string())?,
-            atomic: false,
-            receipt: false,
-        }
-    } else {
-        serde_json::from_value(corpo).map_err(|e| e.to_string())?
-    };
     let items = l
         .events
         .into_iter()
