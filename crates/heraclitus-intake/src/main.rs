@@ -23,6 +23,8 @@ struct Cli {
     cmd: Cmd,
 }
 
+// Só existe um por processo: o tamanho não importa.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Recebe eventos por HTTP, guarda-os numa fila em disco e responde logo.
