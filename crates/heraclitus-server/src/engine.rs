@@ -1138,7 +1138,7 @@ impl Engine {
     /// `attr_range_lookup_lsns` e `titular` tratavam o índice parcial como
     /// completo — duplicados permanentes no log imutável e linhas largadas sem
     /// aviso. Quem responde a partir do índice tem de perguntar isto primeiro.
-    fn attr_incompleto(&self) -> bool {
+    pub(crate) fn attr_incompleto(&self) -> bool {
         self.log_only
             || self
                 .attr_nao_materializado
@@ -3356,6 +3356,7 @@ impl Engine {
         if let Some((lsn, id)) = self.ja_gravado(&episode, key)? {
             return Ok((lsn, true, id));
         }
+        let original = self.replication.get().map(|_| episode.clone());
         marcar_com_chave(&mut episode, key)?;
         // O id é o do próprio Episode: nem o log nem o raft o reatribuem.
         // Antes relia-se o registo acabado de escrever só para o obter — no
@@ -3363,6 +3364,22 @@ impl Engine {
         // (otimizacao-20m §3.5, conferido em 2026-10-02), por cada append
         // idempotente.
         let id = episode.id.to_string();
+        // O Sentinel pode correr com o índice por acabar, e aí nenhum nó sabe
+        // decidir pela chave: segue como dantes, e deduplica pelo estado dele.
+        if let (Some(router), Some(original), false) =
+            (self.replication.get(), original, self.attr_incompleto())
+        {
+            let livre = vec![gravacao::chave_por_usar(key)];
+            return match router.append_lote(vec![episode], livre)? {
+                Some(lsn) => Ok((lsn, false, id)),
+                None => self
+                    .ja_gravado(&original, key)?
+                    .map(|(lsn, id)| (lsn, true, id))
+                    .ok_or_else(|| {
+                        HeraclitusError::NotReady("a chave foi recusada; tente outra vez".into())
+                    }),
+            };
+        }
         let lsn = self.append_internal(episode)?;
         Ok((lsn, false, id))
     }

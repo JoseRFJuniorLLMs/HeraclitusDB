@@ -465,13 +465,26 @@ impl EpisodeStateMachine {
             anterior = carimbo_deterministico(anterior, relogio);
             e.ts_hlc = anterior;
         }
-        let gravados = self
-            .log
-            .so_v6()
-            .and_then(|l| l.append_lote_replicado(lsn, episodios))
-            .map_err(|e| e.to_string())?;
-        if let Some(hook) = &self.on_apply {
-            gravados.iter().for_each(|(lsn, e)| hook(*lsn, e));
+        match <[Episode; 1]>::try_from(episodios) {
+            // Um só não precisa de nada que os formatos antigos não tenham.
+            Ok([e]) => {
+                self.log
+                    .append_replicated(lsn, e.clone())
+                    .map_err(|e| e.to_string())?;
+                if let Some(hook) = &self.on_apply {
+                    hook(lsn, &e);
+                }
+            }
+            Err(episodios) => {
+                let gravados = self
+                    .log
+                    .so_v6()
+                    .and_then(|l| l.append_lote_replicado(lsn, episodios))
+                    .map_err(|e| e.to_string())?;
+                if let Some(hook) = &self.on_apply {
+                    gravados.iter().for_each(|(lsn, e)| hook(*lsn, e));
+                }
+            }
         }
         st.normals += n;
         st.ultimo_ts = Some(anterior);

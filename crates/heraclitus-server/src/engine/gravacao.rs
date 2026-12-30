@@ -90,9 +90,24 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// "Grava só se esta chave de idempotência ainda não gravou nada."
+///
+/// Com réplicas o líder não chega para o decidir: quem acabou de ser eleito pode
+/// ainda não ter aplicado a gravação que o cliente está a repetir, e uma que
+/// passou do prazo pode ser aplicada depois. Decide-se ao aplicar, em cada nó.
+pub(super) fn chave_por_usar(chave: &str) -> Condicao {
+    Condicao {
+        atributo: IDEMPOTENCY_KEY_ATTR.into(),
+        valor: chave.into(),
+        ultimo: None,
+        alcance: Vec::new(),
+    }
+}
+
 impl Engine {
-    /// O LSN da última versão que conta para `c`, ou `None` se não há nenhuma.
-    pub(crate) fn ultima_versao(&self, c: &Condicao) -> Result<Option<Lsn>, HeraclitusError> {
+    /// Uma condição que o índice sabe avaliar. Confere-se ao receber o pedido: com
+    /// réplicas, um erro ao aplicar não recusava o pedido, parava todos os nós.
+    fn validar_condicao(c: &Condicao) -> Result<(), HeraclitusError> {
         if c.atributo.is_empty()
             || c.valor != c.valor.trim()
             || c.valor.is_empty()
@@ -104,6 +119,11 @@ impl Engine {
                 c.atributo, c.valor
             )));
         }
+        Ok(())
+    }
+
+    /// O LSN da última versão que conta para `c`, ou `None` se não há nenhuma.
+    pub(crate) fn ultima_versao(&self, c: &Condicao) -> Result<Option<Lsn>, HeraclitusError> {
         if self.attr_incompleto() {
             return Err(HeraclitusError::NotReady(
                 "este servidor arrancou sem índices e não consegue avaliar condições".into(),
@@ -151,10 +171,22 @@ impl Engine {
             self.validar_append(&p.episodio, &p.chave)?;
             chaves.push(principal.autorizar_escrita(self, &p.episodio, &p.chave)?);
             episodios.push(p.episodio);
-            condicoes.extend(p.condicao.map(|c| Condicao {
-                alcance: principal.scopes.to_vec(),
-                ..c
-            }));
+            if let Some(c) = p.condicao {
+                Self::validar_condicao(&c)?;
+                condicoes.push(Condicao {
+                    alcance: principal.scopes.to_vec(),
+                    ..c
+                });
+            }
+        }
+        let mut distintas = std::collections::HashSet::new();
+        if let Some(k) = chaves
+            .iter()
+            .find(|k| !k.is_empty() && !distintas.insert(k.as_str()))
+        {
+            return Err(HeraclitusError::Query(format!(
+                "a chave de idempotência {k} repete-se neste lote"
+            )));
         }
         // Por ordem de endereço, para dois lotes com as mesmas chaves não ficarem
         // cada um à espera do outro.
@@ -170,27 +202,10 @@ impl Engine {
             .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
             .collect();
 
-        let mut repetidos = Vec::new();
-        for (e, k) in episodios.iter().zip(&chaves).filter(|(_, k)| !k.is_empty()) {
-            repetidos.extend(self.ja_gravado(e, k)?);
+        if let Some(repetidos) = self.lote_ja_gravado(&episodios, &chaves)? {
+            return Ok(repetidos);
         }
-        if !repetidos.is_empty() {
-            if repetidos.len() != episodios.len() {
-                return Err(HeraclitusError::Query(format!(
-                    "{} dos {} registos deste lote já foram gravados por outro pedido",
-                    repetidos.len(),
-                    episodios.len()
-                )));
-            }
-            return Ok(repetidos
-                .into_iter()
-                .map(|(lsn, id)| Gravado {
-                    lsn,
-                    repetido: true,
-                    id,
-                })
-                .collect());
-        }
+        let originais = self.replication.get().map(|_| episodios.clone());
         for (e, k) in episodios.iter_mut().zip(&chaves) {
             if !k.is_empty() {
                 marcar_com_chave(e, k)?;
@@ -200,10 +215,25 @@ impl Engine {
         let primeiro = match self.replication.get() {
             // Com réplicas quem avalia é cada nó, ao aplicar: é aí que a ordem
             // está decidida.
-            Some(router) => match router.append_lote(episodios, condicoes.clone())? {
-                Some(lsn) => lsn,
-                None => return Err(self.condicao_falhada(&condicoes)?),
-            },
+            Some(router) => {
+                let todas = chaves
+                    .iter()
+                    .filter(|k| !k.is_empty())
+                    .map(|k| chave_por_usar(k))
+                    .chain(condicoes.iter().cloned())
+                    .collect();
+                match router.append_lote(episodios, todas)? {
+                    Some(lsn) => lsn,
+                    None => {
+                        return match self
+                            .lote_ja_gravado(&originais.unwrap_or_default(), &chaves)?
+                        {
+                            Some(repetidos) => Ok(repetidos),
+                            None => Err(self.condicao_falhada(&condicoes)?),
+                        }
+                    }
+                }
+            }
             None => {
                 // O lado exclusivo da tranca por onde passam todas as gravações:
                 // o índice está em dia com o log e fica assim até gravarmos.
@@ -237,6 +267,39 @@ impl Engine {
                 id,
             })
             .collect())
+    }
+
+    /// O que este lote já gravou, se todas as chaves dele já existem. Só parte
+    /// delas é outro lote.
+    fn lote_ja_gravado(
+        &self,
+        episodios: &[Episode],
+        chaves: &[String],
+    ) -> Result<Option<Vec<Gravado>>, HeraclitusError> {
+        let mut repetidos = Vec::new();
+        for (e, k) in episodios.iter().zip(chaves).filter(|(_, k)| !k.is_empty()) {
+            repetidos.extend(self.ja_gravado(e, k)?);
+        }
+        if repetidos.is_empty() {
+            return Ok(None);
+        }
+        if repetidos.len() != episodios.len() {
+            return Err(HeraclitusError::Query(format!(
+                "{} dos {} registos deste lote já foram gravados por outro pedido",
+                repetidos.len(),
+                episodios.len()
+            )));
+        }
+        Ok(Some(
+            repetidos
+                .into_iter()
+                .map(|(lsn, id)| Gravado {
+                    lsn,
+                    repetido: true,
+                    id,
+                })
+                .collect(),
+        ))
     }
 
     fn condicao_falhada(&self, condicoes: &[Condicao]) -> Result<HeraclitusError, HeraclitusError> {
@@ -339,5 +402,110 @@ impl Engine {
             "key_rotations": notario.chave.trocas(),
         })
         .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Weak;
+
+    /// O consenso de um líder acabado de eleger: entre o pedido entrar e ser
+    /// aplicado, aplica-se o que o líder anterior já tinha comitado.
+    struct LiderNovo {
+        engine: Weak<Engine>,
+        por_aplicar: Mutex<Vec<Episode>>,
+    }
+
+    impl ReplRouter for LiderNovo {
+        fn append(&self, e: Episode) -> Result<Lsn, HeraclitusError> {
+            Ok(self.append_lote(vec![e], Vec::new())?.unwrap())
+        }
+        fn append_lote(
+            &self,
+            episodios: Vec<Episode>,
+            condicoes: Vec<Condicao>,
+        ) -> Result<Option<Lsn>, HeraclitusError> {
+            let engine = self.engine.upgrade().unwrap();
+            let aplicar = |e: Episode| {
+                let lsn = engine.log.append_replicated(engine.log.head(), e.clone());
+                engine.index_applied(*lsn.as_ref().unwrap(), &e);
+                lsn
+            };
+            for e in self.por_aplicar.lock().unwrap().drain(..) {
+                aplicar(e)?;
+            }
+            for c in &condicoes {
+                if engine.ultima_versao(c)? != c.ultimo {
+                    return Ok(None);
+                }
+            }
+            let primeiro = engine.log.head();
+            for e in episodios {
+                aplicar(e)?;
+            }
+            Ok(Some(primeiro))
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+    }
+
+    #[test]
+    fn a_repeticao_num_lider_novo_nao_grava_duas_vezes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HeraclitusConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(&config).unwrap());
+        let quem = crate::auth::Authenticator::from_config(&config)
+            .unwrap()
+            .resolver(None)
+            .unwrap();
+        let e = |texto: &str| Episode::new("a", EventKind::Observation, texto.into());
+        let gravado_antes = |texto: &str, chave: &str| {
+            let mut e = e(texto);
+            marcar_com_chave(&mut e, chave).unwrap();
+            e
+        };
+        let consenso = Arc::new(LiderNovo {
+            engine: Arc::downgrade(&engine),
+            por_aplicar: Mutex::default(),
+        });
+        engine.set_replication(consenso.clone());
+        let antes = |v: Vec<Episode>| *consenso.por_aplicar.lock().unwrap() = v;
+
+        antes(vec![gravado_antes("um", "k1")]);
+        let (lsn, repetido, _) = engine.append_de(&quem, e("um"), "k1").unwrap();
+        assert_eq!((lsn, repetido, engine.log.head()), (0, true, 1));
+
+        antes(vec![gravado_antes("dois", "k2")]);
+        let r = engine.append_de(&quem, e("outra coisa"), "k2");
+        assert!(
+            matches!(r, Err(HeraclitusError::IdempotencyConflict { .. })),
+            "{r:?}"
+        );
+        assert_eq!(engine.log.head(), 2);
+
+        let lote = |chaves: [&str; 2]| {
+            chaves
+                .map(|k| Pedido {
+                    episodio: e(k),
+                    chave: k.into(),
+                    condicao: None,
+                })
+                .into()
+        };
+        antes(vec![gravado_antes("k3", "k3"), gravado_antes("k4", "k4")]);
+        let r = engine.gravar_junto(&quem, lote(["k3", "k4"])).unwrap();
+        assert!(r.iter().all(|g| g.repetido), "{r:?}");
+        assert_eq!((r[0].lsn, r[1].lsn, engine.log.head()), (2, 3, 4));
+
+        engine
+            .gravar_junto(&quem, lote(["k5", "k5"]))
+            .expect_err("a mesma chave duas vezes no lote");
+        assert!(!engine.append_de(&quem, e("cinco"), "k5").unwrap().1);
+        assert_eq!(engine.log.head(), 5);
     }
 }

@@ -111,6 +111,7 @@ impl ReplicationHandle {
     }
 }
 
+#[cfg(feature = "soc")]
 impl heraclitus_sentinel::LeaderOwnership for ReplicationHandle {
     fn current_epoch(&self) -> Option<heraclitus_sentinel::SentinelEpoch> {
         let metrics = self.raft.metrics().borrow().clone();
@@ -147,6 +148,15 @@ pub async fn spawn(
     cfg: &ReplicationConfig,
     data_dir: &std::path::Path,
 ) -> Result<(Arc<ReplicationHandle>, ClusterTasks), HeraclitusError> {
+    // Cada nó decide, ao aplicar, se uma chave ou uma versão já existe. Um nó sem
+    // o índice de atributos inteiro decidiria outra coisa do que os outros.
+    if engine.attr_incompleto() {
+        return Err(HeraclitusError::Config(
+            "a replicação precisa dos índices: tire HERACLITUS_SKIP_VIEW_REPLAY e \
+             HERACLITUS_LOG_ONLY deste nó"
+                .into(),
+        ));
+    }
     let raft_dir = default_dir(&cfg.raft_dir, data_dir, "raft");
     let sm_dir = default_dir(&cfg.sm_dir, data_dir, "raft-sm");
     // O consenso é agnóstico ao formato físico: só usa `append_replicated`,
@@ -833,6 +843,11 @@ mod tests {
             }
         }
         assert_eq!(ganharam, 1);
+
+        // Uma condição que o índice não sabe avaliar é recusada a quem a pede. Se
+        // só falhasse ao aplicar, parava os três nós.
+        let r = gravar(&nos, &quem, || vec![pedido("true", "x", Some(None))]).await;
+        assert!(matches!(&r, Err(HeraclitusError::Query(_))), "{r:?}");
 
         // O nó 2 cai depois de gravar mas antes de registar que gravou: repõe-se o
         // registo dele de há um lote e duas recusas atrás.
