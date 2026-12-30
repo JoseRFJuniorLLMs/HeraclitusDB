@@ -3389,6 +3389,7 @@ dependencies = [
 name = "heraclitus-client"
 version = "3.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "heraclitus-core",
  "heraclitus-crypto",
@@ -3794,6 +3795,7 @@ dependencies = [
  "heraclitus-telemetry-health",
  "heraclitus-tier",
  "heraclitus-views",
+ "http-body",
  "rustls",
  "serde",
  "serde_json",

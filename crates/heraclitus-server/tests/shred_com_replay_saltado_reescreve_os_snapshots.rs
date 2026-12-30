@@ -22,6 +22,8 @@
 //! Binário de teste próprio de propósito: mexe numa variável de ambiente, que é
 //! global ao processo, por isso este é o ÚNICO teste do binário.
 
+#![cfg(feature = "search")]
+
 use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
 use heraclitus_crypto::{stream::SealedReader, KeyStore};
 use heraclitus_server::engine::Engine;
@@ -85,7 +87,6 @@ fn plaintext_nas_views(dir: &std::path::Path) -> bool {
     contem(&abrir_snapshot(dir, &chave_derivada(dir)).unwrap())
 }
 
-#[cfg(feature = "search")]
 #[test]
 fn shred_com_replay_saltado_reescreve_os_snapshots_das_views() {
     let dir = tempfile::tempdir().unwrap();

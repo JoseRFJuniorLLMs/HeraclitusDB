@@ -12,6 +12,7 @@
 
 use crate::auth::Authenticator;
 use crate::engine::Engine;
+use crate::limites::{ComVaga, Limites};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -27,6 +28,8 @@ pub struct Recusa {
     /// `None`: a credencial faltava ou não era válida.
     pub principal: Option<String>,
     pub origem: Option<String>,
+    /// Foi por passar de um limite, e não por falta de permissão.
+    pub limite: bool,
 }
 
 const RAJADA: f64 = 50.0;
@@ -116,6 +119,7 @@ pub struct ComRecusas<S> {
     inner: S,
     engine: Arc<Engine>,
     autenticador: Arc<Authenticator>,
+    limites: Arc<Limites>,
     superficie: &'static str,
 }
 
@@ -124,12 +128,14 @@ impl<S> ComRecusas<S> {
         inner: S,
         engine: Arc<Engine>,
         autenticador: Arc<Authenticator>,
+        limites: Arc<Limites>,
         superficie: &'static str,
     ) -> Self {
         Self {
             inner,
             engine,
             autenticador,
+            limites,
             superficie,
         }
     }
@@ -144,9 +150,12 @@ where
     S: Service<http::Request<Body>, Response = http::Response<B>>,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
-    B: Send + 'static,
+    B: tonic::codegen::Body<Data = tonic::codegen::Bytes, Error = tonic::Status>
+        + Unpin
+        + Send
+        + 'static,
 {
-    type Response = S::Response;
+    type Response = http::Response<Body>;
     type Error = S::Error;
     type Future = BoxFuture<Self::Response, Self::Error>;
 
@@ -164,18 +173,41 @@ where
             .to_owned();
         let credencial = req.headers().get(http::header::AUTHORIZATION).cloned();
         let origem = origem(req.extensions());
-        let resposta = self.inner.call(req);
-        let (engine, autenticador) = (self.engine.clone(), self.autenticador.clone());
+        let engine = self.engine.clone();
         let superficie = self.superficie;
+        let principal = credencial
+            .as_ref()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .filter(|_| self.autenticador.is_required())
+            .and_then(|t| self.autenticador.resolver(Some(t)))
+            .map(|p| p.name);
+        let vaga = match self.limites.entrar(&cliente(&principal, &origem)) {
+            Ok(vaga) => vaga,
+            Err(e) => {
+                return Box::pin(async move {
+                    let recusa = Recusa {
+                        superficie,
+                        operacao,
+                        principal,
+                        origem,
+                        limite: true,
+                    };
+                    registar(&engine, recusa).await;
+                    let ms = e.esperar.as_millis();
+                    let texto = format!("{}; tente de novo daqui a {ms} ms", e.mensagem);
+                    let mut s = tonic::Status::resource_exhausted(texto);
+                    if let Ok(v) = ms.to_string().parse() {
+                        s.metadata_mut().insert("retry-after-ms", v);
+                    }
+                    Ok(s.into_http())
+                })
+            }
+        };
+        let resposta = self.inner.call(req);
         Box::pin(async move {
             let resposta = resposta.await?;
             if recusada(resposta.headers()) {
-                let principal = credencial
-                    .as_ref()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .and_then(|t| autenticador.resolver(Some(t)))
-                    .map(|p| p.name);
                 registar(
                     &engine,
                     Recusa {
@@ -183,12 +215,22 @@ where
                         operacao,
                         principal,
                         origem,
+                        limite: false,
                     },
                 )
                 .await;
             }
-            Ok(resposta)
+            Ok(resposta.map(|corpo| Body::new(ComVaga { corpo, _vaga: vaga })))
         })
+    }
+}
+
+/// Em que conta entra um pedido.
+pub fn cliente(principal: &Option<String>, origem: &Option<String>) -> String {
+    match (principal, origem) {
+        (Some(p), _) => p.clone(),
+        (None, Some(ip)) => format!("endereço {ip}"),
+        (None, None) => "desconhecido".into(),
     }
 }
 

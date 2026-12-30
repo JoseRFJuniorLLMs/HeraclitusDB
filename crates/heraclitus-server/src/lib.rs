@@ -16,6 +16,7 @@ pub mod flight_grpc; // SPEC-016: protocolo Arrow Flight real (gRPC, tonic 0.14)
 pub mod grpc;
 #[cfg(feature = "soc")]
 mod grpc_soc;
+pub mod limites; // o que cada cliente pode ocupar
 pub mod modulos; // o que é opcional, e o que está ligado
 #[cfg(feature = "agent")]
 pub mod platform_source; // SPEC-0074/0075/0076: o plano de evidência de agentes
@@ -441,7 +442,13 @@ async fn serve_inner(
         .max_encoding_message_size(MAX_MSG),
         auth,
     );
-    let svc = recusas::ComRecusas::new(svc, engine.clone(), autenticador_grpc.clone(), "gRPC");
+    let svc = recusas::ComRecusas::new(
+        svc,
+        engine.clone(),
+        autenticador_grpc.clone(),
+        engine.limites().clone(),
+        "gRPC",
+    );
     let credenciais_task = config
         .credentials_file
         .clone()
@@ -489,9 +496,9 @@ async fn serve_inner(
 
     let rest_listener = tokio::net::TcpListener::bind(rest_addr).await?;
     boot.ok_line("Servidor REST (axum)", &format!("http://{rest_addr}"));
+    let limites_rest = engine.limites().clone();
     let rest_task = tokio::spawn(async move {
-        let rest = rest.into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let _ = axum::serve(rest_listener, rest).await;
+        let _ = axum::serve(rest_listener, rest::LigacoesRest::novas(rest, limites_rest)).await;
     });
 
     // Checkpoint PERIÓDICO das views (fast boot): limita a cauda que um boot
@@ -1337,7 +1344,7 @@ async fn serve_inner(
     );
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
     let grpc_local = grpc_listener.local_addr()?;
-    let incoming = incoming_sem_nagle(grpc_listener);
+    let incoming = limites::limitar(engine.limites().clone(), incoming_sem_nagle(grpc_listener));
     if let Some(ready) = ready {
         ready()?;
     }

@@ -24,3 +24,4 @@ p256 = { workspace = true, features = ["pkcs8", "pem"] }
 x509-cert = { version = "0.2", features = ["builder", "pem"] }
 rand = { workspace = true }
 blake3 = { workspace = true }
+base64 = "0.22"

@@ -388,6 +388,36 @@ pub enum FsyncPolicy {
     Shared,
 }
 
+/// Os limites por cliente (`[client_limits]`). Um cliente é uma credencial, ou um
+/// endereço quando não apresenta nenhuma. `0` quer dizer sem limite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientLimits {
+    /// Ligações abertas ao mesmo tempo, gRPC e REST somados.
+    pub max_connections: u32,
+    /// Ligações abertas por endereço.
+    pub max_connections_per_ip: u32,
+    /// Pedidos em curso por cliente. Um `Subscribe` conta enquanto estiver aberto.
+    pub max_in_flight: u32,
+    /// Pedidos por segundo por cliente.
+    pub requests_per_second: u32,
+    /// Quantos se aceitam de seguida antes de o ritmo contar. `0`: o dobro do
+    /// ritmo.
+    pub burst: u32,
+}
+
+impl Default for ClientLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            max_connections_per_ip: 0,
+            max_in_flight: 1024,
+            requests_per_second: 0,
+            burst: 0,
+        }
+    }
+}
+
 /// On-disk log format selected when the database is opened.
 ///
 /// **HRKL v6 é o formato por omissão.** É o motor completo da SPEC-0050:
@@ -500,6 +530,8 @@ pub struct HeraclitusConfig {
     pub scrub_interval_secs: u64,
     /// O tecto de registos que o vigia relê por segundo.
     pub scrub_records_per_sec: u64,
+    /// O que cada cliente pode ocupar.
+    pub client_limits: ClientLimits,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
     ///
     /// **Ligado por omissão (300 s), e a escolha merece justificação.** O
@@ -893,6 +925,7 @@ impl Default for HeraclitusConfig {
             v6_seal_interval_secs: 3_600,
             scrub_interval_secs: 86_400,
             scrub_records_per_sec: 20_000,
+            client_limits: ClientLimits::default(),
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
             v6_hrki_interval_secs: 45,
@@ -1418,6 +1451,23 @@ impl HeraclitusConfig {
             "HERACLITUS_SCRUB_RECORDS_PER_SEC",
             &mut self.scrub_records_per_sec,
         )?;
+        env_num(
+            "HERACLITUS_MAX_CONNECTIONS",
+            &mut self.client_limits.max_connections,
+        )?;
+        env_num(
+            "HERACLITUS_MAX_CONNECTIONS_PER_IP",
+            &mut self.client_limits.max_connections_per_ip,
+        )?;
+        env_num(
+            "HERACLITUS_MAX_IN_FLIGHT",
+            &mut self.client_limits.max_in_flight,
+        )?;
+        env_num(
+            "HERACLITUS_REQUESTS_PER_SECOND",
+            &mut self.client_limits.requests_per_second,
+        )?;
+        env_num("HERACLITUS_REQUEST_BURST", &mut self.client_limits.burst)?;
         env_num("HERACLITUS_V6_GC_INTERVAL", &mut self.v6_gc_interval_secs)?;
         env_num(
             "HERACLITUS_V6_GC_KEEP_MANIFESTS",

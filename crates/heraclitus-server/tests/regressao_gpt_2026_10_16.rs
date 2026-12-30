@@ -1,5 +1,5 @@
 //! Regressões G1/G2/G5/G6/G7 no Engine real.
-use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig, ProductPoint};
+use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
 use heraclitus_query::execute;
 use heraclitus_server::Engine;
 
@@ -14,6 +14,7 @@ fn open(dir: &std::path::Path) -> Engine {
 fn count(e: &Engine, q: &str) -> usize {
     execute(q, e).unwrap().as_array().unwrap().len()
 }
+#[cfg(feature = "graph")]
 fn edge(op: &str, valid: Option<(u64, u64)>) -> Episode {
     let mut e = Episode::new("audit", EventKind::Observation, vec![]);
     for (k, v) in [
@@ -139,7 +140,7 @@ fn regressao_g7_nearest_ressuscita_tombstone_na_memtable_ate_reiniciar() {
     {
         let e = open(dir.path());
         let mut ep = Episode::new("audit", EventKind::Observation, b"vetor retirado".to_vec());
-        ep.embedding = Some(ProductPoint {
+        ep.embedding = Some(heraclitus_core::ProductPoint {
             hyp: vec![0.1, 0.2],
             sph: vec![],
             euc: vec![],

@@ -2,7 +2,7 @@
 //! depois reconstrói os índices a partir do log.
 
 use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig, HeraclitusError, Module};
-use heraclitus_server::modulos::{configuracao_com_tudo, Presenca};
+use heraclitus_server::modulos::Presenca;
 use heraclitus_server::Engine;
 use std::path::Path;
 
@@ -103,7 +103,12 @@ fn nomes_e_recusas_na_configuracao() {
 #[test]
 fn ligar_depois_apanha_o_que_ficou_para_tras() {
     let dir = tempfile::tempdir().unwrap();
-    let tudo = || config(dir.path(), configuracao_com_tudo().modules);
+    let tudo = || {
+        config(
+            dir.path(),
+            heraclitus_server::modulos::configuracao_com_tudo().modules,
+        )
+    };
     let recall = r#"RECALL("licitação", 10)"#;
     let e = Engine::open(&tudo()).unwrap();
     gravar(&e, "licitação um");

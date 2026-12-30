@@ -13,6 +13,8 @@ use axum::{
 };
 use heraclitus_core::AccessRole;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tonic::codegen::Service;
 
 #[cfg(feature = "soc")]
 mod soc;
@@ -499,6 +501,76 @@ fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|c| c.0.ip().to_string()),
+        limite: false,
+    }
+}
+
+/// O REST com as ligações contadas. O axum 0.7 só serve o listener dele, por isso
+/// o limite se aplica ao serviço de cada ligação.
+pub struct LigacoesRest {
+    rotas: Router,
+    limites: Arc<crate::limites::Limites>,
+}
+
+/// O serviço de uma ligação. A contagem acaba quando ela fecha.
+#[derive(Clone)]
+pub struct ServicoRest {
+    rotas: Router,
+    origem: std::net::SocketAddr,
+    ligada: Option<Arc<crate::limites::Ligada>>,
+}
+
+impl LigacoesRest {
+    pub fn novas(rotas: Router, limites: Arc<crate::limites::Limites>) -> Self {
+        Self { rotas, limites }
+    }
+}
+
+type Pronto<T> = std::future::Ready<Result<T, std::convert::Infallible>>;
+type Futuro<T> = tonic::codegen::BoxFuture<T, std::convert::Infallible>;
+
+impl Service<axum::serve::IncomingStream<'_>> for LigacoesRest {
+    type Response = ServicoRest;
+    type Error = std::convert::Infallible;
+    type Future = Pronto<ServicoRest>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, ligacao: axum::serve::IncomingStream<'_>) -> Self::Future {
+        let origem = ligacao.remote_addr();
+        std::future::ready(Ok(ServicoRest {
+            rotas: self.rotas.clone(),
+            origem,
+            ligada: self.limites.ligar(origem.ip()).map(Arc::new),
+        }))
+    }
+}
+
+impl Service<Request> for ServicoRest {
+    type Response = Response;
+    type Error = std::convert::Infallible;
+    type Future = Futuro<Response>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        if self.ligada.is_none() {
+            let cabecalhos = [(header::CONNECTION, "close"), (header::RETRY_AFTER, "1")];
+            let corpo = Json(serde_json::json!({
+                "error": "too_many_connections",
+                "message": "o servidor já tem o máximo de ligações abertas",
+            }));
+            let r = (StatusCode::SERVICE_UNAVAILABLE, cabecalhos, corpo).into_response();
+            return Box::pin(std::future::ready(Ok(r)));
+        }
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(self.origem));
+        let resposta = self.rotas.call(req);
+        Box::pin(resposta)
     }
 }
 
@@ -517,7 +589,29 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
             // sondas de liveness, e um servico que se declara morto porque o
             // monitor nao tem token e pior do que o problema que isto resolve.
             let exigido = papel_exigido(req.method(), req.uri().path());
-            let principal = match (exigido, politica.resolver(cabecalho.as_deref())) {
+            let resolvido = politica.resolver(cabecalho.as_deref());
+            let vaga = if exigido.is_none() {
+                None
+            } else {
+                let quem = resolvido.as_ref().filter(|_| cabecalho.is_some());
+                let mut r = recusa_rest(&req, quem);
+                let conta = crate::recusas::cliente(&r.principal, &r.origem);
+                match engine.limites().entrar(&conta) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        r.limite = true;
+                        crate::recusas::registar(&engine, r).await;
+                        let corpo = Json(serde_json::json!({
+                            "error": "too_many_requests",
+                            "message": e.mensagem,
+                            "retry_after_ms": e.esperar.as_millis() as u64,
+                        }));
+                        let espera = [(header::RETRY_AFTER, e.segundos().max(1).to_string())];
+                        return (StatusCode::TOO_MANY_REQUESTS, espera, corpo).into_response();
+                    }
+                }
+            };
+            let principal = match (exigido, resolvido) {
                 (None, resolvido) => resolvido.unwrap_or_else(|| Principal {
                     name: "anonimo".into(),
                     roles: Arc::new(Vec::new()),
@@ -572,7 +666,12 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
             req.extensions_mut()
                 .insert(IdentidadeRest(principal.name.clone()));
             req.extensions_mut().insert(principal);
-            next.run(req).await
+            let resposta = next.run(req).await;
+            match vaga {
+                None => resposta,
+                Some(_vaga) => resposta
+                    .map(|corpo| axum::body::Body::new(crate::limites::ComVaga { corpo, _vaga })),
+            }
         }
     }))
 }
@@ -1533,11 +1632,15 @@ async fn metrics(
         ))
     });
     match metricas {
-        Ok(mut body) => {
+        Ok(body) => {
             #[cfg(feature = "soc")]
-            if let Some(runtime) = sentinel {
-                soc::metricas(&runtime, &mut body);
-            }
+            let body = {
+                let mut body = body;
+                if let Some(runtime) = sentinel {
+                    soc::metricas(&runtime, &mut body);
+                }
+                body
+            };
             (
                 StatusCode::OK,
                 [(

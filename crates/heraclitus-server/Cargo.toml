@@ -55,6 +55,8 @@ rustls = { version = "0.23.45", default-features = false, features = ["ring"] }
 axum = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true, features = ["sync"] }
+# O corpo das respostas, para contar um pedido até ao último byte. E o do tonic.
+http-body = "1"
 serde_json = { workspace = true }
 blake3 = { workspace = true }
 tracing = { workspace = true }

@@ -443,6 +443,7 @@ pub struct Engine {
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
     vigia: crate::vigia::Vigia,
+    limites: Arc<crate::limites::Limites>,
 }
 
 /// Módulo `graph`: o grafo temporal de relações e a resolução de entidades.
@@ -950,6 +951,7 @@ impl Engine {
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
             limite_de_recusas: Default::default(),
             vigia: Default::default(),
+            limites: crate::limites::Limites::novos(config.client_limits),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "tier")]
@@ -1251,7 +1253,9 @@ impl Engine {
         e.attrs.insert("operation".into(), r.operacao.clone());
         e.attrs.insert(
             "reason".into(),
-            if r.principal.is_some() {
+            if r.limite {
+                "limit"
+            } else if r.principal.is_some() {
                 "forbidden"
             } else {
                 "unauthenticated"
@@ -1271,6 +1275,10 @@ impl Engine {
             self.limite_de_recusas.devolver(r, suprimidas);
             tracing::error!(%erro, operacao = %r.operacao, "recusa não registada no log");
         }
+    }
+
+    pub fn limites(&self) -> &Arc<crate::limites::Limites> {
+        &self.limites
     }
 
     pub fn vigia(&self) -> &crate::vigia::Vigia {
@@ -3645,6 +3653,7 @@ impl Engine {
             u8::from(log.degradado().is_some()),
         );
         texto.push_str(&self.vigia.prometheus());
+        texto.push_str(&self.limites.prometheus());
         if let Some(memoria) = self.memoria_dos_indices() {
             texto.push_str(&memoria.prometheus());
         }
@@ -4465,7 +4474,9 @@ impl heraclitus_compliance::ComplianceSink for Engine {
 mod tests {
     use super::*;
     use heraclitus_core::FsyncPolicy;
-    use heraclitus_query::backend::{replay_graph, LogBackend};
+    #[cfg(feature = "graph")]
+    use heraclitus_query::backend::replay_graph;
+    use heraclitus_query::backend::LogBackend;
 
     /// Auditoria 2026-09-05 (`grpc.rs:521`, CONFIRMADO): as escritas do RPC
     /// admin de compliance iam directas ao log, sem `index_applied`. Um
@@ -4639,6 +4650,7 @@ mod tests {
 
     /// Appends a provenance chain a←b←c plus a distilled fact f from {a,b}
     /// through the engine (which maintains the tgraph view incrementally).
+    #[cfg(feature = "graph")]
     fn seed_chain(engine: &Engine) -> [String; 4] {
         let mut a = Episode::new("ag", EventKind::Observation, b"a".to_vec());
         a.attrs.insert("edge_type".into(), "socio_de".into());
@@ -5936,6 +5948,7 @@ mod tests {
 
     /// Appends explicit, mutable edges through the engine (M9): the socio edge
     /// is asserted then retracted; the pagou edge stays open.
+    #[cfg(feature = "graph")]
     fn seed_mutations(engine: &Engine) {
         let mk = |from: &str, to: &str, etype: &str, op: &str| {
             let mut e = Episode::new("ag", EventKind::Observation, vec![]);

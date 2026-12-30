@@ -1517,6 +1517,7 @@ mod testes_dimensao_do_embedding {
     /// Um Append autenticado como Writer — o principal vive nas extensões do
     /// pedido porque é lá que o interceptor o põe e é lá que `auth::require` o
     /// procura.
+    #[cfg(feature = "search")]
     fn pedido(hyp: Vec<f32>, sph: Vec<f32>, euc: Vec<f32>) -> Request<pb::AppendRequest> {
         let mut req = Request::new(pb::AppendRequest {
             agent_id: "cliente".into(),
