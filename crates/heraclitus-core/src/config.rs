@@ -381,11 +381,15 @@ pub enum FsyncPolicy {
     /// including idle tails. ACK provides visibility, not per-append durability;
     /// use Always or an explicit flush when a durable ACK is required.
     GroupCommit { interval_ms: u64 },
+    /// Every append is acknowledged only after its record is on disk, like
+    /// `Always`, but concurrent writers share one fsync. A record becomes
+    /// readable just before that fsync returns.
+    Shared,
 }
 
 impl Default for FsyncPolicy {
     fn default() -> Self {
-        FsyncPolicy::GroupCommit { interval_ms: 5 }
+        FsyncPolicy::Shared
     }
 }
 
@@ -733,6 +737,10 @@ pub struct HeraclitusConfig {
     /// Mudar a lista exige reiniciar; ao ligar um módulo, os índices dele são
     /// construídos a partir do log.
     pub modules: Vec<Module>,
+    /// Onde fica a chave que assina o estado do log. `None` = `data_dir/signing`.
+    /// Quem consegue ler esta pasta consegue assinar como o servidor: num sistema
+    /// a sério, ponha-a noutro disco, com outras permissões.
+    pub signing_dir: Option<PathBuf>,
     /// SPEC-0045 Fase 0 — plano de segurança derivado, desligado por omissão.
     /// O host pode iniciar o Sentinel sem alterar o caminho de append.
     pub sentinel: SentinelConfig,
@@ -916,6 +924,7 @@ impl Default for HeraclitusConfig {
             telemetry_interval_secs: 0,
             replication: None,
             modules: Vec::new(),
+            signing_dir: None,
             sentinel: SentinelConfig::default(),
         }
     }
@@ -1076,6 +1085,13 @@ fn oid_decimal_valido(value: &str) -> bool {
 }
 
 impl HeraclitusConfig {
+    /// Ver [`Self::signing_dir`](HeraclitusConfig#structfield.signing_dir).
+    pub fn signing_dir(&self) -> PathBuf {
+        self.signing_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("signing"))
+    }
+
     /// Load from a TOML file, then apply environment overrides.
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, HeraclitusError> {
         let mut cfg = match path {
@@ -1204,12 +1220,11 @@ impl HeraclitusConfig {
             self.fsync = match (v, ms) {
                 ("", _) => self.fsync.clone(),
                 ("always", _) => FsyncPolicy::Always,
+                ("shared", _) => FsyncPolicy::Shared,
                 (_, Some(interval_ms)) => FsyncPolicy::GroupCommit { interval_ms },
-                _ => {
-                    return Err(HeraclitusError::Config(format!(
-                        "HERACLITUS_FSYNC deve ser always ou group_commit:<ms>; recebido {v:?}"
-                    )))
-                }
+                _ => return Err(HeraclitusError::Config(format!(
+                    "HERACLITUS_FSYNC deve ser shared, always ou group_commit:<ms>; recebido {v:?}"
+                ))),
             };
         }
         if let Ok(v) = std::env::var("HERACLITUS_AUTH_TOKEN") {
@@ -1421,6 +1436,9 @@ impl HeraclitusConfig {
             }
         }
         self.apply_replication_env()?;
+        if let Some(dir) = env_valor("HERACLITUS_SIGNING_DIR") {
+            self.signing_dir = Some(dir.into());
+        }
         if let Some(lista) = env_valor("HERACLITUS_MODULES") {
             self.modules = match lista.trim() {
                 "none" => Vec::new(),

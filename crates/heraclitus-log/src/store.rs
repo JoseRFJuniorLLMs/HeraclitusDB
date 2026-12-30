@@ -415,6 +415,35 @@ impl AnyLog {
         EpisodeLog::append_replicated(self, lsn, episode)
     }
 
+    /// Ver [`V6Log::append_por_confirmar`]. O formato antigo confirma sempre antes
+    /// de devolver.
+    pub fn append_por_confirmar(
+        &self,
+        episode: Episode,
+    ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
+        match self {
+            Self::Legacy(log) => EpisodeLog::append_shared(&**log, episode),
+            Self::V6(log) => log.append_por_confirmar(episode),
+        }
+    }
+
+    pub fn confirmar(&self, lsn: Lsn) -> Result<(), HeraclitusError> {
+        match self {
+            Self::Legacy(_) => Ok(()),
+            Self::V6(log) => log.confirmar(lsn),
+        }
+    }
+
+    /// O motor v6, para o que só ele faz: provas, lotes e gravações com condição.
+    pub fn so_v6(&self) -> Result<&V6Log, HeraclitusError> {
+        match self {
+            Self::V6(log) => Ok(log),
+            Self::Legacy(_) => Err(HeraclitusError::Config(
+                "this operation needs storage_format v6; migrate the database first".into(),
+            )),
+        }
+    }
+
     pub fn flush(&self) -> Result<(), HeraclitusError> {
         EpisodeLog::flush(self)
     }

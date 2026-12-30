@@ -5,6 +5,7 @@ members = [
     "crates/heraclitus-compliance",
     "crates/heraclitus-crypto",
     "crates/heraclitus-log",
+    "crates/heraclitus-proof",
     "crates/heraclitus-manifold",
     "crates/heraclitus-memtable",
     "crates/heraclitus-views",
@@ -65,6 +66,7 @@ heraclitus-core = { path = "crates/heraclitus-core" }
 heraclitus-compliance = { path = "crates/heraclitus-compliance" }
 heraclitus-crypto = { path = "crates/heraclitus-crypto" }
 heraclitus-log = { path = "crates/heraclitus-log" }
+heraclitus-proof = { path = "crates/heraclitus-proof" }
 heraclitus-manifold = { path = "crates/heraclitus-manifold" }
 heraclitus-memtable = { path = "crates/heraclitus-memtable" }
 heraclitus-views = { path = "crates/heraclitus-views" }

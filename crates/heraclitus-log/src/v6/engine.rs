@@ -33,6 +33,7 @@ use heraclitus_core::{Episode, FsyncPolicy, HeraclitusError, Hlc, Lsn, SegmentId
 use heraclitus_crypto::KeyStore;
 use tokio::sync::broadcast;
 
+use super::arvore::Arvore;
 use super::canonical::CANONICAL_CODEC_V1;
 use super::compress::PackingProfile;
 use super::error::{corrupt, V6Result, HARD_MAX_BLOCK_BYTES};
@@ -51,6 +52,10 @@ use super::raw::{
 };
 use super::receipts::{persist_pack_receipt, physical_digest_of_file};
 use super::verify::{verify_segment as verify_segment_file, IntegrityLevel, VerifyReport};
+
+mod historico;
+pub(crate) use historico::bytes_canonicos;
+pub use historico::{Abertura, Provado, RegistoPersistido};
 
 const SEGMENTS_DIR: &str = "segments";
 const MANIFESTS_DIR: &str = "manifests";
@@ -161,6 +166,12 @@ pub struct V6Log {
     blocos_por_geracao: Mutex<std::collections::HashMap<PathBuf, u64>>,
     packed_readers: Mutex<std::collections::HashMap<PathBuf, SharedPackedReader>>,
     offsets_raw_selados: Mutex<OffsetsRawSelados>,
+    /// Quem espera por um `fsync` partilhado. Ver [`V6Log::persistir_ate`].
+    fila_do_disco: (Mutex<FilaDoDisco>, std::sync::Condvar),
+    /// A árvore de histórico. Tranca-se sempre DEPOIS do `state`, nunca antes.
+    arvore: Arc<Mutex<Arvore>>,
+    arvore_stop: Option<std::sync::mpsc::Sender<()>>,
+    arvore_worker: Option<std::thread::JoinHandle<()>>,
     hlc: Arc<Hlc>,
     fsync: FsyncPolicy,
     segment_max_bytes: u64,
@@ -276,6 +287,8 @@ struct V6State {
     last_sync: Instant,
     /// Até onde um `fsync` já confirmou a cauda activa (ver `duravel`).
     marcador: super::duravel::Marcador,
+    /// O primeiro LSN que ainda não passou por um `fsync`.
+    duravel: Lsn,
     dirty: bool,
     sync_error: Option<String>,
     /// Um seal CHEGOU a ser publicado no manifesto mas a criação do segmento
@@ -290,7 +303,20 @@ struct V6State {
 
 impl V6State {
     /// `fsync` da cauda activa e, só depois de ele voltar, o limite confirmado.
+    ///
+    /// Uma falha envenena o motor até ao arranque: depois dela não se sabe o que
+    /// ficou no disco, e um segundo `fsync` pode responder que sim sem ter
+    /// escrito nada.
     fn sincronizar(&mut self) -> V6Result<()> {
+        let r = self.tentar_sincronizar();
+        if let (Err(erro), Some(_)) = (&r, &self.active) {
+            tracing::error!(%erro, "V6 fsync failed; writes disabled");
+            self.sync_error = Some(erro.to_string());
+        }
+        r
+    }
+
+    fn tentar_sincronizar(&mut self) -> V6Result<()> {
         let active = self
             .active
             .as_mut()
@@ -298,6 +324,9 @@ impl V6State {
         active.writer.sync()?;
         self.marcador
             .publicar(active.id, active.writer.bytes_written(), false);
+        self.duravel = active.writer.next_expected_lsn();
+        self.last_sync = Instant::now();
+        self.dirty = false;
         Ok(())
     }
 
@@ -308,6 +337,13 @@ impl V6State {
                 .publicar(active.id, active.writer.bytes_written(), true);
         }
     }
+}
+
+#[derive(Default)]
+struct FilaDoDisco {
+    a_correr: bool,
+    /// Tudo o que é menor do que isto já está no disco.
+    duravel: Lsn,
 }
 
 struct ActiveSegment {
@@ -592,6 +628,12 @@ impl V6Log {
                 // Um footer com magic completo mas CRC inválido é recusado pelo
                 // helper; ele é possível bit rot de uma geração selada.
                 repair_active_tail(&path)?;
+                super::raw::cortar_lote_incompleto(&path, |payload| {
+                    Ok(crate::posicao_no_lote(&crate::decode_episode_payload(
+                        crate::format::FORMAT_VERSION,
+                        payload,
+                    )?))
+                })?;
                 let scan = scan_raw_segment(&path)?;
                 check_header_identity(&scan.header, id, namespace, PhysicalLayout::Raw)?;
                 validate_active_records(&scan, next_lsn)?;
@@ -625,6 +667,14 @@ impl V6Log {
         let mut marcador = super::duravel::Marcador::abrir(&root)?;
         marcador.publicar(active.id, active.writer.bytes_written(), true);
 
+        let base = manifest
+            .segments_v2
+            .iter()
+            .map(|s| s.first_lsn)
+            .min()
+            .unwrap_or(active.writer.header().first_lsn);
+        let arvore = Arc::new(Mutex::new(Arvore::abrir(&root, base, next_lsn, namespace)?));
+
         let (tail_tx, _) = broadcast::channel(4096);
         let state = Arc::new(Mutex::new(V6State {
             manifest,
@@ -632,53 +682,70 @@ impl V6Log {
             next_lsn,
             last_sync: Instant::now(),
             marcador,
+            duravel: next_lsn,
             dirty: false,
             sync_error: None,
             ativo_pendente: None,
             degradado: None,
         }));
         let (sync_stop, sync_worker) = match &fsync {
-            FsyncPolicy::Always => (None, None),
+            FsyncPolicy::Always | FsyncPolicy::Shared => (None, None),
             FsyncPolicy::GroupCommit { interval_ms } => {
                 let (stop, wake) = std::sync::mpsc::channel();
                 let weak = Arc::downgrade(&state);
                 let period = Duration::from_millis(*interval_ms);
-                let worker = std::thread::Builder::new().name("hrkl-v6-fsync".into()).spawn(move || {
-                    let mut wait = period.clamp(Duration::from_millis(1), Duration::from_secs(60));
-                    loop {
-                        let stopping = match wake.recv_timeout(wait) {
-                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => true,
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
-                        };
-                        let Some(state) = weak.upgrade() else { break; };
-                        let Ok(mut state) = state.lock() else { break; };
-                        if state.sync_error.is_some() { break; }
-                        // Sem segmento activo (seal falhado: pendente ou degradado)
-                        // não há writer para sincronizar. Não é uma falha de fsync:
-                        // o estado próprio desse caso já recusa as escritas e deixa
-                        // as leituras de LSN selado funcionar. Envenenar aqui com
-                        // `sync_error` bloqueava também as leituras, para sempre.
-                        if state.dirty && state.active.is_none() && (state.ativo_pendente.is_some() || state.degradado.is_some()) {
-                            state.dirty = false;
-                        }
-                        if state.dirty && (stopping || state.last_sync.elapsed() >= period) {
-                            let result = state.sincronizar();
-                            if let Err(error) = result {
-                                tracing::error!(%error, "V6 background fsync failed; writes disabled");
-                                state.sync_error = Some(error.to_string());
+                let worker = std::thread::Builder::new()
+                    .name("hrkl-v6-fsync".into())
+                    .spawn(move || {
+                        let mut wait =
+                            period.clamp(Duration::from_millis(1), Duration::from_secs(60));
+                        loop {
+                            let stopping = match wake.recv_timeout(wait) {
+                                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    true
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                            };
+                            let Some(state) = weak.upgrade() else {
+                                break;
+                            };
+                            let Ok(mut state) = state.lock() else {
+                                break;
+                            };
+                            if state.sync_error.is_some() {
                                 break;
                             }
-                            state.last_sync = Instant::now();
-                            state.dirty = false;
-                        }
-                        if stopping { break; }
-                        wait = if state.dirty { period.saturating_sub(state.last_sync.elapsed()) } else { period }
+                            // Sem segmento activo (seal falhado: pendente ou degradado)
+                            // não há writer para sincronizar. Não é uma falha de fsync:
+                            // o estado próprio desse caso já recusa as escritas e deixa
+                            // as leituras de LSN selado funcionar. Envenenar aqui com
+                            // `sync_error` bloqueava também as leituras, para sempre.
+                            if state.dirty
+                                && state.active.is_none()
+                                && (state.ativo_pendente.is_some() || state.degradado.is_some())
+                            {
+                                state.dirty = false;
+                            }
+                            if state.dirty && (stopping || state.last_sync.elapsed() >= period) {
+                                if state.sincronizar().is_err() {
+                                    break;
+                                }
+                            }
+                            if stopping {
+                                break;
+                            }
+                            wait = if state.dirty {
+                                period.saturating_sub(state.last_sync.elapsed())
+                            } else {
+                                period
+                            }
                             .clamp(Duration::from_millis(1), Duration::from_secs(60));
-                    }
-                })?;
+                        }
+                    })?;
                 (Some(stop), Some(worker))
             }
         };
+        let (arvore_stop, arvore_worker) = historico::guardar_de_vez_em_quando(&state, &arvore)?;
         let mut log = Self {
             root,
             segments_dir,
@@ -691,6 +758,10 @@ impl V6Log {
             blocos_por_geracao: Mutex::new(std::collections::HashMap::new()),
             packed_readers: Mutex::new(std::collections::HashMap::new()),
             offsets_raw_selados: Mutex::new(OffsetsRawSelados::default()),
+            fila_do_disco: Default::default(),
+            arvore,
+            arvore_stop: Some(arvore_stop),
+            arvore_worker: Some(arvore_worker),
             hlc,
             fsync,
             segment_max_bytes,
@@ -704,6 +775,7 @@ impl V6Log {
             log.scan(from, to)
         })?;
         log.keystore = keystore;
+        log.adiantar_arvore(historico::ADIANTAR_NO_ARRANQUE)?;
         Ok(log)
     }
 
@@ -728,13 +800,156 @@ impl V6Log {
     /// MESMO `Arc` que é publicado no `tail_subscribe`. Antes clonava-se o
     /// episódio inteiro sob o mutex de estado só para o devolver ao chamador,
     /// e o broadcast embrulhava o original num `Arc` à parte.
-    pub fn append_shared(
+    pub fn append_shared(&self, episode: Episode) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
+        let gravado = self.append_por_confirmar(episode)?;
+        self.confirmar(gravado.0)?;
+        Ok(gravado)
+    }
+
+    /// Como [`Self::append_shared`], mas com [`FsyncPolicy::Shared`] o registo
+    /// ainda pode não estar no disco: falta [`Self::confirmar`]. Existe para quem
+    /// tem de largar uma tranca sua antes de esperar pelo disco.
+    pub fn append_por_confirmar(
         &self,
         mut episode: Episode,
     ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
         let mut state = self.lock_state()?;
         episode.ts_hlc = self.hlc.now();
-        self.append_inner_locked(&mut state, episode, None)
+        self.append_um(&mut state, episode, None)
+    }
+
+    /// Com [`FsyncPolicy::Shared`], só devolve quando `lsn` está no disco. Com as
+    /// outras políticas já aconteceu o que elas prometem.
+    pub fn confirmar(&self, lsn: Lsn) -> Result<(), HeraclitusError> {
+        match self.fsync {
+            FsyncPolicy::Shared => self.persistir_ate(lsn),
+            _ => Ok(()),
+        }
+    }
+
+    /// Grava todos os episódios ou nenhum, seguidos e no mesmo segmento.
+    ///
+    /// Ninguém vê o lote a meio, e um corte a meio da escrita não deixa metade: o
+    /// arranque reconhece-o pelo [`crate::LOTE_ATTR`] e retira o que ficou.
+    pub fn append_lote(
+        &self,
+        episodios: Vec<Episode>,
+    ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
+        let gravados = self.append_lote_por_confirmar(episodios)?;
+        if let Some((lsn, _)) = gravados.last() {
+            self.confirmar(*lsn)?;
+        }
+        Ok(gravados)
+    }
+
+    /// [`Self::append_lote`] sem esperar pelo disco: ver
+    /// [`Self::append_por_confirmar`].
+    pub fn append_lote_por_confirmar(
+        &self,
+        mut episodios: Vec<Episode>,
+    ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
+        let Some(primeiro) = episodios.first() else {
+            return Ok(Vec::new());
+        };
+        crate::marcar_lote(&primeiro.id.to_string(), &mut episodios);
+        let mut state = self.lock_state()?;
+        for e in &mut episodios {
+            e.ts_hlc = self.hlc.now();
+        }
+        self.append_inner_locked(&mut state, episodios, None)
+    }
+
+    /// Um lote que já vem carimbado pelo consenso, a partir de `lsn`.
+    pub fn append_lote_replicado(
+        &self,
+        lsn: Lsn,
+        mut episodios: Vec<Episode>,
+    ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
+        let (Some(primeiro), Some(ultimo)) = (episodios.first(), episodios.last()) else {
+            return Ok(Vec::new());
+        };
+        self.hlc.observe(ultimo.ts_hlc);
+        let fim = lsn + episodios.len() as u64 - 1;
+        crate::marcar_lote(&primeiro.id.to_string(), &mut episodios);
+        let gravados = self.append_inner_locked(&mut *self.lock_state()?, episodios, Some(lsn))?;
+        self.confirmar(fim)?;
+        Ok(gravados)
+    }
+
+    /// Só devolve com êxito quando o registo `lsn` está no disco.
+    ///
+    /// Vários escritores pagam um `fsync` só: enquanto um corre, os que chegam
+    /// gravam (a tranca do motor está livre) e esperam; quando ele acaba, um
+    /// deles faz o seguinte por todos.
+    pub fn persistir_ate(&self, lsn: Lsn) -> Result<(), HeraclitusError> {
+        let (tranca, sinal) = &self.fila_do_disco;
+        let mut fila = tranca.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if lsn < fila.duravel {
+                return Ok(());
+            }
+            if !fila.a_correr {
+                break;
+            }
+            fila = sinal.wait(fila).unwrap_or_else(|e| e.into_inner());
+        }
+        fila.a_correr = true;
+        drop(fila);
+        let feito = self.sincronizar_sem_parar_a_escrita(lsn);
+        let mut fila = tranca.lock().unwrap_or_else(|e| e.into_inner());
+        fila.a_correr = false;
+        if let Ok(duravel) = &feito {
+            fila.duravel = fila.duravel.max(*duravel);
+        }
+        sinal.notify_all();
+        feito.map(|_| ())
+    }
+
+    /// Um `fsync` da cauda feito fora da tranca do motor. Devolve o primeiro LSN
+    /// por confirmar.
+    fn sincronizar_sem_parar_a_escrita(&self, lsn: Lsn) -> Result<Lsn, HeraclitusError> {
+        let (ficheiro, id, bytes, ate) = {
+            let mut state = self.lock_state()?;
+            if lsn < state.duravel {
+                return Ok(state.duravel);
+            }
+            if lsn >= state.next_lsn {
+                return Err(HeraclitusError::Query(format!(
+                    "o LSN {lsn} ainda não existe"
+                )));
+            }
+            self.repor_ativo(&mut state)?;
+            let Some(active) = state.active.as_ref() else {
+                return Err(HeraclitusError::StorageEngine(
+                    "V6Log sem segmento ativo".into(),
+                ));
+            };
+            (
+                active.writer.outro_punho()?,
+                active.id,
+                active.writer.bytes_written(),
+                state.next_lsn,
+            )
+        };
+        let sincronizado = ficheiro.sync_data();
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| HeraclitusError::StorageEngine("mutex do V6Log envenenado".into()))?;
+        if let Err(erro) = sincronizado {
+            tracing::error!(%erro, "V6 fsync failed; writes disabled");
+            state.sync_error = Some(erro.to_string());
+            return Err(erro.into());
+        }
+        // Se entretanto o segmento fechou, foi com um `fsync` dele, e `duravel`
+        // já vai mais à frente do que isto.
+        if state.active.as_ref().is_some_and(|a| a.id == id) && ate > state.duravel {
+            state.marcador.publicar(id, bytes, false);
+            state.duravel = ate;
+            state.last_sync = Instant::now();
+            state.dirty = state.next_lsn > ate;
+        }
+        Ok(state.duravel)
     }
 
     /// Apêndice replicado: preserva LSN e HLC do líder. Repetir o mesmo evento
@@ -753,17 +968,18 @@ impl V6Log {
                 }),
             };
         }
-        self.append_inner(episode, Some(lsn)).map(|(lsn, _)| lsn)
+        let mut state = self.lock_state()?;
+        self.append_um(&mut state, episode, Some(lsn))?;
+        drop(state);
+        self.confirmar(lsn)?;
+        Ok(lsn)
     }
 
     /// Força a barreira física do segmento activo.
     pub fn flush(&self) -> Result<(), HeraclitusError> {
         let mut state = self.lock_state()?;
         self.repor_ativo(&mut state)?;
-        state.sincronizar()?;
-        state.last_sync = Instant::now();
-        state.dirty = false;
-        Ok(())
+        state.sincronizar()
     }
 
     /// Sela o segmento activo, publica a geração RAW no HRKM e abre um novo
@@ -1335,6 +1551,23 @@ impl V6Log {
         to: Lsn,
         max: usize,
     ) -> Result<(Vec<(Lsn, Episode)>, ScanCounters), HeraclitusError> {
+        self.varrer(from, to, max, |_, _, payload| {
+            let mut episode =
+                crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, payload)?
+                    .episode;
+            crate::decrypt_storage_episode_in_place(&mut episode, self.keystore.as_deref())?;
+            Ok(episode)
+        })
+    }
+
+    /// Varre `[from, to)` entregando a `ler` o `(lsn, hlc, payload)` persistido.
+    fn varrer<T>(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        ler: impl Fn(Lsn, u64, &[u8]) -> Result<T, HeraclitusError>,
+    ) -> Result<(Vec<(Lsn, T)>, ScanCounters), HeraclitusError> {
         // Auditoria 2026-09-05, A55: com um instantâneo único, a corrida que
         // sobra é a inversa — o ficheiro da cauda pode ter sido RENOMEADO por
         // um `seal` antes de chegarmos ao I/O. Isso não é erro nem buraco: é o
@@ -1344,7 +1577,7 @@ impl V6Log {
         // mesmo.
         const TENTATIVAS: usize = 3;
         for tentativa in 1..=TENTATIVAS {
-            match self.tentar_varrer(from, to, max) {
+            match self.tentar_varrer(from, to, max, &ler) {
                 Ok(saida) => return Ok(saida),
                 Err(TentativaFalhou::Rolou) if tentativa < TENTATIVAS => continue,
                 Err(TentativaFalhou::Rolou) => {
@@ -1358,12 +1591,13 @@ impl V6Log {
         unreachable!("o laço devolve sempre dentro de TENTATIVAS")
     }
 
-    fn tentar_varrer(
+    fn tentar_varrer<T>(
         &self,
         from: Lsn,
         to: Lsn,
         max: usize,
-    ) -> Result<(Vec<(Lsn, Episode)>, ScanCounters), TentativaFalhou> {
+        ler: &impl Fn(Lsn, u64, &[u8]) -> Result<T, HeraclitusError>,
+    ) -> Result<(Vec<(Lsn, T)>, ScanCounters), TentativaFalhou> {
         if max == 0 {
             return Ok((Vec::new(), ScanCounters::default()));
         }
@@ -1420,23 +1654,14 @@ impl V6Log {
                     // dele (187 de 200). Agora o percurso diz porque parou, e um
                     // RAW selado que não chega ao footer com `record_count`
                     // registos é corrupção.
-                    let percurso = percorrer_raw_segmento(path, |lsn, _hlc, payload| {
+                    let percurso = percorrer_raw_segmento(path, |lsn, hlc, payload| {
                         if lsn >= seg_to {
                             return Ok(ControloVarredura::Parar);
                         }
                         if lsn < seg_from {
                             return Ok(ControloVarredura::Continuar);
                         }
-                        let mut episode = crate::decode_episode_payload_with_meta(
-                            crate::format::FORMAT_VERSION,
-                            payload,
-                        )?
-                        .episode;
-                        crate::decrypt_storage_episode_in_place(
-                            &mut episode,
-                            self.keystore.as_deref(),
-                        )?;
-                        out.push((lsn, episode));
+                        out.push((lsn, ler(lsn, hlc, payload)?));
                         Ok(if out.len() >= max {
                             ControloVarredura::Parar
                         } else {
@@ -1460,17 +1685,8 @@ impl V6Log {
                         continue;
                     }
                     let rows = reader.scan_lsn_range(seg_from, seg_to - 1, &mut counters)?;
-                    for (lsn, _timestamp, payload) in rows {
-                        let mut episode = crate::decode_episode_payload_with_meta(
-                            crate::format::FORMAT_VERSION,
-                            &payload,
-                        )?
-                        .episode;
-                        crate::decrypt_storage_episode_in_place(
-                            &mut episode,
-                            self.keystore.as_deref(),
-                        )?;
-                        out.push((lsn, episode));
+                    for (lsn, hlc, payload) in rows {
+                        out.push((lsn, ler(lsn, hlc, &payload)?));
                         if out.len() >= max {
                             break;
                         }
@@ -1496,7 +1712,7 @@ impl V6Log {
                     // pequena custa os seus registos, não a cauda inteira.
                     let desde = instantaneo.offset_cauda;
                     let percurso =
-                        match percorrer_raw_segmento_desde(path, desde, |lsn, _hlc, payload| {
+                        match percorrer_raw_segmento_desde(path, desde, |lsn, hlc, payload| {
                             if lsn >= end {
                                 return Ok(ControloVarredura::Parar);
                             }
@@ -1507,16 +1723,7 @@ impl V6Log {
                             if out.last().map(|(l, _)| *l >= lsn).unwrap_or(false) {
                                 return Ok(ControloVarredura::Continuar);
                             }
-                            let mut episode = crate::decode_episode_payload_with_meta(
-                                crate::format::FORMAT_VERSION,
-                                payload,
-                            )?
-                            .episode;
-                            crate::decrypt_storage_episode_in_place(
-                                &mut episode,
-                                self.keystore.as_deref(),
-                            )?;
-                            out.push((lsn, episode));
+                            out.push((lsn, ler(lsn, hlc, payload)?));
                             Ok(if out.len() >= max {
                                 ControloVarredura::Parar
                             } else {
@@ -2834,101 +3041,124 @@ impl V6Log {
         Ok(())
     }
 
-    fn append_inner(
-        &self,
-        episode: Episode,
-        expected_lsn: Option<Lsn>,
-    ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
-        let mut state = self.lock_state()?;
-        self.append_inner_locked(&mut state, episode, expected_lsn)
-    }
-
-    /// Grava e publica o episódio; devolve o LSN e o `Arc` entregue ao
-    /// broadcast, para o chamador partilhar a mesma alocação.
-    fn append_inner_locked(
+    fn append_um(
         &self,
         state: &mut V6State,
         episode: Episode,
         expected_lsn: Option<Lsn>,
     ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
-        let opaque_meta = episode.id.0.to_bytes();
-        let payload =
-            crate::encode_storage_payload_v6(opaque_meta, &episode, self.keystore.as_deref())?;
-        if payload.len() > crate::format::MAX_RECORD_PAYLOAD {
-            return Err(HeraclitusError::StorageEngine(format!(
-                "payload V6 de {} bytes excede o máximo permitido ({} bytes)",
-                payload.len(),
-                crate::format::MAX_RECORD_PAYLOAD
-            )));
-        }
+        self.append_inner_locked(state, vec![episode], expected_lsn)?
+            .pop()
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+    }
+
+    /// Grava e publica os episódios numa só escrita; devolve o LSN de cada um e o
+    /// `Arc` entregue ao broadcast, para o chamador partilhar a mesma alocação.
+    fn append_inner_locked(
+        &self,
+        state: &mut V6State,
+        episodios: Vec<Episode>,
+        expected_lsn: Option<Lsn>,
+    ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
+        let inicio = state.next_lsn;
         if let Some(expected) = expected_lsn {
-            if expected != state.next_lsn {
+            if expected != inicio {
                 return Err(HeraclitusError::CasConflict {
                     expected,
-                    head: state.next_lsn,
+                    head: inicio,
                 });
             }
         }
-        let lsn = state.next_lsn;
-        let hash = persisted_hasher(lsn, episode.ts_hlc, &payload)?;
-        let record_len = super::raw::RAW_RECORD_HEADER_LEN as u64 + payload.len() as u64;
+        let mut prontos = Vec::with_capacity(episodios.len());
+        for (lsn, episode) in (inicio..).zip(&episodios) {
+            let opaque_meta = episode.id.0.to_bytes();
+            let payload =
+                crate::encode_storage_payload_v6(opaque_meta, episode, self.keystore.as_deref())?;
+            if payload.len() > crate::format::MAX_RECORD_PAYLOAD {
+                return Err(HeraclitusError::StorageEngine(format!(
+                    "payload V6 de {} bytes excede o máximo permitido ({} bytes)",
+                    payload.len(),
+                    crate::format::MAX_RECORD_PAYLOAD
+                )));
+            }
+            let hash = persisted_hasher(lsn, episode.ts_hlc, &payload)?;
+            prontos.push((lsn, episode.ts_hlc, payload, hash));
+        }
+        let lote: Vec<_> = prontos
+            .iter()
+            .map(|(lsn, hlc, payload, hash)| super::raw::RegistoNovo {
+                lsn: *lsn,
+                hlc: *hlc,
+                payload,
+                hash,
+            })
+            .collect();
+        let bytes: u64 = lote
+            .iter()
+            .map(|r| (super::raw::RAW_RECORD_HEADER_LEN + r.payload.len()) as u64)
+            .sum();
+        // Um lote maior do que o segmento fica inteiro num segmento só dele.
         let needs_roll = state
             .active
             .as_ref()
             .map(|a| {
                 a.writer.record_count() > 0
-                    && a.writer.bytes_written() + record_len > self.segment_max_bytes
+                    && a.writer.bytes_written() + bytes > self.segment_max_bytes
             })
             .unwrap_or(false);
         if needs_roll {
             self.seal_active_locked(state)?;
         }
         let sync_now = should_sync(&self.fsync, state.last_sync);
-        {
-            self.repor_ativo(state)?;
-            let active = state
-                .active
-                .as_mut()
-                .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
-            if lsn != active.writer.next_expected_lsn() {
-                return Err(corrupt(
-                    "hrkl v6 append",
-                    "engine LSN does not match the active writer",
-                ));
+        self.repor_ativo(state)?;
+        let active = state
+            .active
+            .as_mut()
+            .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
+        if inicio != active.writer.next_expected_lsn() {
+            return Err(corrupt(
+                "hrkl v6 append",
+                "engine LSN does not match the active writer",
+            ));
+        }
+        active.writer.append_lote(&lote)?;
+        // Daqui para baixo os registos estão no ficheiro.
+        if sync_now {
+            if let Err(err) = state.sincronizar() {
+                // Auditoria recursiva 2026-10-03, iteração 1: o writer já
+                // avançou mas `state.next_lsn` não avança num erro. Sem o
+                // `sync_error` que o `sincronizar` deixa, todo o append seguinte
+                // falhava com "engine LSN does not match"; e um seal nesse
+                // estado catalogava estes LSN e abria a cauda nova com os
+                // mesmos — dois segmentos com o mesmo LSN e um arranque que
+                // recusa abrir.
+                let motivo = format!("fsync do append do LSN {inicio} falhou: {err}");
+                state.sync_error = Some(motivo);
+                return Err(err);
             }
-            active.writer.append(lsn, episode.ts_hlc, &payload, &hash)?;
-            if sync_now {
-                if let Err(err) = state.sincronizar() {
-                    // Auditoria recursiva 2026-10-03, iteração 1: o `append`
-                    // acima já avançou o writer (registo no ficheiro,
-                    // `next_expected_lsn = lsn + 1`) mas `state.next_lsn` não
-                    // avança num erro. Sem mais nada, todo o append seguinte
-                    // falhava com "engine LSN does not match"; e um seal nesse
-                    // estado (roll ou `seal_active`) catalogava o LSN `lsn` e
-                    // abria a cauda nova com `first_lsn = lsn` — o mesmo LSN
-                    // em dois segmentos e um arranque que recusa abrir. Depois
-                    // de um fsync falhado o estado da cache de páginas é
-                    // desconhecido; trata-se como o worker de GroupCommit já
-                    // trata: envenena o motor até ao arranque, que é quem
-                    // repara a cauda activa.
-                    let motivo = format!("fsync do append do LSN {lsn} falhou: {err}");
-                    tracing::error!(%motivo, "V6 foreground fsync failed; writes disabled");
-                    state.sync_error = Some(motivo);
-                    return Err(err);
+        } else {
+            state.dirty = true;
+        }
+        state.next_lsn = inicio + lote.len() as u64;
+        if let Ok(mut arvore) = self.arvore.lock() {
+            for r in &lote {
+                // Atrasada, é o `adiantar_arvore` que a leva até aqui.
+                if arvore.proximo_lsn() == r.lsn {
+                    arvore.acrescentar(r.lsn, r.hash);
                 }
             }
         }
-        if sync_now {
-            state.last_sync = Instant::now();
-        }
-        state.dirty = !sync_now;
-        state.next_lsn = state.next_lsn.saturating_add(1);
         self.metrics
             .append_bytes
-            .fetch_add(record_len, Ordering::Relaxed);
-        let episode = Arc::new(episode);
-        let _ = self.tail_tx.send((lsn, Arc::clone(&episode)));
-        Ok((lsn, episode))
+            .fetch_add(bytes, Ordering::Relaxed);
+        Ok((inicio..)
+            .zip(episodios)
+            .map(|(lsn, episode)| {
+                let episode = Arc::new(episode);
+                let _ = self.tail_tx.send((lsn, Arc::clone(&episode)));
+                (lsn, episode)
+            })
+            .collect())
     }
 
     fn seal_active_locked(&self, state: &mut V6State) -> Result<(), HeraclitusError> {
@@ -2997,6 +3227,7 @@ impl V6Log {
         // permanente que bloqueava escritas E leituras (revisão de 2026-10-03).
         state.dirty = false;
         state.last_sync = Instant::now();
+        state.duravel = state.next_lsn;
         state.ativo_pendente = Some(id.saturating_add(1));
         self.repor_ativo(state)?;
         Ok(())
@@ -3144,6 +3375,10 @@ impl Drop for V6Log {
             let _ = stop.send(());
         }
         if let Some(worker) = self.sync_worker.take() {
+            let _ = worker.join();
+        }
+        drop(self.arvore_stop.take());
+        if let Some(worker) = self.arvore_worker.take() {
             let _ = worker.join();
         }
     }
@@ -3349,6 +3584,7 @@ pub fn persisted_record_hash(lsn: Lsn, hlc: u64, payload: &[u8]) -> V6Result<[u8
 fn should_sync(policy: &FsyncPolicy, last_sync: Instant) -> bool {
     match policy {
         FsyncPolicy::Always => true,
+        FsyncPolicy::Shared => false,
         FsyncPolicy::GroupCommit { interval_ms } => {
             last_sync.elapsed() >= Duration::from_millis(*interval_ms)
         }
@@ -3899,7 +4135,7 @@ mod tests {
         .unwrap();
         {
             let mut state = log.lock_state().unwrap();
-            log.append_inner_locked(&mut state, event(1), None).unwrap();
+            log.append_um(&mut state, event(1), None).unwrap();
             // Model the pending tail even on a slow host where append itself
             // crossed the interval and performed a foreground sync.
             state.dirty = true;

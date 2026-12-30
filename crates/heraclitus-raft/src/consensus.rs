@@ -186,7 +186,8 @@ struct SmState {
     applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, BasicNode>,
     snapshot_idx: u64,
-    /// Nº de entradas Normal já aplicadas (= episódios que DEVEM estar no log).
+    /// Nº de episódios já aplicados, isto é, os que DEVEM estar no log. Uma
+    /// entrada simples vale um, um lote vale os que tem, uma recusada vale zero.
     /// Chave da recuperação de restart: se `log.head() > normals`, os episódios
     /// a mais foram aplicados num crash sem que o meta fosse gravado ⇒ o openraft
     /// vai re-aplicar essas entradas e nós saltamos o append (idempotência).
@@ -232,12 +233,25 @@ struct SmMeta {
 /// views derivadas de forma SÍNCRONA com o apply, preservando read-your-writes.
 pub type ApplyHook = Arc<dyn Fn(heraclitus_core::Lsn, &Episode) + Send + Sync>;
 
+/// Quem responde "a condição verifica-se agora?" no apply. Todos os nós têm de
+/// dar a mesma resposta sobre o mesmo log.
+pub type ConditionHook = Arc<
+    dyn Fn(&heraclitus_core::condicao::Condicao) -> Result<bool, heraclitus_core::HeraclitusError>
+        + Send
+        + Sync,
+>;
+
+/// Resposta de uma entrada que foi comitada mas não gravou nada, porque a
+/// condição dela já não se verificava.
+const RECUSADA: u64 = u64::MAX - 1;
+
 #[derive(Clone)]
 pub struct EpisodeStateMachine {
     log: Arc<AnyLog>,
     state: Arc<Mutex<SmState>>,
     sm_dir: Option<std::path::PathBuf>,
     on_apply: Option<ApplyHook>,
+    on_condition: Option<ConditionHook>,
     /// Directório temporário dos snapshots da máquina em memória (sem
     /// `sm_dir`), criado no primeiro uso e apagado quando a máquina morre.
     snapshots_tmp: Arc<Mutex<Option<tempfile::TempDir>>>,
@@ -251,8 +265,15 @@ impl EpisodeStateMachine {
             state: Arc::new(Mutex::new(SmState::default())),
             sm_dir: None,
             on_apply: None,
+            on_condition: None,
             snapshots_tmp: Arc::default(),
         }
+    }
+
+    /// Regista quem avalia as condições (ver [`ConditionHook`]).
+    pub fn with_condition_hook(mut self, hook: ConditionHook) -> Self {
+        self.on_condition = Some(hook);
+        self
     }
 
     /// Regista um hook invocado após cada episódio aplicado (ver [`ApplyHook`]).
@@ -322,6 +343,7 @@ impl EpisodeStateMachine {
         Ok(Self {
             log,
             on_apply: None,
+            on_condition: None,
             state: Arc::new(Mutex::new(SmState {
                 applied: meta.applied,
                 membership: meta.membership,
@@ -403,6 +425,57 @@ impl EpisodeStateMachine {
         crate::durable::fsync_dir(dir)
             .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
         Ok(())
+    }
+
+    /// Aplica um lote: todos os episódios, seguidos, ou nenhum.
+    fn aplicar_lote(&self, st: &mut SmState, bytes: &[u8]) -> Result<u64, String> {
+        let (mut episodios, condicoes, relogio) = decode_lote(bytes)?;
+        let (Some(primeiro), n) = (episodios.first().map(|e| e.id), episodios.len() as u64) else {
+            return Ok(RECUSADA);
+        };
+        if st.skip_normals > 0 {
+            // Já esteve aqui antes de uma queda. Se gravou, o episódio que está a
+            // seguir no log é o dele, e estão lá todos (o log não guarda meio
+            // lote); se não é, é porque foi recusado.
+            let inicio = st.normals;
+            let gravou = matches!(self.log.read(inicio), Ok(Some((_, e))) if e.id == primeiro);
+            st.ultimo_ts = None;
+            if !gravou {
+                return Ok(RECUSADA);
+            }
+            st.skip_normals = st.skip_normals.checked_sub(n).ok_or("lote a meio no log")?;
+            st.normals += n;
+            return Ok(inicio);
+        }
+        for c in &condicoes {
+            let avaliar = self
+                .on_condition
+                .as_ref()
+                .ok_or("gravação com condição num nó que não as sabe avaliar")?;
+            if !avaliar(c).map_err(|e| e.to_string())? {
+                return Ok(RECUSADA);
+            }
+        }
+        let lsn = self.log.head();
+        let mut anterior = match st.ultimo_ts {
+            Some(ts) => ts,
+            None => self.ts_da_cauda(lsn)?,
+        };
+        for e in &mut episodios {
+            anterior = carimbo_deterministico(anterior, relogio);
+            e.ts_hlc = anterior;
+        }
+        let gravados = self
+            .log
+            .so_v6()
+            .and_then(|l| l.append_lote_replicado(lsn, episodios))
+            .map_err(|e| e.to_string())?;
+        if let Some(hook) = &self.on_apply {
+            gravados.iter().for_each(|(lsn, e)| hook(*lsn, e));
+        }
+        st.normals += n;
+        st.ultimo_ts = Some(anterior);
+        Ok(lsn)
     }
 
     /// O `ts_hlc` do último episódio do log (0 num log vazio): o "anterior"
@@ -501,6 +574,11 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
                 EntryPayload::Membership(ref m) => {
                     st.membership = StoredMembership::new(Some(entry.log_id), m.clone());
                     u64::MAX
+                }
+                EntryPayload::Normal(ref bytes) if e_lote(bytes) => {
+                    self.aplicar_lote(&mut st, bytes).map_err(|e| {
+                        StorageError::from(StorageIOError::apply(entry.log_id, Self::io_err(e)))
+                    })?
                 }
                 EntryPayload::Normal(ref bytes) => {
                     st.normals += 1;
@@ -1030,6 +1108,47 @@ fn decode_entrada(bytes: &[u8]) -> Result<(Episode, Option<u64>), String> {
     Ok((decode(&bytes[ENVELOPE_HEADER..])?, Some(relogio)))
 }
 
+/// Um lote com as suas condições. Nós mais antigos param nesta entrada em vez de
+/// a saltarem: o cluster tem de estar todo na mesma versão antes de a usar.
+const ENVELOPE_LOTE: u8 = 2;
+
+fn e_lote(bytes: &[u8]) -> bool {
+    bytes.starts_with(&ENVELOPE_MAGIC) && bytes.get(4) == Some(&ENVELOPE_LOTE)
+}
+
+/// Como [`episode_bytes`], para vários episódios que entram todos ou nenhum, e
+/// só se as `condicoes` se verificarem quando a entrada for aplicada.
+pub fn lote_bytes(
+    episodios: &[Episode],
+    condicoes: &[heraclitus_core::condicao::Condicao],
+) -> Result<Vec<u8>, heraclitus_core::HeraclitusError> {
+    let ser = |e: String| heraclitus_core::HeraclitusError::Serialization(e);
+    // As condições vão em JSON: o alcance não é um tipo que o bincode saiba ler.
+    let condicoes = serde_json::to_vec(condicoes).map_err(|e| ser(e.to_string()))?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&ENVELOPE_MAGIC);
+    out.push(ENVELOPE_LOTE);
+    out.extend_from_slice(&relogio_fisico_hlc().to_le_bytes());
+    bincode::serde::encode_into_std_write((condicoes, episodios), &mut out, BINCODE_CFG)
+        .map_err(|e| ser(e.to_string()))?;
+    Ok(out)
+}
+
+type Lote = (Vec<Episode>, Vec<heraclitus_core::condicao::Condicao>, u64);
+
+fn decode_lote(bytes: &[u8]) -> Result<Lote, String> {
+    let relogio = bytes
+        .get(5..ENVELOPE_HEADER)
+        .and_then(|b| b.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or("entrada raft com lote truncado")?;
+    let ((condicoes, episodios), _): ((Vec<u8>, Vec<Episode>), usize) =
+        bincode::serde::decode_from_slice(&bytes[ENVELOPE_HEADER..], BINCODE_CFG)
+            .map_err(|e| e.to_string())?;
+    let condicoes = serde_json::from_slice(&condicoes).map_err(|e| e.to_string())?;
+    Ok((episodios, condicoes, relogio))
+}
+
 /// O carimbo do apply: `max(ts_anterior + 1, relógio_da_entrada)`.
 ///
 /// É o `Hlc::now` com o relógio físico local trocado pelo da entrada. Depende
@@ -1064,6 +1183,8 @@ pub fn production_config() -> Arc<openraft::Config> {
 pub enum SubmitOutcome {
     /// Comitado por quórum e aplicado localmente; LSN denso deste nó.
     Applied(heraclitus_core::Lsn),
+    /// Comitado, e a condição não se verificava: nada foi gravado.
+    Refused,
     /// Este nó não é o líder — escrever no líder indicado (se conhecido).
     NotLeader(Option<NodeId>),
 }
@@ -1076,6 +1197,7 @@ pub async fn submit_episode(
 ) -> Result<SubmitOutcome, String> {
     use openraft::error::ClientWriteError;
     match raft.client_write(bytes).await {
+        Ok(resp) if resp.data == RECUSADA => Ok(SubmitOutcome::Refused),
         Ok(resp) => Ok(SubmitOutcome::Applied(resp.data)),
         Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
             Ok(SubmitOutcome::NotLeader(f.leader_id))

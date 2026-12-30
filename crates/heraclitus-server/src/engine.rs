@@ -2,6 +2,7 @@
 //! All intelligence lives in the agent; this is just the riverbed.
 
 use heraclitus_compliance::{ComplianceDashboardSnapshot, RegulatoryState, RequirementEffect};
+use heraclitus_core::condicao::Condicao;
 use heraclitus_core::vm::{ConsistencyVirtualMachine, VmInstruction, VmState, VmVersion};
 use heraclitus_core::{
     Episode, EventKind, HeraclitusConfig, HeraclitusError, Lsn, ProductPoint, SegmentId,
@@ -221,6 +222,8 @@ fn is_audit_reserved(episode: &Episode) -> bool {
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied e o agente heraclitus-audit são reservados à meta-auditoria";
 
+mod gravacao;
+pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
 mod busca;
 #[cfg(not(feature = "search"))]
@@ -349,6 +352,8 @@ pub struct Engine {
     /// aqui (o líder do raft) em vez de irem direto ao log. Vazio = nó autónomo
     /// (o caminho normal). Preenchido uma vez por `set_replication`.
     replication: std::sync::OnceLock<Arc<dyn ReplRouter>>,
+    /// Quem assina o estado do log. `None` no formato antigo, que não tem árvore.
+    notario: Option<gravacao::Notario>,
     /// R16: serializa o par (ler head → append) das escritas H-VM, para que
     /// dois upserts concorrentes nunca carimbem o mesmo lsn na VmInstruction.
     hvm_lock: Mutex<()>,
@@ -434,8 +439,59 @@ pub trait ReplRouter: Send + Sync {
     /// Submete um episódio ao líder do raft e devolve o LSN denso quando fica
     /// comitado e aplicado localmente. Num não-líder devolve um erro com o hint.
     fn append(&self, episode: Episode) -> Result<Lsn, HeraclitusError>;
+    /// Submete vários episódios que entram todos, seguidos, ou nenhum, e devolve o
+    /// LSN do primeiro. `None` se alguma condição não se verificava na altura de
+    /// aplicar.
+    fn append_lote(
+        &self,
+        episodios: Vec<Episode>,
+        condicoes: Vec<Condicao>,
+    ) -> Result<Option<Lsn>, HeraclitusError>;
     /// Estado do nó no cluster (papel, líder atual, membros) para `/state`.
     fn status(&self) -> serde_json::Value;
+}
+
+/// O hash com que um reenvio se reconhece.
+///
+/// EventId/ts_hlc são gerados pelo destino e não participam do hash: um
+/// retry legítimo cria um Episode novo antes de chegar aqui.
+///
+/// A credencial que gravou também não: é posta pelo servidor, e com ela
+/// no hash o reenvio do mesmo facto por outra credencial (rotação, segunda
+/// instância do produtor) era recusado como conteúdo diferente. O hash
+/// antigo continua a ser aceite para os registos que já existem.
+fn hash_do_pedido(
+    episode: &Episode,
+    attrs: &std::collections::BTreeMap<String, String>,
+) -> Result<String, HeraclitusError> {
+    let mut canonical = blake3::Hasher::new();
+    serde_json::to_writer(
+        &mut canonical,
+        &(
+            &episode.agent_id,
+            &episode.session_id,
+            &episode.kind,
+            &episode.content,
+            &episode.embedding,
+            attrs,
+            &episode.valid_from,
+            &episode.valid_to,
+            &episode.parents,
+        ),
+    )
+    .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+    Ok(canonical.finalize().to_hex().to_string())
+}
+
+fn marcar_com_chave(episode: &mut Episode, key: &str) -> Result<(), HeraclitusError> {
+    let mut attrs = episode.attrs.clone();
+    attrs.remove(PRINCIPAL_ATTR);
+    let hash = hash_do_pedido(episode, &attrs)?;
+    episode
+        .attrs
+        .insert(IDEMPOTENCY_KEY_ATTR.into(), key.to_string());
+    episode.attrs.insert(IDEMPOTENCY_HASH_ATTR.into(), hash);
+    Ok(())
 }
 
 /// Wrapper so the same index object can be both registered as a View and
@@ -599,6 +655,8 @@ impl Engine {
             ));
             log
         };
+
+        let notario = gravacao::Notario::abrir(&config.signing_dir(), &log)?;
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;
@@ -858,6 +916,7 @@ impl Engine {
             memoria_acima_do_teto: std::sync::atomic::AtomicBool::new(false),
             audit_queries: config.audit_queries,
             audit_admin: config.audit_admin,
+            notario,
             replication: std::sync::OnceLock::new(),
             hvm_lock: Mutex::new(()),
             hvm_cache: Mutex::new(None),
@@ -3088,6 +3147,67 @@ impl Engine {
         &self.case_locks[indice]
     }
 
+    /// O registo que esta chave já gravou, se o pedido é o mesmo. Outro conteúdo
+    /// com a mesma chave é um conflito. Chamar com a tranca da chave na mão.
+    fn ja_gravado(
+        &self,
+        episode: &Episode,
+        key: &str,
+    ) -> Result<Option<(Lsn, String)>, HeraclitusError> {
+        // `.read()` e não `.write()`: `lookup` é `&self`. Tomar o lock de
+        // escrita aqui bloqueava o indexador durante toda a secção crítica —
+        // que inclui o append durável — por causa de uma consulta.
+        let previous = self
+            .attr
+            .read()
+            .unwrap()
+            .lookup(IDEMPOTENCY_KEY_ATTR, key)
+            .last()
+            .copied();
+        if let Some(lsn) = previous {
+            let (_, existing) = self
+                .log
+                .read(lsn)?
+                .ok_or_else(|| HeraclitusError::Corruption {
+                    context: "idempotency index".into(),
+                    detail: format!("LSN {lsn} ausente para a chave {key}"),
+                })?;
+            let mut sem_principal = episode.attrs.clone();
+            sem_principal.remove(PRINCIPAL_ATTR);
+            let payload_hash = hash_do_pedido(episode, &sem_principal)?;
+            let hash_com_principal = hash_do_pedido(episode, &episode.attrs)?;
+            let mut legacy = blake3::Hasher::new();
+            serde_json::to_writer(
+                &mut legacy,
+                &(
+                    &episode.agent_id,
+                    &episode.session_id,
+                    &episode.kind,
+                    &episode.content,
+                    &episode.embedding,
+                    &episode.attrs,
+                    &episode.valid_from,
+                    &episode.valid_to,
+                ),
+            )
+            .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+            let legacy_hash = legacy.finalize().to_hex().to_string();
+            if existing.parents == episode.parents
+                && existing.attrs.get(IDEMPOTENCY_HASH_ATTR).is_some_and(|h| {
+                    *h == payload_hash || *h == hash_com_principal || *h == legacy_hash
+                })
+            {
+                // O original pode ainda ir a caminho do disco.
+                self.log.confirmar(lsn)?;
+                return Ok(Some((lsn, existing.id.to_string())));
+            }
+            return Err(HeraclitusError::IdempotencyConflict {
+                key: key.to_string(),
+            });
+        }
+        Ok(None)
+    }
+
     /// `aceita_indice_parcial`: `true` SÓ para o Sentinel interno — ver
     /// `append_sentinel_derived` (auditoria recursiva 2026-10-03, iteração 2).
     fn append_idempotent_validated(
@@ -3136,90 +3256,11 @@ impl Engine {
             ));
         }
 
-        // EventId/ts_hlc são gerados pelo destino e não participam do hash: um
-        // retry legítimo cria um Episode novo antes de chegar aqui.
-        //
-        // A credencial que gravou também não: é posta pelo servidor, e com ela
-        // no hash o reenvio do mesmo facto por outra credencial (rotação, segunda
-        // instância do produtor) era recusado como conteúdo diferente. O hash
-        // antigo continua a ser aceite para os registos que já existem.
-        let hash_do_pedido = |attrs: &std::collections::BTreeMap<String, String>| {
-            let mut canonical = blake3::Hasher::new();
-            serde_json::to_writer(
-                &mut canonical,
-                &(
-                    &episode.agent_id,
-                    &episode.session_id,
-                    &episode.kind,
-                    &episode.content,
-                    &episode.embedding,
-                    attrs,
-                    &episode.valid_from,
-                    &episode.valid_to,
-                    &episode.parents,
-                ),
-            )
-            .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
-            Ok::<_, HeraclitusError>(canonical.finalize().to_hex().to_string())
-        };
-        let mut sem_principal = episode.attrs.clone();
-        sem_principal.remove(PRINCIPAL_ATTR);
-        let payload_hash = hash_do_pedido(&sem_principal)?;
-        let hash_com_principal = hash_do_pedido(&episode.attrs)?;
-
         let _guard = self.idempotency_shard(key).lock().unwrap();
-        // `.read()` e não `.write()`: `lookup` é `&self`. Tomar o lock de
-        // escrita aqui bloqueava o indexador durante toda a secção crítica —
-        // que inclui o append durável — por causa de uma consulta.
-        let previous = self
-            .attr
-            .read()
-            .unwrap()
-            .lookup(IDEMPOTENCY_KEY_ATTR, key)
-            .last()
-            .copied();
-        if let Some(lsn) = previous {
-            let (_, existing) = self
-                .log
-                .read(lsn)?
-                .ok_or_else(|| HeraclitusError::Corruption {
-                    context: "idempotency index".into(),
-                    detail: format!("LSN {lsn} ausente para a chave {key}"),
-                })?;
-            let mut legacy = blake3::Hasher::new();
-            serde_json::to_writer(
-                &mut legacy,
-                &(
-                    &episode.agent_id,
-                    &episode.session_id,
-                    &episode.kind,
-                    &episode.content,
-                    &episode.embedding,
-                    &episode.attrs,
-                    &episode.valid_from,
-                    &episode.valid_to,
-                ),
-            )
-            .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
-            let legacy_hash = legacy.finalize().to_hex().to_string();
-            if existing.parents == episode.parents
-                && existing.attrs.get(IDEMPOTENCY_HASH_ATTR).is_some_and(|h| {
-                    *h == payload_hash || *h == hash_com_principal || *h == legacy_hash
-                })
-            {
-                return Ok((lsn, true, existing.id.to_string()));
-            }
-            return Err(HeraclitusError::IdempotencyConflict {
-                key: key.to_string(),
-            });
+        if let Some((lsn, id)) = self.ja_gravado(&episode, key)? {
+            return Ok((lsn, true, id));
         }
-
-        episode
-            .attrs
-            .insert(IDEMPOTENCY_KEY_ATTR.into(), key.to_string());
-        episode
-            .attrs
-            .insert(IDEMPOTENCY_HASH_ATTR.into(), payload_hash);
+        marcar_com_chave(&mut episode, key)?;
         // O id é o do próprio Episode: nem o log nem o raft o reatribuem.
         // Antes relia-se o registo acabado de escrever só para o obter — no
         // V6 uma leitura pontual percorre o segmento activo desde o cabeçalho
@@ -3255,9 +3296,12 @@ impl Engine {
         // views ainda não. Um checkpoint que caísse aqui persistia um watermark
         // à frente de um LSN por aplicar (auditoria 2026-09-05, A07). Read
         // lock: dois appends nunca esperam um pelo outro.
-        let _voo = self.begin_indexing();
-        let (lsn, stamped) = self.log.append_shared(episode)?;
+        let voo = self.begin_indexing();
+        let (lsn, stamped) = self.log.append_por_confirmar(episode)?;
         self.index_applied_shared(lsn, stamped);
+        // Quem espera pelo disco já não segura a tranca.
+        drop(voo);
+        self.log.confirmar(lsn)?;
         Ok(lsn)
     }
 

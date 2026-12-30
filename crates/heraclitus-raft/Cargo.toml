@@ -42,6 +42,7 @@ tokio = { workspace = true, optional = true, features = ["fs"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
+serde_json = { workspace = true }
 serde = { workspace = true, optional = true }
 crc32fast = { workspace = true }
 # Directório dos snapshots da máquina em memória (sem `sm_dir`).

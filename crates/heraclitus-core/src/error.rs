@@ -53,6 +53,23 @@ pub enum HeraclitusError {
     )]
     ModuleDisabled { module: String, installed: bool },
 
+    /// Este nó ainda não pode responder a isto, e outro pedido mais tarde (ou a
+    /// outro nó) pode. O texto diz o que falta.
+    #[error("not ready: {0}")]
+    NotReady(String),
+
+    /// A condição de uma gravação não se verificou: há uma versão mais nova (ou
+    /// já há uma, quando se pediu que não houvesse).
+    #[error(
+        "condition failed: the latest record with {atributo} = {valor} is {}",
+        ultimo.map_or("none".to_string(), |l| format!("LSN {l}"))
+    )]
+    ConditionFailed {
+        atributo: String,
+        valor: String,
+        ultimo: Option<u64>,
+    },
+
     /// A memória dos índices passou do `index_memory_budget_bytes` com a
     /// política `reject_writes`. Repetível: o append pode ser tentado de novo
     /// quando a memória voltar abaixo do teto.

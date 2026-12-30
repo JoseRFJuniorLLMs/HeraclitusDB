@@ -172,6 +172,15 @@ pub struct SegmentInit {
     pub storage_namespace_id: StorageNamespaceId,
 }
 
+/// Um registo por gravar: já codificado e com o hash canónico calculado.
+#[derive(Clone, Copy)]
+pub struct RegistoNovo<'a> {
+    pub lsn: Lsn,
+    pub hlc: u64,
+    pub payload: &'a [u8],
+    pub hash: &'a [u8; 32],
+}
+
 impl RawSegmentWriter {
     /// Cria o ficheiro e escreve o `FileHeaderV6`.
     pub fn create(path: &Path, init: SegmentInit) -> V6Result<Self> {
@@ -355,11 +364,28 @@ impl RawSegmentWriter {
         payload: &[u8],
         canonical_record_hash: &[u8; 32],
     ) -> V6Result<()> {
-        if payload.len() > HARD_MAX_RECORD_BYTES {
+        self.append_lote(&[RegistoNovo {
+            lsn,
+            hlc,
+            payload,
+            hash: canonical_record_hash,
+        }])
+    }
+
+    /// Acrescenta vários registos numa só escrita: se falhar, nenhum fica.
+    pub fn append_lote(&mut self, lote: &[RegistoNovo<'_>]) -> V6Result<()> {
+        if lote.iter().any(|r| r.payload.len() > HARD_MAX_RECORD_BYTES) {
             return Err(corrupt("hrkl v6 raw writer", "record exceeds hard maximum"));
         }
         self.recusar_se_envenenado()?;
-        let bytes = encode_raw_record(lsn, hlc, payload);
+        let mut bytes = Vec::with_capacity(
+            lote.iter()
+                .map(|r| RAW_RECORD_HEADER_LEN + r.payload.len())
+                .sum(),
+        );
+        for r in lote {
+            encode_raw_record_into(&mut bytes, r.lsn, r.hlc, r.payload);
+        }
         if let Err(e) = self.escrever(&bytes) {
             // Nenhum estado foi actualizado ainda; basta o ficheiro voltar a
             // terminar em `bytes_written` para o retry do mesmo LSN cair no
@@ -370,22 +396,24 @@ impl RawSegmentWriter {
             }
             return Err(e.into());
         }
-        self.offsets.push(self.bytes_written);
-        self.bytes_written += bytes.len() as u64;
+        for r in lote {
+            self.offsets.push(self.bytes_written);
+            self.bytes_written += (RAW_RECORD_HEADER_LEN + r.payload.len()) as u64;
 
-        if lsn != self.next_expected_lsn {
-            self.contiguous = false;
+            if r.lsn != self.next_expected_lsn {
+                self.contiguous = false;
+            }
+            self.next_expected_lsn = r.lsn.saturating_add(1);
+            if self.record_count > 0 && r.hlc < self.max_hlc {
+                self.monotonic_hlc = false;
+            }
+            self.min_lsn = self.min_lsn.min(r.lsn);
+            self.max_lsn = self.max_lsn.max(r.lsn);
+            self.min_hlc = self.min_hlc.min(r.hlc);
+            self.max_hlc = self.max_hlc.max(r.hlc);
+            self.record_count += 1;
+            self.acc.push_record_hash(r.hash);
         }
-        self.next_expected_lsn = lsn.saturating_add(1);
-        if self.record_count > 0 && hlc < self.max_hlc {
-            self.monotonic_hlc = false;
-        }
-        self.min_lsn = self.min_lsn.min(lsn);
-        self.max_lsn = self.max_lsn.max(lsn);
-        self.min_hlc = self.min_hlc.min(hlc);
-        self.max_hlc = self.max_hlc.max(hlc);
-        self.record_count += 1;
-        self.acc.push_record_hash(canonical_record_hash);
         Ok(())
     }
 
@@ -420,6 +448,12 @@ impl RawSegmentWriter {
     /// novas escritas.
     pub fn is_poisoned(&self) -> bool {
         self.envenenado
+    }
+
+    /// Outro punho do mesmo ficheiro, para o sincronizar sem parar quem escreve.
+    pub fn outro_punho(&self) -> V6Result<File> {
+        self.recusar_se_envenenado()?;
+        Ok(self.file.try_clone()?)
     }
 
     pub fn sync(&mut self) -> V6Result<()> {
@@ -1003,6 +1037,49 @@ fn validate_raw_footer(footer: &FooterV6, records: &[RawRecord]) -> V6Result<()>
         ));
     }
     Ok(())
+}
+
+/// Retira do fim da cauda um lote tudo-ou-nada que não chegou inteiro ao disco.
+///
+/// `posicao` lê de um payload a sua posição no lote, `(índice, total)`, a contar
+/// de um. Chamar só depois de [`repair_active_tail`]. O lote é escrito e
+/// confirmado de uma vez, por isso um lote a meio abaixo do limite confirmado
+/// não é uma queda, é um ficheiro mexido, e o arranque recusa.
+pub(super) fn cortar_lote_incompleto(
+    path: &Path,
+    posicao: impl Fn(&[u8]) -> V6Result<Option<(usize, usize)>>,
+) -> V6Result<()> {
+    let scan = scan_raw_segment(path)?;
+    let Some(ultimo) = scan.records.last() else {
+        return Ok(());
+    };
+    let Some((indice, total)) = posicao(&ultimo.payload)? else {
+        return Ok(());
+    };
+    if indice >= total {
+        return Ok(());
+    }
+    let ficam = scan.records.len().checked_sub(indice).ok_or_else(|| {
+        corrupt(
+            "hrkl v6 raw recovery",
+            "an all-or-nothing batch starts before its segment",
+        )
+    })?;
+    let at = FILE_HEADER_LEN as u64
+        + scan.records[..ficam]
+            .iter()
+            .map(|r| (RAW_RECORD_HEADER_LEN + r.payload.len()) as u64)
+            .sum::<u64>();
+    if matches!(confirmado_de(path, scan.header.segment_id)?, Confirmado::Ate(n) if n > at) {
+        return Err(corrupt(
+            "hrkl v6 raw recovery",
+            format!(
+                "an all-or-nothing batch has {indice} of {total} records inside the part of the \
+                 log already confirmed on disk"
+            ),
+        ));
+    }
+    cortar_cauda(path, &scan, at).map(|_| ())
 }
 
 /// Quarentena seguida de corte em `at`.

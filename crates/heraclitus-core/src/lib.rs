@@ -7,6 +7,7 @@
 pub mod artifact_registry;
 pub mod canonical;
 pub mod capability;
+pub mod condicao;
 pub mod config;
 pub mod consistency;
 pub mod contracts;

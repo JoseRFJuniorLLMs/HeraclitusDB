@@ -136,4 +136,5 @@ windows-service = { workspace = true }
 tracing-appender = { workspace = true }
 
 [dev-dependencies]
+futures = "0.3"
 tempfile = { workspace = true }

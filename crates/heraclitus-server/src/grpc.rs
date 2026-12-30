@@ -1,10 +1,11 @@
 //! The gRPC service over the engine.
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Gravado, Pedido};
 use crate::modulos::SentinelRuntime;
 #[cfg(not(feature = "soc"))]
 use crate::modulos::{Modulo, Presenca};
-use heraclitus_core::{AccessRole, Episode, EventKind, ProductPoint};
+use heraclitus_core::condicao::{Condicao, DOC_ATTR};
+use heraclitus_core::{data, AccessRole, Episode, EventKind, ProductPoint};
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
 use heraclitus_query::alcance::Alcance;
@@ -65,11 +66,54 @@ fn status_do_append(e: heraclitus_core::HeraclitusError) -> Status {
             Status::resource_exhausted(e.to_string())
         }
         heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+        // O código que diz "não repita igual: leia primeiro o que mudou".
+        heraclitus_core::HeraclitusError::ConditionFailed { .. } => {
+            Status::failed_precondition(e.to_string())
+        }
+        heraclitus_core::HeraclitusError::NotReady(_) => Status::unavailable(e.to_string()),
         e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
             Status::failed_precondition(e.to_string())
         }
         _ => internal(e),
     }
+}
+
+/// O registo está gravado e só o comprovante falhou: quem repete a gravação sem
+/// chave de idempotência duplica.
+fn sem_comprovante(lsn: u64) -> impl Fn(heraclitus_core::HeraclitusError) -> Status {
+    move |e| {
+        let s = status_do_append(e);
+        Status::new(
+            s.code(),
+            format!(
+                "gravado no LSN {lsn}, mas sem comprovante; peça-o com Prove em vez de gravar \
+                 outra vez: {}",
+                s.message()
+            ),
+        )
+    }
+}
+
+/// Um instante de validade: ISO 8601 ou milissegundos desde 1970. Vazio, nenhum.
+///
+/// Antes de 1970 vale o mesmo que 1970, que é onde as consultas por validade
+/// começam.
+#[allow(clippy::result_large_err)]
+fn instante(campo: &str, texto: &str) -> Result<Option<u64>, Status> {
+    if texto.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(ms) = texto.parse::<u64>() {
+        return Ok(Some(ms));
+    }
+    data::ler_iso(texto, data::Fuso::UTC)
+        .map(|d| Some(u64::try_from(d.ms).unwrap_or(0)))
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "{campo} = '{texto}' não é uma data: use 2026-03-10, \
+                 2026-03-10T14:30:00-03:00 ou milissegundos desde 1970"
+            ))
+        })
 }
 
 /// Itens por `AppendBatch` (o lote inteiro continua sob `MAX_REQUEST_BYTES`).
@@ -125,12 +169,25 @@ impl Service {
     /// o `Append` e para cada item do `AppendBatch`, para as duas portas nunca
     /// divergirem no que aceitam.
     #[allow(clippy::result_large_err)]
-    fn episodio_do_pedido(
-        &self,
-        r: pb::AppendRequest,
-        principal: &str,
-    ) -> Result<(Episode, String), Status> {
-        let idempotency_key = r.idempotency_key.clone();
+    fn episodio_do_pedido(&self, r: pb::AppendRequest, principal: &str) -> Result<Pedido, Status> {
+        let condicao = r
+            .expect
+            .map(|c| {
+                if c.value.is_empty() {
+                    return Err(Status::invalid_argument("expect.value está vazio"));
+                }
+                Ok(Condicao {
+                    atributo: if c.attr.is_empty() {
+                        DOC_ATTR.into()
+                    } else {
+                        c.attr
+                    },
+                    valor: c.value,
+                    ultimo: c.last_lsn,
+                    alcance: Vec::new(),
+                })
+            })
+            .transpose()?;
         let kind = match r.kind.as_str() {
             "" | "Observation" => EventKind::Observation,
             "Action" => EventKind::Action,
@@ -140,6 +197,15 @@ impl Service {
         };
         let mut e = Episode::new(r.agent_id, kind, r.content);
         e.session_id = r.session_id;
+        e.valid_from = instante("valid_from", &r.valid_from)?;
+        e.valid_to = instante("valid_to", &r.valid_to)?;
+        if let (Some(de), Some(ate)) = (e.valid_from, e.valid_to) {
+            if de > ate {
+                return Err(Status::invalid_argument(
+                    "valid_from é posterior a valid_to",
+                ));
+            }
+        }
         if !(r.hyp.is_empty() && r.sph.is_empty() && r.euc.is_empty()) {
             // Auditoria 2026-09-05, vaga 2 (R60): incomparável = recusado à
             // entrada. Este é o ÚNICO sítio de produção onde se constrói um
@@ -200,7 +266,11 @@ impl Service {
                     .map_err(|_| Status::invalid_argument("bad parent ULID"))?,
             );
         }
-        Ok((e, idempotency_key))
+        Ok(Pedido {
+            episodio: e,
+            chave: r.idempotency_key,
+            condicao,
+        })
     }
 }
 
@@ -211,22 +281,32 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::AppendRequest>,
     ) -> Result<Response<pb::AppendResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Writer)?;
-        let (e, idempotency_key) = self.episodio_do_pedido(req.into_inner(), &principal.name)?;
+        let r = req.into_inner();
+        let comprovante = r.receipt;
+        let pedido = self.episodio_do_pedido(r, &principal.name)?;
         // `append` BLOQUEIA (fsync do log e, com replicação, o commit por quórum
         // do raft). Correr isso num worker assíncrono estagnaria o reactor sob
         // escrita concorrente — daí `spawn_blocking`, o padrão correto para uma
         // operação bloqueante dentro de um handler async.
         let engine = self.engine.clone();
-        let result =
-            tokio::task::spawn_blocking(move || engine.append_de(&principal, e, &idempotency_key))
-                .await
-                .map_err(internal)?
+        tokio::task::spawn_blocking(move || {
+            let g = engine
+                .gravar(&principal, pedido)
                 .map_err(status_do_append)?;
-        Ok(Response::new(pb::AppendResponse {
-            lsn: result.0,
-            deduplicated: result.1,
-            event_id: result.2,
-        }))
+            let receipt = if comprovante {
+                engine.evidencia(&[g.lsn]).map_err(sem_comprovante(g.lsn))?
+            } else {
+                String::new()
+            };
+            Ok(Response::new(pb::AppendResponse {
+                lsn: g.lsn,
+                deduplicated: g.repetido,
+                event_id: g.id,
+                receipt,
+            }))
+        })
+        .await
+        .map_err(internal)?
     }
 
     /// Vários appends numa só ida e volta (otimizacao-20m §3.6, conferido em
@@ -244,7 +324,11 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::AppendBatchRequest>,
     ) -> Result<Response<pb::AppendBatchResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Writer)?;
-        let items = req.into_inner().items;
+        let pb::AppendBatchRequest {
+            items,
+            atomic,
+            receipt,
+        } = req.into_inner();
         if items.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
                 "lote com {} itens excede o tecto de {MAX_BATCH_ITEMS}",
@@ -264,11 +348,22 @@ impl pb::heraclitus_server::Heraclitus for Service {
         for (i, item) in items.into_iter().enumerate() {
             let com_indice =
                 |s: Status| Status::new(s.code(), format!("item {i}: {}", s.message()));
-            let (e, key) = self
+            if item.receipt {
+                return Err(com_indice(Status::invalid_argument(
+                    "num lote o comprovante é um só: peça-o no lote",
+                )));
+            }
+            let pedido = self
                 .episodio_do_pedido(item, &principal.name)
                 .map_err(com_indice)?;
+            if pedido.condicao.is_some() && !atomic {
+                return Err(com_indice(Status::invalid_argument(
+                    "`expect` só se aceita num lote com `atomic`",
+                )));
+            }
+            let (e, key) = (&pedido.episodio, &pedido.chave);
             self.engine
-                .validar_append(&e, &key)
+                .validar_append(e, key)
                 .map_err(|err| com_indice(status_do_append(err)))?;
             if let Some(p) = &e.embedding {
                 let esta = (p.hyp.len(), p.sph.len(), p.euc.len());
@@ -288,28 +383,55 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     "idempotency_key '{key}' repetida no mesmo lote"
                 ))));
             }
-            episodios.push((e, key));
+            episodios.push(pedido);
         }
         let engine = self.engine.clone();
         let resultado = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(episodios.len());
-            for (i, (e, key)) in episodios.into_iter().enumerate() {
-                match engine.append_de(&principal, e, &key) {
-                    Ok((lsn, deduplicated, event_id)) => out.push(pb::AppendResponse {
-                        lsn,
-                        deduplicated,
-                        event_id,
-                    }),
-                    Err(err) => return Err((i, out.len(), err)),
+            let resposta = |g: Gravado| pb::AppendResponse {
+                lsn: g.lsn,
+                deduplicated: g.repetido,
+                event_id: g.id,
+                receipt: String::new(),
+            };
+            let out: Vec<_> = if atomic {
+                engine
+                    .gravar_junto(&principal, episodios)
+                    .map_err(|err| (None, 0, err))?
+                    .into_iter()
+                    .map(resposta)
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity(episodios.len());
+                for (i, p) in episodios.into_iter().enumerate() {
+                    match engine.gravar(&principal, p) {
+                        Ok(g) => out.push(resposta(g)),
+                        Err(err) => return Err((Some(i), out.len(), err)),
+                    }
                 }
-            }
-            Ok(out)
+                out
+            };
+            let comprovante = if receipt && !out.is_empty() {
+                let lsns: Vec<_> = out.iter().map(|r| r.lsn).collect();
+                engine.evidencia(&lsns).map(Some)
+            } else {
+                Ok(None)
+            };
+            Ok((out, comprovante))
         })
         .await
         .map_err(internal)?;
         match resultado {
-            Ok(results) => Ok(Response::new(pb::AppendBatchResponse { results })),
-            Err((i, gravados, err)) => {
+            Ok((results, comprovante)) => {
+                let ultimo = results.last().map_or(0, |r| r.lsn);
+                Ok(Response::new(pb::AppendBatchResponse {
+                    results,
+                    receipt: comprovante
+                        .map_err(sem_comprovante(ultimo))?
+                        .unwrap_or_default(),
+                }))
+            }
+            Err((None, _, err)) => Err(status_do_append(err)),
+            Err((Some(i), gravados, err)) => {
                 let s = status_do_append(err);
                 Err(Status::new(
                     s.code(),
@@ -367,6 +489,52 @@ impl pb::heraclitus_server::Heraclitus for Service {
         Ok(Response::new(pb::QueryResponse {
             json: v.to_string(),
         }))
+    }
+
+    async fn prove(
+        &self,
+        req: Request<pb::ProveRequest>,
+    ) -> Result<Response<pb::ProveResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        let lsns = req.into_inner().lsns;
+        if lsns.len() > MAX_BATCH_ITEMS {
+            return Err(Status::invalid_argument(format!(
+                "{} registos excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
+                lsns.len()
+            )));
+        }
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || {
+            // Fora do alcance responde-se como a um registo que não existe.
+            let resultado = lsns
+                .iter()
+                .try_for_each(|&lsn| match engine.log.read(lsn)? {
+                    Some((_, e)) if principal.ve(&e) => Ok(()),
+                    _ => Err(heraclitus_core::HeraclitusError::Query(format!(
+                        "o LSN {lsn} não existe"
+                    ))),
+                })
+                .and_then(|()| engine.evidencia(&lsns));
+            engine.leitura_auditada(&format!("gRPC Prove {lsns:?}"), &principal.name, resultado)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::ProveResponse { json }))
+    }
+
+    async fn signed_state(
+        &self,
+        req: Request<pb::SignedStateRequest>,
+    ) -> Result<Response<pb::SignedStateResponse>, Status> {
+        crate::auth::require(&req, AccessRole::Reader)?;
+        let conhecido = req.into_inner().known_size;
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || engine.estado_assinado(conhecido))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::SignedStateResponse { json }))
     }
 
     async fn recall(
@@ -1368,7 +1536,10 @@ mod testes_dimensao_do_embedding {
     }
 
     fn lote(itens: Vec<pb::AppendRequest>) -> Request<pb::AppendBatchRequest> {
-        let mut req = Request::new(pb::AppendBatchRequest { items: itens });
+        let mut req = Request::new(pb::AppendBatchRequest {
+            items: itens,
+            ..Default::default()
+        });
         req.extensions_mut().insert(Principal {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),

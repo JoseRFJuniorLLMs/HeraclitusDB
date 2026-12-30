@@ -66,6 +66,71 @@ pub const EVIDENCE_COMMITMENT_ATTR: &str = "__heraclitus_evidence_commitment";
 /// Sal do [`EVIDENCE_COMMITMENT_ATTR`]. Nunca fica em claro com cifra ligada.
 pub const EVIDENCE_SALT_ATTR: &str = "__heraclitus_evidence_salt";
 
+/// Compromisso `BLAKE3(domínio || sal || registo em claro)` de um registo
+/// cifrado. Fica em claro, e portanto dentro do que a árvore prova: é o que
+/// permite entregar a alguém o texto de um registo sem lhe dar a chave de todos
+/// os do mesmo agente. O sal ([`SAL_ATTR`]) vai cifrado, e destruir a chave
+/// leva-o: o compromisso que sobra não confirma um palpite.
+pub const COMPROMISSO_ATTR: &str = "__heraclitus_commitment";
+const SAL_ATTR: &str = "__heraclitus_salt";
+const DOMINIO_COMPROMISSO: &[u8] = b"HRKL6:COMMITMENT:V1";
+
+/// A posição de um registo num lote tudo-ou-nada: `<id do lote>/<posição>/<total>`,
+/// a contar de um. Fica em claro para o arranque reconhecer um lote que não
+/// chegou inteiro ao disco sem precisar da chave.
+pub const LOTE_ATTR: &str = "__heraclitus_batch";
+
+pub(crate) fn marcar_lote(id: &str, episodios: &mut [Episode]) {
+    let total = episodios.len();
+    if total < 2 {
+        return;
+    }
+    for (i, e) in episodios.iter_mut().enumerate() {
+        e.attrs
+            .insert(LOTE_ATTR.into(), format!("{id}/{}/{total}", i + 1));
+    }
+}
+
+/// `(posição, total)`, se o episódio faz parte de um lote.
+pub fn posicao_no_lote(e: &Episode) -> Option<(usize, usize)> {
+    let mut p = e.attrs.get(LOTE_ATTR)?.split('/').skip(1);
+    Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+}
+
+fn compromisso(sal: &[u8], episode: &Episode) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(DOMINIO_COMPROMISSO);
+    h.update(sal);
+    h.update(&em_claro(episode));
+    *h.finalize().as_bytes()
+}
+
+/// O episódio nos bytes canónicos, com o LSN a zero: o compromisso calcula-se
+/// antes de ele existir, e quem o liga ao registo é a folha da árvore.
+fn em_claro(episode: &Episode) -> Vec<u8> {
+    v6::bytes_canonicos(0, episode.ts_hlc, episode.id.0.to_bytes(), episode)
+}
+
+/// O sal e o texto em claro que abrem o compromisso de um registo persistido.
+/// `None` se não está cifrado, se é de uma versão sem compromisso ou se a chave
+/// já não existe.
+pub(crate) fn abrir_compromisso(
+    persistido: &Episode,
+    keystore: Option<&KeyStore>,
+) -> Result<Option<v6::Abertura>, HeraclitusError> {
+    if !persistido.attrs.contains_key(COMPROMISSO_ATTR) {
+        return Ok(None);
+    }
+    let mut e = persistido.clone();
+    let Some(sal) = decifrar(&mut e, keystore)?.as_deref().and_then(hex_decode) else {
+        return Ok(None);
+    };
+    Ok(Some(v6::Abertura {
+        sal,
+        canonico: em_claro(&e),
+    }))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SensitiveFields {
     attrs: std::collections::BTreeMap<String, String>,
@@ -79,7 +144,7 @@ fn is_public_technical_attr(name: &str) -> bool {
         // sobreviviam ao crypto-shred. O hash cobre o conteúdo sem sal: bastava
         // para confirmar um palpite sobre um registo "apagado". Os registos
         // antigos continuam a ler-se; os novos cifram-nos com o resto.
-        EVIDENCE_COMMITMENT_ATTR
+        EVIDENCE_COMMITMENT_ATTR | COMPROMISSO_ATTR | LOTE_ATTR
     )
 }
 
@@ -447,18 +512,24 @@ pub(crate) fn encode_storage_payload_v6(
                 .map_err(|e| HeraclitusError::Crypto(format!("Keystore Isolation Fault: {e:?}")))?;
             let stored_content =
                 heraclitus_crypto::seal_record(&key, &episode.content, &content_ctx(episode));
-            let public_attrs = episode
+            let sal: [u8; 16] = rand::random();
+            let mut public_attrs = episode
                 .attrs
                 .iter()
                 .filter(|(k, _)| is_public_technical_attr(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
+            public_attrs.insert(
+                COMPROMISSO_ATTR.into(),
+                hex_encode(&compromisso(&sal, episode)),
+            );
             let sensitive = SensitiveFields {
                 attrs: episode
                     .attrs
                     .iter()
                     .filter(|(k, _)| !is_public_technical_attr(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
+                    .chain([(SAL_ATTR.to_string(), hex_encode(&sal))])
                     .collect(),
                 embedding: episode.embedding.clone(),
             };
@@ -466,9 +537,8 @@ pub(crate) fn encode_storage_payload_v6(
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
             let sealed_fields =
                 heraclitus_crypto::seal_record(&key, &encoded, &fields_ctx(episode));
-            let mut attrs = public_attrs;
-            attrs.insert(ENCRYPTED_FIELDS_ATTR.into(), hex_encode(&sealed_fields));
-            (stored_content, attrs, None)
+            public_attrs.insert(ENCRYPTED_FIELDS_ATTR.into(), hex_encode(&sealed_fields));
+            (stored_content, public_attrs, None)
         }
         None => (
             episode.content.clone(),
@@ -593,14 +663,25 @@ pub fn decrypt_storage_episode_in_place(
     ep: &mut Episode,
     keystore: Option<&KeyStore>,
 ) -> Result<(), HeraclitusError> {
+    decifrar(ep, keystore).map(|_| ())
+}
+
+/// Decifra no lugar e devolve, em hexadecimal, o sal do compromisso. O episódio
+/// fica como foi entregue para gravar: sem sal e sem compromisso.
+fn decifrar(
+    ep: &mut Episode,
+    keystore: Option<&KeyStore>,
+) -> Result<Option<String>, HeraclitusError> {
     let Some(ks) = keystore else {
-        return Ok(());
+        return Ok(None);
     };
     let encrypted_content = heraclitus_crypto::is_encrypted(&ep.content);
     let encrypted_fields = ep.attrs.remove(ENCRYPTED_FIELDS_ATTR);
     if !encrypted_content && encrypted_fields.is_none() {
-        return Ok(());
+        return Ok(None);
     }
+
+    ep.attrs.remove(COMPROMISSO_ATTR);
 
     // Auditoria recursiva 2026-10-03, iteração 1: `try_get` e não `get`. O
     // `get` devolvia `None` também em qualquer falha de I/O no ficheiro da
@@ -616,7 +697,7 @@ pub fn decrypt_storage_episode_in_place(
             ep.attrs.remove(SHREDDED_ATTR);
             ep.attrs.insert(KEY_MISSING_ATTR.into(), "true".into());
         }
-        return Ok(());
+        return Ok(None);
     };
 
     // Auditoria recursiva 2026-10-03, iteração 1: depois de um shred, um
@@ -638,7 +719,7 @@ pub fn decrypt_storage_episode_in_place(
             Some(opened) => ep.content = opened,
             None if ks.was_shredded(&ep.agent_id) => {
                 apply_shredded_tombstone(ep);
-                return Ok(());
+                return Ok(None);
             }
             None => {
                 return Err(HeraclitusError::Crypto(format!(
@@ -661,7 +742,7 @@ pub fn decrypt_storage_episode_in_place(
             Some(opened) => opened,
             None if ks.was_shredded(&ep.agent_id) => {
                 apply_shredded_tombstone(ep);
-                return Ok(());
+                return Ok(None);
             }
             None => {
                 return Err(HeraclitusError::Crypto(format!(
@@ -670,13 +751,15 @@ pub fn decrypt_storage_episode_in_place(
                 )))
             }
         };
-        let (sensitive, _): (SensitiveFields, usize) =
+        let (mut sensitive, _): (SensitiveFields, usize) =
             bincode::serde::decode_from_slice(&opened, BINCODE_CFG)
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+        let sal = sensitive.attrs.remove(SAL_ATTR);
         ep.attrs.extend(sensitive.attrs);
         ep.embedding = sensitive.embedding;
+        return Ok(sal);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn initialize_legacy_policy_from_log(
@@ -1670,7 +1753,9 @@ impl Log {
                                 tentative_lsn += 1;
 
                                 match &fsync_policy {
-                                    FsyncPolicy::Always => sync_required = true,
+                                    FsyncPolicy::Always | FsyncPolicy::Shared => {
+                                        sync_required = true
+                                    }
                                     FsyncPolicy::GroupCommit { interval_ms } => {
                                         if active.last_sync.elapsed().as_millis() as u64
                                             >= *interval_ms

@@ -115,6 +115,9 @@ async fn serve_inner(
     boot.banner(env!("CARGO_PKG_VERSION"));
     let fsync = match &config.fsync {
         FsyncPolicy::Always => "fsync sempre (durabilidade máxima)".to_string(),
+        FsyncPolicy::Shared => {
+            "cada gravação confirmada no disco, com fsync partilhado".to_string()
+        }
         FsyncPolicy::GroupCommit { interval_ms } => format!("group-commit a cada {interval_ms}ms"),
     };
     boot.info_line("Dados", &config.data_dir.display().to_string());
