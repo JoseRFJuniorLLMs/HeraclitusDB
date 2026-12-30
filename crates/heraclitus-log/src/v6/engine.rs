@@ -726,10 +726,11 @@ impl V6Log {
                             {
                                 state.dirty = false;
                             }
-                            if state.dirty && (stopping || state.last_sync.elapsed() >= period) {
-                                if state.sincronizar().is_err() {
-                                    break;
-                                }
+                            if state.dirty
+                                && (stopping || state.last_sync.elapsed() >= period)
+                                && state.sincronizar().is_err()
+                            {
+                                break;
                             }
                             if stopping {
                                 break;
@@ -3784,7 +3785,7 @@ pub(super) fn next_lsn_from_manifest(manifest: &DatabaseManifest) -> V6Result<Ls
         .map(|v| v.unwrap_or(0))
 }
 
-fn next_segment_id(manifest: &DatabaseManifest) -> SegmentId {
+pub(super) fn next_segment_id(manifest: &DatabaseManifest) -> SegmentId {
     manifest
         .segments_v2
         .iter()

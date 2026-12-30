@@ -6,7 +6,7 @@ mod comum;
 use comum::{chave, cred, refazer, Servidor};
 use heraclitus_client::{AppendOptions, Expect};
 use heraclitus_core::{AccessRole, AccessScope, FsyncPolicy, HeraclitusConfig};
-use heraclitus_proof::{avancar, conferir, ChavePublica, Conteudo, Erro};
+use heraclitus_proof::{avancar, conferir, Conteudo, Erro};
 use std::path::Path;
 use tonic::Code;
 

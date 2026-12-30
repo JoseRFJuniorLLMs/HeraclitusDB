@@ -35,7 +35,7 @@ impl Servidor {
     async fn novo() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [addr, rest, consola] = l.map(|l| l.local_addr().unwrap().to_string());
+        let [addr, rest, _] = l.map(|l| l.local_addr().unwrap().to_string());
         let so_processo = AccessScope::new([
             ("orgao", vec!["saude"]),
             ("processo", vec!["2026-1", "2026-2"]),

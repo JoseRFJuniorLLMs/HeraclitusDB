@@ -63,7 +63,7 @@ async fn recusas_ficam_no_log_e_a_revogacao_vale_sem_reinicio() {
         ("auditor", "auditor"),
     ];
     gravar_credenciais(&cred, &todos);
-    let [grpc, rest, consola] = portos();
+    let [grpc, rest, _] = portos();
     let config = HeraclitusConfig {
         data_dir: dir.path().join("data"),
         grpc_addr: grpc.clone(),

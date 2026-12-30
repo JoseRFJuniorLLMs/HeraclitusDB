@@ -3372,6 +3372,7 @@ dependencies = [
  "heraclitus-index-vector",
  "heraclitus-log",
  "heraclitus-manifold",
+ "heraclitus-proof",
  "heraclitus-tier",
  "rand 0.8.7",
  "ratatui",

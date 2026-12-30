@@ -78,11 +78,8 @@ fn guardar(state: &Mutex<V6State>, arvore: &Mutex<Arvore>) -> Result<(), Heracli
             .lock()
             .map_err(|_| HeraclitusError::StorageEngine("árvore envenenada".into()))?
             .preparar_checkpoint();
-        match checkpoint {
-            // Avariada: já está no registo, e o arranque trata dela.
-            Err(_) => None,
-            Ok(c) => c,
-        }
+        // Avariada: já está no registo, e o arranque trata dela.
+        checkpoint.unwrap_or_default()
     };
     checkpoint.map_or(Ok(()), |c| c.gravar())
 }
@@ -189,6 +186,11 @@ impl V6Log {
             tamanho,
             raiz: arvore.raiz(tamanho)?,
         })
+    }
+
+    /// A raiz quando o log tinha `n` registos.
+    pub fn raiz_com(&self, n: u64) -> Result<Hash, HeraclitusError> {
+        self.arvore()?.raiz(n)
     }
 
     /// A prova de que o estado com `n` registos continua o que tinha `m`.

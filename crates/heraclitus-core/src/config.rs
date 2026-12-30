@@ -372,7 +372,7 @@ impl AccessScope {
 }
 
 /// Durability policy for the append path (§3.2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum FsyncPolicy {
     /// fsync on every append. Slowest, strongest.
@@ -384,13 +384,8 @@ pub enum FsyncPolicy {
     /// Every append is acknowledged only after its record is on disk, like
     /// `Always`, but concurrent writers share one fsync. A record becomes
     /// readable just before that fsync returns.
+    #[default]
     Shared,
-}
-
-impl Default for FsyncPolicy {
-    fn default() -> Self {
-        FsyncPolicy::Shared
-    }
 }
 
 /// On-disk log format selected when the database is opened.

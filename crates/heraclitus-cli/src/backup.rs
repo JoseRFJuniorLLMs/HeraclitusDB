@@ -1,18 +1,25 @@
 //! `heraclitus backup` — cópia, conferência e restauro do directório de dados.
 //!
-//! Só existia em PowerShell. O formato é o mesmo (`heraclitus-backup/2`): uma
-//! cópia feita num lado confere-se e restaura-se no outro.
+//! O formato é o do script do Windows (`heraclitus-backup/2`): uma cópia feita num
+//! lado confere-se e restaura-se no outro.
 //!
-//! A cópia segura a trava do log do princípio ao fim. Com um servidor a correr é
-//! recusada, em vez de produzir uma cópia que parece boa.
+//! Copia-se com o servidor a gravar: ver [`heraclitus_log::v6::copia`]. Cada cópia
+//! é completa por si. Uma cópia incremental partilha com a anterior, por ligação
+//! dura, os segmentos que não mudaram: só ocupa a diferença, e apagar a anterior
+//! não a estraga.
 //!
 //! # O que fica de fora, de propósito
 //!
-//! - `keys`: o apagamento deste banco é destruir a chave. Uma cópia que as
-//!   levasse desfazia-o. Guardam-se à parte, em custódia própria.
-//! - `views`: estado derivado; reconstrói-se do log.
+//! - `keys` e `signing`: o apagamento deste banco é destruir a chave, e quem tem a
+//!   chave de assinatura fala pela base. Vão para outra pasta, com `backup keys`.
+//! - `views` e `hvm.hbt`: estado derivado, com texto em claro numa base que não
+//!   cifre; reconstrói-se do log.
+//! - `raft` e `raft-sm`: a identidade de um nó num cluster. Repor um voto antigo
+//!   podia eleger dois líderes; um nó restaurado entra de novo no cluster.
 
+use heraclitus_crypto::KeyStore;
 use heraclitus_log::trava::{TravaDoLog, FICHEIRO_DE_TRAVA};
+use heraclitus_log::v6::{self, V6Log};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -20,7 +27,18 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const FORMATO: &str = "heraclitus-backup/2";
-const FORA: [&str; 2] = ["keys", "views"];
+const FORMATO_DAS_CHAVES: &str = "heraclitus-keys/1";
+const FORA: [&str; 6] = ["keys", "signing", "views", "hvm.hbt", "raft", "raft-sm"];
+const PREFIXO: &str = "heraclitus-backup-";
+const PREFIXO_DAS_CHAVES: &str = "heraclitus-keys-";
+/// Do log v6, o que a restauração refaz.
+const DERIVADOS_DO_LOG: [&str; 5] = [
+    "segments",
+    "manifests",
+    v6::duravel::FICHEIRO,
+    "tree.hrkt",
+    "tree.ckpt",
+];
 
 type Res<T> = Result<T, String>;
 
@@ -34,11 +52,10 @@ fn agora_nanos() -> u64 {
         .map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// `backup create <dados> --to <pasta>`.
-pub fn criar(dados: &Path, destino: &Path) -> Res<String> {
+/// Junta o directório de destino a `dados` e recusa que um contenha o outro.
+fn destino_a_parte(dados: &Path, destino: &Path) -> Res<(PathBuf, PathBuf)> {
     let dados = em(dados, dados.canonicalize())?;
-    let log = dados.join("log");
-    if !log.is_dir() {
+    if !dados.join("log").is_dir() {
         return Err(format!(
             "{} não é um directório de dados do HeraclitusDB (não tem `log`)",
             dados.display()
@@ -49,66 +66,184 @@ pub fn criar(dados: &Path, destino: &Path) -> Res<String> {
     if destino.starts_with(&dados) || dados.starts_with(&destino) {
         return Err("a origem e o destino não podem conter um ao outro".into());
     }
-    let trava = TravaDoLog::adquirir(&log).map_err(|e| e.to_string())?;
+    Ok((dados, destino))
+}
 
-    let copia = destino.join(format!("heraclitus-backup-{}", carimbo()));
+/// Quem encontrar a cópia e as chaves no mesmo sítio lê a base toda.
+fn recusar_mistura(destino: &Path, prefixo: &str) -> Res<()> {
+    let ha = |d: &Path| nomes(d).is_ok_and(|v| v.iter().any(|n| n.starts_with(prefixo)));
+    if ha(destino) || destino.parent().is_some_and(ha) {
+        return Err(format!(
+            "{} já guarda a outra metade ({prefixo}*). A cópia dos dados e a das chaves não podem \
+             ficar no mesmo sítio: quem o encontrasse lia tudo. Escolha outro lugar, de preferência \
+             outro disco com outro dono",
+            destino.display()
+        ));
+    }
+    Ok(())
+}
+
+/// `backup create <dados> --to <pasta> [--incremental]`.
+pub fn criar(dados: &Path, destino: &Path, incremental: bool) -> Res<String> {
+    let (dados, destino) = destino_a_parte(dados, destino)?;
+    recusar_mistura(&destino, PREFIXO_DAS_CHAVES)?;
+    let log = dados.join("log");
+    let e_v6 = matches!(crate::raiz_do_log(&dados), Ok(crate::RaizDoLog::V6(_)));
+    // O formato antigo só se copia parado.
+    let trava = if e_v6 {
+        None
+    } else {
+        Some(TravaDoLog::adquirir(&log).map_err(|e| e.to_string())?)
+    };
+    let anterior = if incremental && e_v6 {
+        ultima_copia(&destino, &log)?
+    } else {
+        None
+    };
+
+    let copia = destino.join(format!("{PREFIXO}{}", carimbo()));
     if copia.exists() {
         return Err(format!("já existe: {}", copia.display()));
     }
     let payload = copia.join("data");
     em(&payload, std::fs::create_dir_all(&payload))?;
     let mut ficheiros = BTreeMap::new();
+    // O log por último: um recibo ou um selo na cópia fala sempre de registos que
+    // também lá estão.
     for nome in nomes(&dados)? {
-        if !FORA.contains(&nome.as_str()) {
+        let e_o_log = e_v6 && nome == "log";
+        if !e_o_log && !FORA.contains(&nome.as_str()) {
             copiar(&dados, &payload, Path::new(&nome), &mut ficheiros)?;
+        }
+    }
+    let mut head = None;
+    let mut ligados = 0usize;
+    if e_v6 {
+        for nome in nomes(&log)? {
+            if !DERIVADOS_DO_LOG.contains(&nome.as_str()) {
+                let rel = Path::new("log").join(nome);
+                copiar(&dados, &payload, &rel, &mut ficheiros)?;
+            }
+        }
+        let base = anterior.as_ref().map(|a| a.pasta.join("data/log"));
+        let c = v6::copia::copiar(&log, &payload.join("log"), base.as_deref())
+            .map_err(|e| e.to_string())?;
+        head = Some(c.head);
+        ligados = c.ligados.len();
+        for rel in &c.ficheiros {
+            let rel = format!("log/{rel}");
+            // O resumo de um ficheiro ligado já se calculou quando se copiou.
+            let conhecido = anterior
+                .as_ref()
+                .filter(|_| c.ligados.contains(&rel[4..]))
+                .and_then(|a| a.ficheiros.get(&rel).cloned());
+            let r = match conhecido {
+                Some(r) => r,
+                None => em(&payload.join(&rel), resumo(&payload.join(&rel)))?,
+            };
+            ficheiros.insert(rel, r);
         }
     }
     drop(trava);
 
-    let lista: Vec<Value> = ficheiros
-        .iter()
-        .map(|(p, (n, h))| json!({"path": p, "length": n, "sha256": h}))
-        .collect();
-    let manifesto = json!({
+    let mut manifesto = json!({
         "format": FORMATO,
-        "created_utc": heraclitus_core::data::rfc3339_utc(
-            agora_nanos()
-        ),
+        "created_utc": heraclitus_core::data::rfc3339_utc(agora_nanos()),
         "source": dados.display().to_string(),
         "excluded": FORA,
         "keystore_included": false,
-        "files": lista,
     });
-    // O manifesto por último e por renomeação: uma cópia interrompida fica sem
-    // ele e nunca passa na conferência.
+    manifesto["head_lsn"] = json!(head);
+    manifesto["linked_to"] = json!(anterior.as_ref().map(|a| &a.nome));
+    gravar_manifesto(&copia, manifesto, &ficheiros)?;
+
+    // Numa incremental, o que se ligou já foi conferido e pode ser enorme.
+    let conferencia = match &anterior {
+        Some(a) => format!(
+            "incremental sobre {}: {ligados} ficheiros já lá estavam e {} são novos\n\
+             Confira a cópia inteira de vez em quando com `heraclitus backup verify`.\n",
+            a.nome,
+            ficheiros.len() - ligados
+        ),
+        None if incremental => format!(
+            "não havia cópia anterior desta base; fica completa\n{}",
+            conferir(&copia)?
+        ),
+        None => conferir(&copia)?,
+    };
+    let mut avisos = String::new();
+    if dados.join("keys").is_dir() {
+        avisos += "\nATENÇÃO: a pasta `keys` NÃO vai na cópia. Sem ela o conteúdo cifrado não se \
+                   lê. Guarde-a à parte com `heraclitus backup keys`.\n";
+    }
+    Ok(format!("cópia: {}\n{conferencia}{avisos}", copia.display()))
+}
+
+struct Anterior {
+    nome: String,
+    pasta: PathBuf,
+    ficheiros: Ficheiros,
+}
+
+/// A cópia completa mais recente em `destino` que seja da mesma base.
+fn ultima_copia(destino: &Path, log: &Path) -> Res<Option<Anterior>> {
+    let espaco = |log: &Path| {
+        let store = v6::manifest::ManifestStore::open_read_only(log.join("manifests"))?;
+        Ok::<_, heraclitus_core::HeraclitusError>(
+            store.load()?.map(|m| m.manifest.storage_namespace_id),
+        )
+    };
+    let Some(desta) = espaco(log).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    for nome in nomes(destino)?.into_iter().rev() {
+        let pasta = destino.join(&nome);
+        if !nome.starts_with(PREFIXO)
+            || espaco(&pasta.join("data/log")).ok().flatten() != Some(desta)
+        {
+            continue;
+        }
+        // Uma cópia interrompida não tem manifesto.
+        if let Ok((_, ficheiros)) = ler_manifesto(&pasta, FORMATO) {
+            return Ok(Some(Anterior {
+                nome,
+                pasta,
+                ficheiros,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// O manifesto por último e por renomeação: uma cópia interrompida fica sem ele e
+/// nunca passa na conferência.
+fn gravar_manifesto(copia: &Path, mut manifesto: Value, ficheiros: &Ficheiros) -> Res<()> {
+    manifesto["files"] = ficheiros
+        .iter()
+        .map(|(p, (n, h))| json!({"path": p, "length": n, "sha256": h}))
+        .collect();
     let caminho = copia.join("manifest.json");
     let tmp = copia.join("manifest.json.tmp");
     let texto = serde_json::to_vec_pretty(&manifesto).map_err(|e| e.to_string())?;
     em(&tmp, escrever(&tmp, &texto))?;
     em(&caminho, std::fs::rename(&tmp, &caminho))?;
-    em(&copia, sincronizar_pasta(&copia))?;
-
-    let conferencia = conferir(&copia)?;
-    let chaves = if dados.join("keys").is_dir() {
-        "\nATENÇÃO: a pasta `keys` NÃO vai na cópia. Sem ela o conteúdo cifrado não se lê: \
-         guarde-a à parte, em lugar próprio.\n"
-    } else {
-        ""
-    };
-    Ok(format!("cópia: {}\n{conferencia}{chaves}", copia.display()))
+    em(copia, sincronizar_pasta(copia))
 }
 
-/// `backup verify <cópia>`: cada ficheiro contra o manifesto, e depois o log.
-pub fn conferir(copia: &Path) -> Res<String> {
+fn ler_manifesto(copia: &Path, formato: &str) -> Res<(Value, Ficheiros)> {
     let caminho = copia.join("manifest.json");
     let bruto = em(&caminho, std::fs::read(&caminho))?;
     // O `Set-Content -Encoding utf8` do PowerShell 5.1 escreve um BOM.
     let bruto = bruto.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bruto);
     let m: Value = em(&caminho, serde_json::from_slice(bruto))?;
-    if m["format"] != FORMATO {
-        return Err(format!("formato de cópia desconhecido: {}", m["format"]));
+    if m["format"] != formato {
+        return Err(format!(
+            "{}: o formato é {} e não \"{formato}\"",
+            caminho.display(),
+            m["format"]
+        ));
     }
-    let mut esperados = BTreeMap::new();
+    let mut ficheiros = BTreeMap::new();
     for f in m["files"].as_array().ok_or("manifesto sem `files`")? {
         let (Some(p), Some(n), Some(h)) = (
             f["path"].as_str(),
@@ -117,8 +252,14 @@ pub fn conferir(copia: &Path) -> Res<String> {
         ) else {
             return Err("entrada ilegível no manifesto da cópia".into());
         };
-        esperados.insert(p.to_owned(), (n, h.to_ascii_lowercase()));
+        ficheiros.insert(p.to_owned(), (n, h.to_ascii_lowercase()));
     }
+    Ok((m, ficheiros))
+}
+
+/// Cada ficheiro de `copia/data` contra o manifesto.
+fn conferir_ficheiros(copia: &Path, formato: &str) -> Res<(Value, usize)> {
+    let (m, esperados) = ler_manifesto(copia, formato)?;
     let payload = copia.join("data");
     let mut actuais = BTreeMap::new();
     percorrer(&payload, Path::new(""), &mut |rel| {
@@ -136,16 +277,96 @@ pub fn conferir(copia: &Path) -> Res<String> {
     if let Some(p) = actuais.keys().find(|p| !esperados.contains_key(*p)) {
         return Err(format!("a mais na cópia: {p}"));
     }
-    let log = crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?;
+    Ok((m, actuais.len()))
+}
+
+/// `backup verify <cópia>`: cada ficheiro contra o manifesto, e depois o log.
+pub fn conferir(copia: &Path) -> Res<String> {
+    let (m, n) = conferir_ficheiros(copia, FORMATO)?;
+    let payload = copia.join("data");
+    let log = if m["head_lsn"] == json!(0) {
+        "a base ainda não tinha registos".into()
+    } else {
+        crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
+    };
+    Ok(format!("{n} ficheiros conferem com o manifesto\n{log}\n"))
+}
+
+/// `backup keys <dados> --to <pasta>`: as chaves, para outro lugar.
+pub fn chaves(dados: &Path, destino: &Path) -> Res<String> {
+    let (dados, destino) = destino_a_parte(dados, destino)?;
+    recusar_mistura(&destino, PREFIXO)?;
+    let pastas: Vec<_> = ["keys", "signing"]
+        .into_iter()
+        .filter(|p| dados.join(p).is_dir())
+        .collect();
+    if pastas.is_empty() {
+        return Err("esta base não tem chaves próprias: nem cifra, nem assina".into());
+    }
+    let copia = destino.join(format!("{PREFIXO_DAS_CHAVES}{}", carimbo()));
+    let payload = copia.join("data");
+    em(&copia, std::fs::create_dir(&copia))?;
+    em(&copia, so_o_dono(&copia, 0o700))?;
+    em(&payload, std::fs::create_dir(&payload))?;
+    // Com o servidor a correr, uma chave pode nascer ou ser destruída a meio.
+    // Repete-se até duas leituras seguidas serem iguais.
+    let mut antes = None;
+    let ficheiros = loop {
+        let mut agora = BTreeMap::new();
+        for p in &pastas {
+            if payload.join(p).exists() {
+                em(&payload.join(p), std::fs::remove_dir_all(payload.join(p)))?;
+            }
+            match copiar(&dados, &payload, Path::new(p), &mut agora) {
+                // Um ficheiro que desapareceu entre a lista e a leitura.
+                Err(_) if antes.is_some() => continue,
+                r => r?,
+            }
+        }
+        if antes.as_ref() == Some(&agora) {
+            break agora;
+        }
+        antes = Some(agora);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    percorrer(&payload, Path::new(""), &mut |rel| {
+        let p = payload.join(rel);
+        em(&p, so_o_dono(&p, 0o600))
+    })?;
+    let n = ficheiros.len();
+    let manifesto = json!({
+        "format": FORMATO_DAS_CHAVES,
+        "created_utc": heraclitus_core::data::rfc3339_utc(agora_nanos()),
+        "source": dados.display().to_string(),
+    });
+    gravar_manifesto(&copia, manifesto, &ficheiros)?;
     Ok(format!(
-        "{} ficheiros conferem com o manifesto\n{log}\n",
-        actuais.len()
+        "chaves: {} ({n} ficheiros)\n\nQuem tiver esta pasta lê o conteúdo cifrado e assina em \
+         nome da base. Guarde-a longe da cópia dos dados.\n\nRepita depois de cada apagamento de \
+         titular e destrua as anteriores: uma cópia antiga ainda tem a chave dele.\n",
+        copia.display()
     ))
+}
+
+/// O que se faz às chaves num restauro.
+#[derive(Debug, Default)]
+pub struct Chaves {
+    /// A pasta feita por `backup keys`.
+    pub copia: Option<PathBuf>,
+    /// Pastas `keys` (ou cópias de chaves) mais recentes, com os apagamentos.
+    pub apagamentos: Vec<PathBuf>,
+    /// Aceita que apagamentos posteriores à cópia se percam.
+    pub aceitar_antigas: bool,
 }
 
 /// `backup restore <cópia> --to <destino>`. O destino não pode existir: um
 /// restauro nunca escreve por cima de uma base.
-pub fn restaurar(copia: &Path, destino: &Path) -> Res<String> {
+pub fn restaurar(
+    copia: &Path,
+    destino: &Path,
+    chaves: &Chaves,
+    estado: Option<(&Path, &str)>,
+) -> Res<String> {
     if destino.exists() {
         return Err(format!(
             "{} já existe; o restauro nunca escreve por cima",
@@ -153,6 +374,18 @@ pub fn restaurar(copia: &Path, destino: &Path) -> Res<String> {
         ));
     }
     conferir(copia)?;
+    let (m, _) = ler_manifesto(copia, FORMATO)?;
+    let quando = m["created_utc"].as_str().unwrap_or("data desconhecida");
+    if let Some(c) = &chaves.copia {
+        conferir_ficheiros(c, FORMATO_DAS_CHAVES)?;
+        if chaves.apagamentos.is_empty() && !chaves.aceitar_antigas {
+            return Err(format!(
+                "os titulares apagados depois de {quando} voltariam a ler-se nesta base: a cópia \
+                 não sabe deles.\nIndique com --erasures-from a pasta `keys` mais recente que \
+                 tiver, ou aceite-o com --accept-older-keys e repita depois esses apagamentos"
+            ));
+        }
+    }
     let payload = copia.join("data");
     // Para uma pasta provisória e só depois para o nome final, para um restauro
     // interrompido não parecer uma base pronta.
@@ -168,14 +401,137 @@ pub fn restaurar(copia: &Path, destino: &Path) -> Res<String> {
     for nome in nomes(&payload)? {
         copiar(&payload, &tmp, Path::new(&nome), &mut ficheiros)?;
     }
+    let mut nota = String::new();
+    if let Some(c) = &chaves.copia {
+        let mut postas = BTreeMap::new();
+        for p in nomes(&c.join("data"))? {
+            copiar(&c.join("data"), &tmp, Path::new(&p), &mut postas)?;
+        }
+        nota = apagar_outra_vez(&tmp, chaves)?;
+    }
+    let e_v6 = matches!(crate::raiz_do_log(&tmp), Ok(crate::RaizDoLog::V6(_)));
+    if e_v6 {
+        // Abrir é a prova de que arranca, e refaz a árvore de histórico.
+        let log = V6Log::open(
+            tmp.join("log"),
+            64 << 20,
+            heraclitus_core::FsyncPolicy::Always,
+        )
+        .map_err(|e| format!("a base restaurada não abre: {e}"))?;
+        while log.adiantar_arvore(1_000_000).map_err(|e| e.to_string())? > 0 {}
+        if let Some((ficheiro, chave)) = estado {
+            nota += &confere_com_o_estado(&log, ficheiro, chave)?;
+        }
+    } else if estado.is_some() {
+        return Err("--state só se aplica a uma base no formato actual".into());
+    }
     em(destino, std::fs::rename(&tmp, destino))?;
-    let log = crate::verify(destino).map_err(|e| format!("log restaurado: {e}"))?;
+    let falta = if chaves.copia.is_none() {
+        "\nSe a base de origem cifrava, reponha a pasta `keys` a partir da sua custódia antes de \
+         arrancar, de preferência com --keys. As chaves de titulares apagados não se repõem: o \
+         apagamento tem de sobreviver ao restauro.\n"
+    } else {
+        ""
+    };
     Ok(format!(
-        "restaurado em {} ({} ficheiros)\n{log}\n\nSe a base de origem cifrava, reponha a pasta \
-         `keys` a partir da sua custódia antes de arrancar. As chaves de titulares apagados não \
-         se repõem: o apagamento tem de sobreviver ao restauro.\n",
+        "restaurado em {} ({} ficheiros), tal como estava em {quando}\n{nota}{falta}",
         destino.display(),
-        ficheiros.len()
+        ficheiros.len(),
+    ))
+}
+
+/// Destrói na base restaurada as chaves de quem já tinha sido apagado, segundo o
+/// próprio log e segundo as pastas de chaves mais recentes.
+fn apagar_outra_vez(base: &Path, chaves: &Chaves) -> Res<String> {
+    let pasta = base.join("keys");
+    if !pasta.is_dir() {
+        return Ok(String::new());
+    }
+    let ks = em(&pasta, KeyStore::open(&pasta))?;
+    let mut apagadas = 0u64;
+    let mut nota = String::new();
+    for p in &chaves.apagamentos {
+        // Aceita a pasta `keys`, um directório de dados ou uma cópia de chaves.
+        let origem = ["data/keys", "keys", ""]
+            .iter()
+            .map(|s| p.join(s))
+            .find(|d| d.is_dir() && (d.ends_with("keys") || tem_chaves(d)))
+            .ok_or_else(|| format!("{} não é uma pasta de chaves", p.display()))?;
+        apagadas += em(&origem, ks.herdar_apagamentos(&origem))?;
+    }
+    if matches!(crate::raiz_do_log(base), Ok(crate::RaizDoLog::V6(_))) {
+        let log = V6Log::open_with_keystore(
+            base.join("log"),
+            64 << 20,
+            heraclitus_core::FsyncPolicy::Always,
+            Some(ks.clone()),
+        )
+        .map_err(|e| format!("a base restaurada não abre com estas chaves: {e}"))?;
+        // Recibos de apagamento escritos com uma chave que esta cópia não tem.
+        let mut ilegiveis = 0u64;
+        let mut de = 0;
+        loop {
+            let lote = log
+                .scan_capped(de, log.head(), 4096)
+                .map_err(|e| e.to_string())?;
+            let Some((ultimo, _)) = lote.last() else {
+                break;
+            };
+            de = ultimo + 1;
+            for (_, e) in &lote {
+                ilegiveis += u64::from(
+                    e.agent_id == "heraclitus-privacy"
+                        && e.content == heraclitus_crypto::KEY_MISSING,
+                );
+                let recibo = matches!(&e.kind, heraclitus_core::EventKind::Custom(k) if k == "PrivacyErasureReceipt");
+                if let Some(h) = e.attrs.get("subject_key_hash").filter(|_| recibo) {
+                    apagadas += u64::from(em(&pasta, ks.apagar_por_resumo(h))?);
+                }
+            }
+        }
+        if ilegiveis > 0 && chaves.apagamentos.is_empty() {
+            nota = format!(
+                "ATENÇÃO: a base registou {ilegiveis} apagamentos de titulares que esta cópia das \
+                 chaves é antiga demais para ler. Esses titulares voltaram a ler-se. Repita os \
+                 apagamentos ou restaure com --erasures-from\n"
+            );
+        }
+    }
+    Ok(format!(
+        "{nota}chaves repostas; {apagadas} de titulares já apagados foram destruídas outra vez\n"
+    ))
+}
+
+fn tem_chaves(d: &Path) -> bool {
+    nomes(d).is_ok_and(|v| {
+        v.iter()
+            .any(|n| n.ends_with(".key") || n.ends_with(".shredded"))
+    })
+}
+
+/// O estado assinado que alguém guardou tem de estar no histórico restaurado.
+fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String> {
+    let chave = match chave.strip_prefix('@') {
+        Some(f) => em(Path::new(f), std::fs::read_to_string(f))?,
+        None => chave.into(),
+    };
+    let chave = heraclitus_proof::ChavePublica::ler(&chave).map_err(|e| e.to_string())?;
+    let nota = em(ficheiro, std::fs::read_to_string(ficheiro))?;
+    let e = heraclitus_proof::Estado::abrir(&nota, &chave).map_err(|e| e.to_string())?;
+    let aqui = log.estado_duravel().map_err(|e| e.to_string())?;
+    if aqui.base != e.base_lsn || aqui.tamanho < e.tamanho {
+        return Err(format!(
+            "o estado assinado tem {} registos e a cópia só tem {}: é anterior a ele",
+            e.tamanho, aqui.tamanho
+        ));
+    }
+    let raiz = log.raiz_com(e.tamanho).map_err(|e| e.to_string())?;
+    if raiz != e.raiz {
+        return Err("a cópia NÃO confere com o estado assinado: o histórico não é o mesmo".into());
+    }
+    Ok(format!(
+        "confere com o estado assinado de {}: os {} registos dele são estes\n",
+        e.hora, e.tamanho
     ))
 }
 
@@ -259,6 +615,20 @@ fn passar(de: &mut impl Read, para: &mut impl Write) -> std::io::Result<(u64, St
         total,
         h.finalize().iter().map(|b| format!("{b:02x}")).collect(),
     ))
+}
+
+/// Só no Unix: no Windows a pasta herda as permissões de onde está.
+fn so_o_dono(p: &Path, modo: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(modo))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, modo);
+        Ok(())
+    }
 }
 
 fn escrever(p: &Path, dados: &[u8]) -> std::io::Result<()> {

@@ -192,14 +192,11 @@ fn copia_confere_se_restaura_se_e_nunca_leva_as_chaves() {
     std::fs::write(dados.join("views/text.ckpt"), b"derivado").unwrap();
 
     let criar = || cli(&[p("backup"), p("create"), &dados, p("--to"), &copias]);
-    let aberta = criar();
-    assert!(!aberta.ok, "o log ainda está aberto: {}", aberta.texto);
-    assert!(aberta.texto.contains("já está aberto"), "{}", aberta.texto);
-    drop(log);
-
+    // Copia-se com o log aberto por outro.
     let feita = criar();
     assert!(feita.ok, "{}", feita.texto);
     assert!(feita.texto.contains("`keys` NÃO vai"), "{}", feita.texto);
+    drop(log);
     let copia = std::fs::read_dir(&copias).unwrap().next().unwrap();
     let copia = copia.unwrap().path();
     let conteudo = fotografia(&copia);
@@ -244,6 +241,7 @@ fn copia_confere_se_restaura_se_e_nunca_leva_as_chaves() {
 }
 
 /// Sem a keystore, a exportação de uma base cifrada dizia "selecção vazia".
+#[cfg(feature = "agent")]
 #[test]
 fn exporta_evidencia_de_uma_base_cifrada() {
     use heraclitus_agent::store::{AnyLogEvidenceStore, EvidenceLog};

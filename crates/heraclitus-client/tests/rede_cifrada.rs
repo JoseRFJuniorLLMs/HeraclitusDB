@@ -77,7 +77,7 @@ async fn com_servidor<F: std::future::Future>(
     let (cert, chave) = ca.emitir("localhost");
     std::fs::write(dir.path().join("s.crt"), cert).unwrap();
     std::fs::write(dir.path().join("s.key"), chave).unwrap();
-    let [grpc, rest, consola] = portos();
+    let [grpc, rest, _] = portos();
     let mut config = HeraclitusConfig {
         data_dir: dir.path().join("data"),
         grpc_addr: grpc.clone(),

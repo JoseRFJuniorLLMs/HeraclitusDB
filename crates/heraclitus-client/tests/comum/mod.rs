@@ -2,9 +2,7 @@
 #![allow(dead_code)]
 
 use heraclitus_client::Client;
-use heraclitus_core::{
-    AccessCredential, AccessRole, AccessScope, Episode, EventKind, FsyncPolicy, HeraclitusConfig,
-};
+use heraclitus_core::{AccessCredential, AccessRole, AccessScope, FsyncPolicy, HeraclitusConfig};
 use heraclitus_proof::ChavePublica;
 use std::path::Path;
 use std::time::{Duration, Instant};

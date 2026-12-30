@@ -54,7 +54,7 @@ pub(crate) fn sentinel_op(
         },
         "sentinel-approve" | "sentinel-deny" => match sentinel {
             Some(runtime) => {
-                let body = serde_json::from_str::<serde_json::Value>(&arg);
+                let body = serde_json::from_str::<serde_json::Value>(arg);
                 let result = body
                     .ok()
                     .and_then(|body| {

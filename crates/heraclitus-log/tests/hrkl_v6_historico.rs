@@ -14,7 +14,7 @@ fn ev(i: u64) -> Episode {
         format!("conteúdo {i}").into_bytes(),
     );
     e.attrs.insert("doc_id".into(), format!("doc-{i}"));
-    e.valid_from = (i % 2 == 0).then_some(i);
+    e.valid_from = i.is_multiple_of(2).then_some(i);
     e
 }
 
@@ -63,12 +63,16 @@ fn prova_em_cauda_selado_e_empacotado_com_e_sem_cifra() {
     for cifra in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let log = abrir(dir.path(), 4096, cifra, FsyncPolicy::Always);
-        (0..60).for_each(|i| drop(log.append(ev(i)).unwrap()));
+        (0..60).for_each(|i| {
+            log.append(ev(i)).unwrap();
+        });
         let antes = conferir_tudo(&log);
         log.pack_pending(heraclitus_log::v6::PackingProfile::Balanced)
             .unwrap();
         assert_eq!(conferir_tudo(&log), antes);
-        (60..90).for_each(|i| drop(log.append(ev(i)).unwrap()));
+        (60..90).for_each(|i| {
+            log.append(ev(i)).unwrap();
+        });
         let depois = conferir_tudo(&log);
         assert!(arvore::verificar_consistencia(
             antes.tamanho,
@@ -103,7 +107,9 @@ fn destruir_a_chave_nao_mexe_na_prova_e_fecha_o_conteudo() {
         Some(ks.clone()),
     )
     .unwrap();
-    (0..6).for_each(|i| drop(log.append(ev(i)).unwrap()));
+    (0..6).for_each(|i| {
+        log.append(ev(i)).unwrap();
+    });
     let e = log.estado_duravel().unwrap();
     let antes = log.provar(&[0], &e).unwrap().remove(0);
     assert!(antes.registo.abertura.is_some());
@@ -131,7 +137,9 @@ fn o_estado_nunca_vai_a_frente_do_disco() {
             interval_ms: 3_600_000,
         },
     );
-    (0..5).for_each(|i| drop(log.append(ev(i)).unwrap()));
+    (0..5).for_each(|i| {
+        log.append(ev(i)).unwrap();
+    });
     assert_eq!(log.estado_duravel().unwrap().tamanho, 0);
     log.persistir_ate(2).unwrap();
     // O fsync leva tudo o que já lá está.
@@ -161,7 +169,9 @@ fn escritores_ao_mesmo_tempo_com_fsync_partilhado() {
 fn lote_inteiro_ou_nada_mesmo_cortado_em_qualquer_byte() {
     let dir = tempfile::tempdir().unwrap();
     let log = abrir(dir.path(), 1 << 20, true, FsyncPolicy::Always);
-    (0..3).for_each(|i| drop(log.append(ev(i)).unwrap()));
+    (0..3).for_each(|i| {
+        log.append(ev(i)).unwrap();
+    });
     let raiz = dir.path().join("log");
     let ativo = raiz.join("segments").join(format!("{:020}.active.hrkl", 0));
     let antes = std::fs::metadata(&ativo).unwrap().len();
@@ -223,7 +233,9 @@ fn lote_nao_atravessa_segmentos_e_o_reservado_nao_vaza_para_um_so() {
 fn registo_trocado_no_disco_nao_se_prova() {
     let dir = tempfile::tempdir().unwrap();
     let log = abrir(dir.path(), 1 << 20, false, FsyncPolicy::Always);
-    (0..4).for_each(|i| drop(log.append(ev(i)).unwrap()));
+    (0..4).for_each(|i| {
+        log.append(ev(i)).unwrap();
+    });
     let e = log.estado_duravel().unwrap();
     let mut p = Passagem::nova(e.base);
     assert_eq!(log.conferir_com_a_arvore(&mut p, 3).unwrap(), 3);

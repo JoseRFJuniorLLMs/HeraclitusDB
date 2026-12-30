@@ -747,6 +747,76 @@ impl KeyStore {
         Ok(true)
     }
 
+    /// Traz de `outra`, uma pasta de chaves mais recente, os apagamentos que este
+    /// keystore não conhece. Uma chave igual à de lá fica: é a que o titular
+    /// recebeu quando voltou. Devolve quantas destruiu.
+    pub fn herdar_apagamentos(&self, outra: &Path) -> io::Result<u64> {
+        let mut n = 0;
+        for e in std::fs::read_dir(outra)? {
+            let nome = e?.file_name();
+            let Some(stem) = nome.to_str().and_then(|n| n.strip_suffix(".shredded")) else {
+                continue;
+            };
+            let la = Self::read_key_checked(&outra.join(format!("{stem}.key")))?;
+            let aqui = Self::read_key_checked(&self.dir.join(format!("{stem}.key")))?;
+            n += u64::from(self.apagar_ficheiro(stem, la.is_none() || la != aqui)?);
+        }
+        Ok(n)
+    }
+
+    /// O ficheiro da chave viva do titular cujo identificador tem este BLAKE3, se
+    /// ele não constar como apagado.
+    fn vivo_por_resumo(&self, resumo: &str) -> io::Result<Option<String>> {
+        for e in std::fs::read_dir(&self.dir)? {
+            let nome = e?.file_name();
+            let Some(stem) = nome.to_str().and_then(|n| n.strip_suffix(".key")) else {
+                continue;
+            };
+            let deste = match stem.strip_prefix("h-") {
+                Some(h) => h == resumo,
+                None => (0..stem.len() / 2)
+                    .map(|i| u8::from_str_radix(stem.get(2 * i..2 * i + 2)?, 16).ok())
+                    .collect::<Option<Vec<u8>>>()
+                    .is_some_and(|id| blake3::hash(&id).to_hex().as_str() == resumo),
+            };
+            if deste {
+                let apagado = self.dir.join(format!("{stem}.shredded")).exists();
+                return Ok((!apagado).then(|| stem.to_string()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Este titular foi apagado, segundo quem pergunta, e a chave dele está aqui?
+    pub fn ressuscitou(&self, resumo: &str) -> io::Result<bool> {
+        Ok(self.vivo_por_resumo(resumo)?.is_some())
+    }
+
+    /// Destrói a chave do titular cujo identificador tem este BLAKE3, se ainda não
+    /// constar como apagado.
+    pub fn apagar_por_resumo(&self, resumo: &str) -> io::Result<bool> {
+        match self.vivo_por_resumo(resumo)? {
+            Some(stem) => self.apagar_ficheiro(&stem, true),
+            None => Ok(false),
+        }
+    }
+
+    /// Marca antes de destruir, como em [`Self::shred`].
+    fn apagar_ficheiro(&self, stem: &str, chave: bool) -> io::Result<bool> {
+        let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
+        self.cache.clear();
+        std::fs::File::create(self.dir.join(format!("{stem}.shredded")))?.sync_all()?;
+        sync_dir(&self.dir)?;
+        let p = self.dir.join(format!("{stem}.key"));
+        if !chave || !p.exists() {
+            return Ok(false);
+        }
+        std::fs::write(&p, [0u8; 32])?;
+        std::fs::remove_file(&p)?;
+        sync_dir(&self.dir)?;
+        Ok(true)
+    }
+
     /// Chave do estado derivado que se grava em disco (checkpoints das views e
     /// índice de atributos). Criada na primeira vez; perdê-la só custa
     /// reconstruir as views do log.

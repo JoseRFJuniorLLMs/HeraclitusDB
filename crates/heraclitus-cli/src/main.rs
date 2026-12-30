@@ -74,8 +74,8 @@ enum Cmd {
         #[arg(long)]
         accept_loss: bool,
     },
-    /// Copy, check and restore a data directory. Refused while a server has it
-    /// open. Encryption keys are never copied.
+    /// Copy, check and restore a data directory, with the server running or not.
+    /// Encryption and signing keys never go in the copy: see `backup keys`.
     Backup {
         #[command(subcommand)]
         command: BackupCmd,
@@ -367,6 +367,17 @@ enum BackupCmd {
         data_dir: PathBuf,
         #[arg(long)]
         to: PathBuf,
+        /// Share unchanged files with the newest copy in `--to` through hard
+        /// links. Each copy is still complete: deleting the older one is safe.
+        #[arg(long)]
+        incremental: bool,
+    },
+    /// Copy the encryption and signing keys to a folder of their own. Whoever
+    /// has it reads the encrypted content and signs as the database.
+    Keys {
+        data_dir: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
     },
     /// Check every file against the manifest and verify the copied log.
     Verify { backup: PathBuf },
@@ -375,6 +386,21 @@ enum BackupCmd {
         backup: PathBuf,
         #[arg(long)]
         to: PathBuf,
+        /// Also restore the keys from this `backup keys` folder.
+        #[arg(long)]
+        keys: Option<PathBuf>,
+        /// A newer `keys` folder: subjects erased there stay erased here.
+        #[arg(long, requires = "keys")]
+        erasures_from: Vec<PathBuf>,
+        /// Accept that subjects erased after the copy become readable again.
+        #[arg(long, requires = "keys")]
+        accept_older_keys: bool,
+        /// A signed state someone kept: refuse a copy that does not contain it.
+        #[arg(long, requires = "key")]
+        state: Option<PathBuf>,
+        /// The database public key, or @file.
+        #[arg(long)]
+        key: Option<String>,
     },
 }
 
@@ -574,9 +600,31 @@ fn main() {
             accept_loss,
         } => heraclitus_cli::recuperar_cauda(&target, accept_loss).map_err(|e| e.to_string()),
         Cmd::Backup { command } => match command {
-            BackupCmd::Create { data_dir, to } => heraclitus_cli::backup::criar(&data_dir, &to),
+            BackupCmd::Create {
+                data_dir,
+                to,
+                incremental,
+            } => heraclitus_cli::backup::criar(&data_dir, &to, incremental),
+            BackupCmd::Keys { data_dir, to } => heraclitus_cli::backup::chaves(&data_dir, &to),
             BackupCmd::Verify { backup } => heraclitus_cli::backup::conferir(&backup),
-            BackupCmd::Restore { backup, to } => heraclitus_cli::backup::restaurar(&backup, &to),
+            BackupCmd::Restore {
+                backup,
+                to,
+                keys,
+                erasures_from,
+                accept_older_keys,
+                state,
+                key,
+            } => heraclitus_cli::backup::restaurar(
+                &backup,
+                &to,
+                &heraclitus_cli::backup::Chaves {
+                    copia: keys,
+                    apagamentos: erasures_from,
+                    aceitar_antigas: accept_older_keys,
+                },
+                state.as_deref().zip(key.as_deref()),
+            ),
         },
         Cmd::Top {
             url,

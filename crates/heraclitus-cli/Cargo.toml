@@ -18,6 +18,7 @@ heraclitus-agent = { workspace = true, optional = true }
 heraclitus-core = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
+heraclitus-proof = { workspace = true }
 heraclitus-log = { workspace = true }
 heraclitus-manifold = { workspace = true, optional = true }
 heraclitus-index-vector = { workspace = true, optional = true }

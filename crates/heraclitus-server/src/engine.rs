@@ -212,6 +212,15 @@ pub(crate) fn e_auditoria(e: &Episode) -> bool {
     is_audit_reserved(e) || e.agent_id == "heraclitus-admin"
 }
 
+/// O recibo de um apagamento manda destruir chaves num restauro: um falso
+/// apagaria outra pessoa.
+fn is_privacy_reserved(e: &Episode) -> bool {
+    e.agent_id == PRIVACY_AGENT || matches!(&e.kind, EventKind::Custom(k) if k == ERASURE_KIND)
+}
+
+const PRIVACY_AGENT: &str = "heraclitus-privacy";
+const ERASURE_KIND: &str = "PrivacyErasureReceipt";
+
 fn is_audit_reserved(episode: &Episode) -> bool {
     episode.agent_id == "heraclitus-audit"
         || matches!(
@@ -222,6 +231,9 @@ fn is_audit_reserved(episode: &Episode) -> bool {
                     || kind == INTEGRITY_ALERT_KIND
         )
 }
+
+const PRIVACIDADE_RESERVADA: &str =
+    "o kind PrivacyErasureReceipt e o agente heraclitus-privacy são reservados ao apagamento de titulares";
 
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
@@ -953,7 +965,44 @@ impl Engine {
         // A primeira amostra sai do arranque: com o teto configurado, um
         // processo que já arranca acima dele recusa escritas desde o início.
         engine.amostrar_memoria_dos_indices();
+        engine.conferir_apagamentos()?;
         Ok(engine)
+    }
+
+    /// Uma pasta de chaves antiga, reposta à mão, devolve a leitura de quem já
+    /// tinha sido apagado. O log guarda os recibos dos apagamentos: se algum
+    /// titular deles tem aqui uma chave viva, diz-se alto. Não se destrói nada no
+    /// arranque: `heraclitus backup restore --keys` é que o faz, sobre uma cópia.
+    fn conferir_apagamentos(&self) -> Result<usize, HeraclitusError> {
+        let Some(ks) = &self.keystore else {
+            return Ok(0);
+        };
+        let recibos = self
+            .attr
+            .read()
+            .unwrap()
+            .lookup("kind", ERASURE_KIND)
+            .to_vec();
+        let mut voltaram = 0;
+        for lsn in recibos {
+            let Some((_, e)) = self.log.read(lsn)? else {
+                continue;
+            };
+            voltaram += usize::from(match e.attrs.get("subject_key_hash") {
+                Some(h) => ks.ressuscitou(h)?,
+                // O próprio recibo foi escrito com uma chave que não está aqui.
+                None => e.content == heraclitus_crypto::KEY_MISSING,
+            });
+        }
+        if voltaram > 0 {
+            tracing::error!(
+                titulares = voltaram,
+                "há titulares apagados que voltaram a ler-se: a pasta de chaves é anterior ao \
+                 apagamento deles. Repita os apagamentos, ou restaure com `heraclitus backup \
+                 restore --keys --erasures-from`"
+            );
+        }
+        Ok(voltaram)
     }
 
     /// Mede a memória residente dos índices (estimativas pelas capacidades,
@@ -2803,8 +2852,8 @@ impl Engine {
 
         let subject_hash = blake3::hash(agent_id.as_bytes()).to_hex().to_string();
         let mut receipt = Episode::new(
-            "heraclitus-privacy",
-            EventKind::Custom("PrivacyErasureReceipt".into()),
+            PRIVACY_AGENT,
+            EventKind::Custom(ERASURE_KIND.into()),
             b"derived state rebuilt after crypto-shred".to_vec(),
         );
         receipt
@@ -2814,7 +2863,7 @@ impl Engine {
             .attrs
             .insert("operation".into(), "crypto-shred".into());
         drop(indexing);
-        self.append(receipt)?;
+        self.append_internal(receipt)?;
         std::fs::remove_file(marker)?;
         Ok(destroyed || recovery_pending)
     }
@@ -2999,6 +3048,9 @@ impl Engine {
                 "tipos, agente e atributos compliance.* são reservados ao motor regulatório".into(),
             ));
         }
+        if is_privacy_reserved(episode) {
+            return Err(HeraclitusError::Query(PRIVACIDADE_RESERVADA.into()));
+        }
         if is_audit_reserved(episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
@@ -3067,6 +3119,9 @@ impl Engine {
                 "tipos, agente e atributos compliance.* são reservados ao motor regulatório".into(),
             ));
         }
+        if is_privacy_reserved(&episode) {
+            return Err(HeraclitusError::Query(PRIVACIDADE_RESERVADA.into()));
+        }
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
@@ -3111,6 +3166,9 @@ impl Engine {
             return Err(HeraclitusError::Query(
                 "tipos, agente e atributos compliance.* são reservados ao motor regulatório".into(),
             ));
+        }
+        if is_privacy_reserved(&episode) {
+            return Err(HeraclitusError::Query(PRIVACIDADE_RESERVADA.into()));
         }
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
@@ -5211,6 +5269,55 @@ mod tests {
         .unwrap();
         assert!(after_restart.as_array().unwrap().is_empty());
         assert!(reopened.log.read(lsn).unwrap().is_some());
+    }
+
+    /// Repor à mão uma pasta de chaves antiga devolve a leitura de quem foi
+    /// apagado: o arranque diz quantos.
+    #[test]
+    fn chaves_antigas_repostas_a_mao_dao_nas_vistas() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().to_path_buf(),
+            encryption_at_rest: true,
+            ..Default::default()
+        };
+        let chaves = dir.path().join("keys");
+        let guardar = |para: &std::path::Path| {
+            std::fs::create_dir_all(para).unwrap();
+            for e in std::fs::read_dir(&chaves).unwrap() {
+                let p = e.unwrap().path();
+                std::fs::copy(&p, para.join(p.file_name().unwrap())).unwrap();
+            }
+        };
+        let gravar = |e: &Engine, quem: &str| {
+            let ep = Episode::new(quem, EventKind::Observation, b"x".to_vec());
+            e.append(ep).unwrap();
+        };
+        let engine = Engine::open(&cfg).unwrap();
+        gravar(&engine, "ana");
+        gravar(&engine, "bia");
+        // Quem volta a escrever depois de apagado não é um regresso indevido.
+        gravar(&engine, "caio");
+        engine.shred("caio").unwrap();
+        gravar(&engine, "caio");
+        guardar(&dir.path().join("antes"));
+        assert!(engine.shred("ana").unwrap());
+        guardar(&dir.path().join("depois"));
+        assert!(engine.shred("bia").unwrap());
+        assert_eq!(engine.conferir_apagamentos().unwrap(), 0);
+        drop(engine);
+        for (copia, voltam) in [("depois", 1), ("antes", 2)] {
+            std::fs::remove_dir_all(&chaves).unwrap();
+            std::fs::rename(dir.path().join(copia), &chaves).unwrap();
+            let engine = Engine::open(&cfg).unwrap();
+            assert_eq!(engine.conferir_apagamentos().unwrap(), voltam, "{copia}");
+        }
+        // Um cliente não consegue escrever um recibo falso.
+        let engine = Engine::open(&cfg).unwrap();
+        let kind = EventKind::Custom(ERASURE_KIND.into());
+        assert!(engine.append(Episode::new("eu", kind, vec![])).is_err());
+        let falso = Episode::new(PRIVACY_AGENT, EventKind::Observation, vec![]);
+        assert!(engine.append(falso).is_err());
     }
 
     #[test]

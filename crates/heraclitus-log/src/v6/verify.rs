@@ -380,7 +380,7 @@ impl SegmentoProvavel {
             payload: payload.clone(),
             proof,
             logical_root: self.logical_root,
-            envelope: self.envelope.clone(),
+            envelope: self.envelope,
         }))
     }
 }
