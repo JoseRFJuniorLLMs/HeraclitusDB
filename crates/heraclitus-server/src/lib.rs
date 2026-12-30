@@ -533,6 +533,48 @@ async fn serve_inner(
         None
     };
 
+    // Selagem por idade: sem ela só o tamanho fecha um segmento, e um registo
+    // sem segmento fechado não tem prova de inclusão nem entra num selo.
+    let v6_seal_task = if config.storage_format == heraclitus_core::StorageFormat::V6
+        && config.v6_seal_interval_secs > 0
+    {
+        let log = engine.log.v6_arc().ok_or_else(|| {
+            HeraclitusError::StorageEngine(
+                "configuração v6 abriu um backend que não é V6Log".into(),
+            )
+        })?;
+        let idade = std::time::Duration::from_secs(config.v6_seal_interval_secs);
+        boot.ok_line(
+            "Selagem HRKL v6",
+            &format!("por tamanho ou ao fim de {}s", config.v6_seal_interval_secs),
+        );
+        Some(tokio::spawn(async move {
+            // Verificar mais vezes do que a idade pedida limita o atraso a um
+            // décimo dela; o tecto evita que uma idade de horas espere horas.
+            let mut tick = tokio::time::interval((idade / 10).clamp(
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(30),
+            ));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let log = log.clone();
+                match tokio::task::spawn_blocking(move || log.selar_se_mais_antigo(idade)).await {
+                    Ok(Ok(None)) => {}
+                    Ok(Ok(Some(s))) => tracing::info!(
+                        segment = s.segment_id,
+                        records = s.record_count,
+                        "segmento HRKL v6 selado por idade"
+                    ),
+                    Ok(Err(err)) => tracing::warn!(error = %err, "selagem HRKL v6 falhou"),
+                    Err(err) => tracing::warn!(error = %err, "task de selagem HRKL v6 falhou"),
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     // SPEC-0050 Fase 2 — packing RAW→PACKED em background. A implementação
     // desloca compressão/fsync para `spawn_blocking` e só toma o mutex do
     // writer durante o publish curto do HRKM; append nunca espera por Zstd.
@@ -1288,6 +1330,9 @@ async fn serve_inner(
         t.abort();
     }
     if let Some(t) = v6_packing_task {
+        t.abort();
+    }
+    if let Some(t) = v6_seal_task {
         t.abort();
     }
     if let Some(t) = v6_hrki_task {

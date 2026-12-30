@@ -445,6 +445,9 @@ impl RawSegmentWriter {
     pub fn max_hlc(&self) -> Option<u64> {
         (self.record_count > 0).then_some(self.max_hlc)
     }
+    pub fn min_hlc(&self) -> Option<u64> {
+        (self.record_count > 0).then_some(self.min_hlc)
+    }
     pub fn header(&self) -> &FileHeaderV6 {
         &self.header
     }

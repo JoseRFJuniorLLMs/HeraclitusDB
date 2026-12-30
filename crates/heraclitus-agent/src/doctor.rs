@@ -172,7 +172,7 @@ pub fn run(
                         Check::warn(
                             "current integrity",
                             format!("{n} registos; nenhum segmento selado ainda ({por_selar} por selar)"),
-                            "a prova aparece quando o segmento sela; `v6_packing_interval_secs` controla a cadência",
+                            "a prova aparece quando o segmento sela; `v6_seal_interval_secs` controla a cadência",
                         )
                     } else {
                         Check::ok(

@@ -42,7 +42,8 @@ rest_addr = "127.0.0.1:7475"
 
 # ── Durabilidade ─────────────────────────────────────────────────────────────
 #
-# `always` faz fsync por append. É o default e é o que se quer numa base que
+# `always` faz fsync por append. O default do binário é `group_commit`, que pode perder
+# os últimos milissegundos numa queda de energia; `always` é o que se quer numa base que
 # promete durabilidade; as alternativas trocam segurança por débito.
 fsync = { mode = "always" }
 
@@ -50,6 +51,8 @@ fsync = { mode = "always" }
 #
 # Empacotamento RAW->PACKED e recolha de lixo das gerações físicas. Zero desliga.
 v6_packing_interval_secs = 30
+# Idade máxima de um registo por selar: sem segmento selado não há prova.
+v6_seal_interval_secs = 3600
 v6_gc_interval_secs = 300
 
 # Checkpoint periódico das views. Limita a cauda que um arranque pós-crash tem

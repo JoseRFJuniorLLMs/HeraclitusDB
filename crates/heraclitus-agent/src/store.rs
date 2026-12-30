@@ -74,7 +74,8 @@ pub enum ProofAvailability {
     /// Há prova: o segmento está selado e a inclusão fecha contra a raiz.
     Available(StorageProof),
     /// O registo existe, mas vive no segmento activo (ainda não selado).
-    /// Honesto e temporário — o worker de packing sela e a prova aparece.
+    /// Honesto e temporário — o segmento fecha por tamanho, por idade ou por comando,
+    /// e a prova aparece.
     PendingSeal,
     /// O LSN não foi encontrado em segmento nenhum do manifesto.
     NotFound,

@@ -26,7 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use heraclitus_core::runtime::{DatabaseManifest, DerivedArtifactRef, PhysicalLayout};
+use heraclitus_core::runtime::{
+    DatabaseManifest, DerivedArtifactRef, PhysicalLayout, SegmentDescriptorV2,
+};
 use heraclitus_core::{Episode, FsyncPolicy, HeraclitusError, Hlc, Lsn, SegmentId};
 use heraclitus_crypto::KeyStore;
 use tokio::sync::broadcast;
@@ -742,6 +744,49 @@ impl V6Log {
     pub fn seal_active(&self) -> Result<(), HeraclitusError> {
         let mut state = self.lock_state()?;
         self.seal_active_locked(&mut state)
+    }
+
+    /// Como [`Self::seal_active`], devolvendo o segmento que ficou selado.
+    /// `None` se não havia registos: nesse caso nenhum segmento é criado.
+    pub fn selar_agora(&self) -> Result<Option<SegmentDescriptorV2>, HeraclitusError> {
+        let mut state = self.lock_state()?;
+        self.selar_com_descritor(&mut state)
+    }
+
+    /// Sela o segmento activo se o registo mais antigo dele já lá estiver há
+    /// `idade` ou mais.
+    ///
+    /// Só um segmento selado tem raiz, e portanto prova de inclusão e selo
+    /// externo. Selar só por tamanho deixava uma base de pouco movimento sem
+    /// prova nenhuma por tempo indeterminado. A idade sai do HLC do primeiro
+    /// registo, e não de um relógio do processo, para sobreviver a reinícios.
+    pub fn selar_se_mais_antigo(
+        &self,
+        idade: Duration,
+    ) -> Result<Option<SegmentDescriptorV2>, HeraclitusError> {
+        let mut state = self.lock_state()?;
+        let Some(primeiro) = state.active.as_ref().and_then(|a| a.writer.min_hlc()) else {
+            return Ok(None);
+        };
+        let agora_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if u128::from(agora_ms.saturating_sub(primeiro >> 16)) < idade.as_millis() {
+            return Ok(None);
+        }
+        self.selar_com_descritor(&mut state)
+    }
+
+    fn selar_com_descritor(
+        &self,
+        state: &mut V6State,
+    ) -> Result<Option<SegmentDescriptorV2>, HeraclitusError> {
+        let antes = state.manifest.segments_v2.len();
+        self.seal_active_locked(state)?;
+        Ok((state.manifest.segments_v2.len() > antes)
+            .then(|| state.manifest.segments_v2.last().cloned())
+            .flatten())
     }
 
     pub fn head(&self) -> Lsn {

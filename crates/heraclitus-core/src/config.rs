@@ -427,6 +427,15 @@ pub struct HeraclitusConfig {
     /// SPEC-0050 — intervalo do worker assíncrono que transforma RAWs v6
     /// selados em gerações PACKED. `0` desliga; ignorado no formato legado.
     pub v6_packing_interval_secs: u64,
+    /// Idade máxima, em segundos, do registo mais antigo por selar. `0` desliga
+    /// e deixa a selagem só pelo tamanho (`segment_max_bytes`).
+    ///
+    /// Um registo só tem prova de inclusão, e só entra num selo externo, depois
+    /// de o segmento dele fechar. Só por tamanho, uma base de pouco movimento
+    /// ficava sem prova por tempo indeterminado. Valores baixos dão prova mais
+    /// cedo e mais segmentos pequenos; um segmento sem registos nunca é
+    /// criado. Ignorado no formato legado.
+    pub v6_seal_interval_secs: u64,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
     ///
     /// **Ligado por omissão (300 s), e a escolha merece justificação.** O
@@ -752,6 +761,7 @@ impl Default for HeraclitusConfig {
             // O valor da SPEC-0073 §16.
             v6_lakehouse_export_batch_rows: 8_192,
             v6_packing_interval_secs: 30,
+            v6_seal_interval_secs: 3_600,
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
             v6_hrki_interval_secs: 45,
@@ -1174,6 +1184,13 @@ impl HeraclitusConfig {
             self.v6_packing_interval_secs = v.parse().map_err(|e| {
                 HeraclitusError::Config(format!(
                     "HERACLITUS_V6_PACKING_INTERVAL deve ser inteiro em segundos: {e}"
+                ))
+            })?;
+        }
+        if let Ok(v) = std::env::var("HERACLITUS_V6_SEAL_INTERVAL") {
+            self.v6_seal_interval_secs = v.parse().map_err(|e| {
+                HeraclitusError::Config(format!(
+                    "HERACLITUS_V6_SEAL_INTERVAL deve ser inteiro em segundos: {e}"
                 ))
             })?;
         }

@@ -216,6 +216,14 @@ class Client:
         Requer encryption_at_rest ativo no servidor."""
         return self.admin(f"shred:{agent_id}")
 
+    def seal(self):
+        """Fecha o segmento atual do log (papel admin). A partir daí cada registo
+        dele tem prova de inclusão. Devolve o segmento selado, ou None."""
+        res = self.admin("seal")
+        if not res["ok"]:
+            raise HeraclitusError(f"seal falhou: {res['message']}")
+        return _loads(res["message"])["sealed"]
+
     def verify(self):
         """Verificação criptográfica de integridade (Árvore de Merkle). {ok, message}."""
         return self.admin("verify")

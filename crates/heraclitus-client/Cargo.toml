@@ -14,5 +14,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 heraclitus-server = { path = "../heraclitus-server" }
+heraclitus-log = { workspace = true }
 heraclitus-core = { workspace = true }
 tempfile = { workspace = true }

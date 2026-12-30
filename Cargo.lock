@@ -3308,6 +3308,7 @@ name = "heraclitus-client"
 version = "3.0.6"
 dependencies = [
  "heraclitus-core",
+ "heraclitus-log",
  "heraclitus-proto",
  "heraclitus-server",
  "serde_json",

@@ -679,6 +679,12 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         }
                         None => (false, "sentinel desabilitado".into()),
                     },
+                    // Fecha o segmento activo para que os registos dele passem a
+                    // ter prova. Admin por omissão do mapa de papéis.
+                    "seal" => match engine.selar_segmento() {
+                        Ok(v) => (true, v.to_string()),
+                        Err(e) => (false, e.to_string()),
+                    },
                     "rebuild" => {
                         let view = if r.arg.is_empty() {
                             None

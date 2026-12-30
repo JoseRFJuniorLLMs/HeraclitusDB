@@ -125,6 +125,7 @@ const KNOWN_KEYS: &[&str] = &[
     "replication",
     "sentinel",
     "v6_packing_interval_secs",
+    "v6_seal_interval_secs",
     "v6_hrki_interval_secs",
     "v6_hrki_bloom_fpr",
     "v6_hrki_index_agent_id",

@@ -3468,6 +3468,25 @@ impl Engine {
         Ok(texto)
     }
 
+    /// Sela o segmento activo e descreve o que ficou fechado: a partir daqui
+    /// cada LSN de `first_lsn..=last_lsn` tem prova de inclusão contra
+    /// `logical_root`. `sealed: null` quando não havia registos por selar.
+    pub fn selar_segmento(&self) -> Result<serde_json::Value, HeraclitusError> {
+        let log = self.log.v6_arc().ok_or_else(|| {
+            HeraclitusError::Config("a selagem por comando exige storage_format = v6".into())
+        })?;
+        let selado = log.selar_agora()?.map(|s| {
+            serde_json::json!({
+                "segment_id": s.segment_id,
+                "first_lsn": s.first_lsn,
+                "last_lsn": s.last_lsn,
+                "records": s.record_count,
+                "logical_root": heraclitus_log::v6::verify::hex32(&s.logical_root),
+            })
+        });
+        Ok(serde_json::json!({ "sealed": selado }))
+    }
+
     pub fn verify(&self) -> Result<serde_json::Value, HeraclitusError> {
         match self.log.as_ref() {
             AnyLog::Legacy(log) => {
