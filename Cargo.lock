@@ -3803,6 +3803,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-private"
+version = "4.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "heraclitus-proof"
 version = "4.0.0"
 dependencies = [

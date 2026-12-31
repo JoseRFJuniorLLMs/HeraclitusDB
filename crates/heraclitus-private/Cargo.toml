@@ -1,0 +1,28 @@
+[package]
+name = "heraclitus-private"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Cifra o que se envia ao HeraclitusDB e procura-o sem o servidor ver o conteúdo"
+
+[dependencies]
+heraclitus-client = { workspace = true, features = ["clap"] }
+heraclitus-core = { workspace = true }
+base64 = "0.22"
+clap = { workspace = true }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+# Tirar os acentos, para "José" e "JOSE" darem a mesma marca.
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+heraclitus-log = { workspace = true }
+heraclitus-proof = { workspace = true }
+heraclitus-server = { path = "../heraclitus-server" }
+blake3 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process"] }

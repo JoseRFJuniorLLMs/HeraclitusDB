@@ -32,6 +32,7 @@ members = [
     "crates/heraclitus-author",
     "crates/heraclitus-pg",
     "crates/heraclitus-delivery",
+    "crates/heraclitus-private",
     "crates/heraclitus-hsm",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
