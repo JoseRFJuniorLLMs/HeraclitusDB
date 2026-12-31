@@ -150,7 +150,8 @@ struct Desde {
 }
 
 /// `GET /v1/events?from_lsn=N`: o log a partir dali e, quando acaba, o que for
-/// entrando. Uma linha de JSON por registo; uma linha em branco de vez em quando diz
+/// entrando. Uma linha de JSON por registo, com o conteúdo em texto (`hex:...` se não
+/// for UTF-8); uma linha em branco de vez em quando diz
 /// que a ligação continua viva. Se alguma coisa falha, a última linha traz `error`.
 async fn seguir(
     Extension(servico): Extension<Arc<Grpc>>,
@@ -170,7 +171,7 @@ async fn seguir(
     let linhas = registos.timeout_repeating(calado).map(|r| {
         Ok::<_, std::convert::Infallible>(match r {
             Err(_) => "\n".into(),
-            Ok(Ok(m)) => format!("{{\"lsn\":{},\"episode\":{}}}\n", m.lsn, m.episode_json),
+            Ok(Ok(m)) => m.episode_json + "\n",
             Ok(Err(s)) => {
                 let (_, nome) = nome_do_erro(&s);
                 let fim = serde_json::json!({"error": nome, "message": s.message()});

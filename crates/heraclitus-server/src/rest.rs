@@ -334,9 +334,23 @@ pub(crate) fn sem_credencial() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")],
-        "unauthorized",
+        Json(serde_json::json!({
+            "error": "unauthenticated",
+            "message": "falta uma credencial válida",
+        })),
     )
         .into_response()
+}
+
+/// Uma recusa antes de chegar à rota, com a forma dos erros de `/v1`.
+pub(crate) fn recusado(codigo: StatusCode, mensagem: &str) -> Response {
+    let nome = match codigo {
+        StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::NOT_FOUND => "not_found",
+        _ => "unavailable",
+    };
+    let corpo = serde_json::json!({ "error": nome, "message": mensagem });
+    (codigo, Json(corpo)).into_response()
 }
 
 /// Como o REST decide QUEM esta a chamar.
@@ -679,32 +693,19 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                 {
                     let r = recusa_rest(&req, Some(&principal));
                     crate::recusas::registar(&engine, r).await;
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "a credencial '{}' tem alcance limitado e o REST não o aplica; \
-                                 use /v1 ou o gRPC",
-                                principal.name
-                            )
-                        })),
-                    )
-                        .into_response();
+                    let m = format!(
+                        "a credencial '{}' tem alcance limitado e o REST não o aplica; \
+                         use /v1 ou o gRPC",
+                        principal.name
+                    );
+                    return recusado(StatusCode::FORBIDDEN, &m);
                 }
                 (Some(papel), Some(principal)) => {
                     if !principal.allows(papel) {
                         let r = recusa_rest(&req, Some(&principal));
                         crate::recusas::registar(&engine, r).await;
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(serde_json::json!({
-                                "error": format!(
-                                    "principal '{}' nao possui papel {papel:?}",
-                                    principal.name
-                                )
-                            })),
-                        )
-                            .into_response();
+                        let m = format!("'{}' não tem o papel {papel:?}", principal.name);
+                        return recusado(StatusCode::FORBIDDEN, &m);
                     }
                     principal
                 }

@@ -421,10 +421,7 @@ impl Bancos {
                     Err(Sem::Existe(m)) => (StatusCode::NOT_FOUND, m),
                     Err(Sem::Pronto(m)) => (StatusCode::SERVICE_UNAVAILABLE, m),
                 };
-                axum::response::IntoResponse::into_response((
-                    codigo,
-                    axum::Json(serde_json::json!({ "error": texto })),
-                ))
+                rest::recusado(codigo, &texto)
             }
         })
     }
