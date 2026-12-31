@@ -24,11 +24,26 @@ pub struct Servidor {
     pub addr: String,
     pub rest: String,
     fim: Option<tokio::sync::oneshot::Sender<()>>,
-    tarefa: tokio::task::JoinHandle<()>,
+    tarefa: tokio::task::JoinHandle<Result<(), heraclitus_core::HeraclitusError>>,
 }
 
 impl Servidor {
     pub async fn em(dir: &Path, config: HeraclitusConfig) -> Self {
+        let prazo = Instant::now() + Duration::from_secs(60);
+        loop {
+            match Self::tentar(dir, config.clone(), prazo).await {
+                Ok(s) => return s,
+                // Outro teste ficou com o porto, ou o servidor anterior ainda larga a pasta.
+                Err(e) if e.contains("in use") || e.contains("já está aberto") => {
+                    assert!(Instant::now() < prazo, "{e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    async fn tentar(dir: &Path, config: HeraclitusConfig, prazo: Instant) -> Result<Self, String> {
         let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
         let [addr, rest, _] = l.map(|l| l.local_addr().unwrap().to_string());
         let config = HeraclitusConfig {
@@ -43,19 +58,20 @@ impl Servidor {
                 let _ = rx.await;
             })
             .await
-            .unwrap()
         });
-        let prazo = Instant::now() + Duration::from_secs(60);
         while Client::connect(format!("http://{addr}")).await.is_err() {
-            assert!(!tarefa.is_finished() && Instant::now() < prazo);
+            assert!(Instant::now() < prazo);
+            if tarefa.is_finished() {
+                return Err(format!("{:?}", tarefa.await.unwrap()));
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        Self {
+        Ok(Self {
             addr,
             rest,
             fim: Some(tx),
             tarefa,
-        }
+        })
     }
 
     pub async fn cliente(&self) -> Client {
@@ -73,7 +89,7 @@ impl Servidor {
 
     pub async fn parar(mut self) {
         let _ = self.fim.take().unwrap().send(());
-        self.tarefa.await.unwrap();
+        self.tarefa.await.unwrap().unwrap();
     }
 }
 

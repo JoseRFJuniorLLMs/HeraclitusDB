@@ -163,6 +163,11 @@ async fn serve_inner(
     // (sem `load`); os gates de segurança precisam valer nos dois caminhos.
     config.validate_security()?;
     exigir_no_binario(&config)?;
+    let (avisar, a_parar) = tokio::sync::watch::channel(false);
+    let shutdown = async move {
+        shutdown.await;
+        let _ = avisar.send(true);
+    };
     // O provider do rustls escolhe-se aqui e não por omissão: com dois na árvore
     // (basta uma feature opcional trazer o segundo) o TLS do tonic entra em
     // pânico. `Err` é já haver um instalado por quem embebe o servidor.
@@ -489,6 +494,7 @@ async fn serve_inner(
     let svc = tonic::service::interceptor::InterceptedService::new(
         HeraclitusServer::new(
             grpc::Service::new_with_sentinel(engine.clone(), sentinel_runtime.clone())
+                .com_paragem(a_parar)
                 .com_autenticador(autenticador_grpc.clone()),
         )
         .max_decoding_message_size(grpc::MAX_REQUEST_BYTES)

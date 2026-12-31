@@ -24,6 +24,7 @@ pub struct Service {
     engine: Arc<Engine>,
     sentinel: Option<Arc<SentinelRuntime>>,
     autenticador: Option<Arc<crate::auth::Authenticator>>,
+    a_parar: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Service {
@@ -32,6 +33,7 @@ impl Service {
             engine,
             sentinel: None,
             autenticador: None,
+            a_parar: None,
         }
     }
 
@@ -40,12 +42,20 @@ impl Service {
             engine,
             sentinel,
             autenticador: None,
+            a_parar: None,
         }
     }
 
     /// Para as subscrições abertas se fecharem quando a credencial é revogada.
     pub fn com_autenticador(mut self, a: Arc<crate::auth::Authenticator>) -> Self {
         self.autenticador = Some(a);
+        self
+    }
+
+    /// Para as subscrições abertas acabarem quando o servidor pára. Sem isto ele
+    /// espera que quem as abriu se vá embora.
+    pub fn com_paragem(mut self, a_parar: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.a_parar = Some(a_parar);
         self
     }
 }
@@ -609,7 +619,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
         };
         const REVOGADA: &str = "a credencial desta subscrição foi revogada";
-        tokio::spawn(async move {
+        let (saida, a_parar) = (tx.clone(), self.a_parar.clone());
+        let entregar = async move {
             let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
             conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // History first, then bridge the live tail. Audit #6: when the
@@ -709,6 +720,22 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     }
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let parar = async {
+                match a_parar {
+                    Some(mut p) => drop(p.wait_for(|p| *p).await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = entregar => {}
+                // Quem lia foi-se embora.
+                () = saida.closed() => {}
+                () = parar => {
+                    let _ = saida.try_send(Err(Status::unavailable("o servidor está a parar")));
                 }
             }
         });
