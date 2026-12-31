@@ -270,18 +270,30 @@ impl CorteHiperbolico {
         }
     }
 
-    /// `q` é o ponto com que isto se fez, e `norma` a de `v`, sem recorte.
-    /// Pergunta primeiro às normas, que evitam ler `v`.
+    /// O que `|q - v|²` não pode passar. Um ponto recortado (ou com `NaN`) fica à
+    /// borda, estas contas não são as dele, e não há limite.
+    #[inline]
+    fn limite(&self, norma: f64) -> f64 {
+        if norma < self.max_norm {
+            self.limite * (1.0 - self.c * norma * norma)
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Só pela norma do outro ponto, sem recorte: evita ir lê-lo.
+    #[inline]
+    #[must_use]
+    pub fn longe_pela_norma(&self, norma: f64) -> bool {
+        let d = self.norma - norma;
+        d * d > self.limite(norma)
+    }
+
+    /// `q` é o ponto com que isto se fez, e `norma` a de `v`.
     #[inline]
     #[must_use]
     pub fn longe(&self, q: &[f32], v: &[f32], norma: f64) -> bool {
-        // Um ponto recortado fica à borda, e estas contas não são as dele.
-        if norma.is_nan() || norma >= self.max_norm {
-            return false;
-        }
-        let limite = self.limite * (1.0 - self.c * norma * norma);
-        let d = self.norma - norma;
-        d * d > limite || dist_euc2(q, v) > limite
+        dist_euc2(q, v) > self.limite(norma)
     }
 }
 

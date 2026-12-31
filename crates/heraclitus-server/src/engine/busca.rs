@@ -113,18 +113,24 @@ impl Busca {
         self.memtable.clear();
     }
 
-    pub fn chaves_dos_vetores(
+    pub fn ver_vetores(
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> heraclitus_query::backend::ResidentVectorKeys {
-        let idx = self.vector.read().unwrap();
-        let mut out = Vec::with_capacity(idx.len().min(to.saturating_sub(from) as usize));
-        idx.for_each_point_in(from, to, |lsn, ponto, norma| {
-            out.push((lsn, key(ponto, norma)))
-        });
-        out
+        visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) {
+        // Aos blocos, para uma gravação não esperar pela base inteira. Se o índice
+        // mudar entretanto, falta ou repete-se um LSN, e quem pede dá por isso.
+        const BLOCO: usize = 16_384;
+        let mut de = 0;
+        while self
+            .vector
+            .read()
+            .unwrap()
+            .for_each_point_in(de, BLOCO, from, to, &mut *visitar)
+        {
+            de += BLOCO;
+        }
     }
 
     /// Two-stage recall (§3.8) over the real indexes + memtable merge.

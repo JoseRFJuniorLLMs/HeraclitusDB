@@ -1691,7 +1691,11 @@ mod tests {
             .iter()
             .map(|(_, e)| bincode::serde::encode_to_vec(e, BINCODE_CFG).unwrap())
             .collect();
-        let esperado = bincode::serde::encode_to_vec(&antigos, BINCODE_CFG).unwrap();
+        let mut esperado = bincode::serde::encode_to_vec(&antigos, BINCODE_CFG).unwrap();
+        // E o fecho, que uma versão anterior não lê.
+        let resumo = blake3::hash(&esperado);
+        esperado.extend_from_slice(b"HRCLSNAP");
+        esperado.extend_from_slice(resumo.as_bytes());
 
         let mut construido = sm
             .get_snapshot_builder()
@@ -1701,12 +1705,12 @@ mod tests {
             .unwrap();
         let mut lidos = Vec::new();
         construido.snapshot.read_to_end(&mut lidos).await.unwrap();
-        assert_eq!(lidos, esperado);
+        assert!(lidos == esperado);
         for _ in 0..2 {
             let mut corrente = sm.get_current_snapshot().await.unwrap().unwrap();
             let mut bytes = Vec::new();
             corrente.snapshot.read_to_end(&mut bytes).await.unwrap();
-            assert_eq!(bytes, esperado);
+            assert!(bytes == esperado);
         }
     }
 

@@ -1103,9 +1103,6 @@ const ATALHO_VETORIAL_MAX_TROCOS: usize = 1024;
 /// o log.
 const ATALHO_VETORIAL_JANELA: u64 = 1 << 20;
 
-/// Chave de um vetor que se sabe ficar depois de todos os que se vão olhar.
-const LONGE_DEMAIS: f64 = f64::MAX;
-
 /// Top-k exacto de `ORDER BY DIST_*(...) ASC LIMIT k` a partir dos vetores
 /// residentes do backend, sem descodificar a janela inteira do log.
 ///
@@ -1146,10 +1143,50 @@ fn topk_por_vetores_residentes(
     hi: Lsn,
     aceita: &dyn Fn(Lsn, &Episode) -> bool,
 ) -> Result<Option<Vec<(Lsn, Episode)>>, HeraclitusError> {
-    if hi <= lo {
-        return Ok(None);
+    // Quase sempre bastam poucos, e quantos menos se guardam, mais as normas
+    // afastam. Se um filtro os gastar todos, tenta-se com folga.
+    for minimo in [256, 4096] {
+        let r = topk_com_orcamento(
+            be,
+            kind,
+            q,
+            k,
+            k.saturating_mul(8).max(minimo),
+            lo,
+            hi,
+            aceita,
+        )?;
+        match r {
+            Ok(linhas) => return Ok(Some(linhas)),
+            Err(Desiste::Orcamento) if k.saturating_mul(8) < 4096 => {}
+            Err(_) => return Ok(None),
+        }
     }
-    let orcamento = k.saturating_mul(8).max(4096);
+    Ok(None)
+}
+
+/// Porque é que o atalho não respondeu.
+enum Desiste {
+    /// O índice não serve para esta janela.
+    Indice,
+    /// Gastaram-se as linhas que se guardaram, e ainda faltavam.
+    Orcamento,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn topk_com_orcamento(
+    be: &dyn QueryBackend,
+    kind: DistKind,
+    q: &[f32],
+    k: usize,
+    orcamento: usize,
+    lo: Lsn,
+    hi: Lsn,
+    aceita: &dyn Fn(Lsn, &Episode) -> bool,
+) -> Result<Result<Vec<(Lsn, Episode)>, Desiste>, HeraclitusError> {
+    if hi <= lo {
+        return Ok(Err(Desiste::Indice));
+    }
     let chave = |d: Option<f64>| d.unwrap_or(f64::INFINITY);
     let ordem = |a: &(f64, Lsn), b: &(f64, Lsn)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
     // Só se olha para as primeiras `orcamento`, e uma a mais para saber se acabaram.
@@ -1161,57 +1198,44 @@ fn topk_por_vetores_residentes(
     };
     let mut entradas: Vec<(f64, Lsn)> = Vec::new();
     // As distâncias já vistas dizem a partir de onde um ponto não entra nas
-    // primeiras. Um que as normas mostrem ficar para lá disso não se mede.
-    let vistas = std::cell::RefCell::new(Vec::<f64>::new());
-    let corte = std::cell::Cell::new(None::<heraclitus_manifold::CorteHiperbolico>);
+    // primeiras `orcamento + 1`. Um que se mostre ficar para lá disso não se mede.
+    let mut vistas = Vec::<f64>::new();
+    let mut corte = None::<heraclitus_manifold::CorteHiperbolico>;
     let c = -heraclitus_manifold::ProductMetric::default().sig.k1;
-    let medir = |p: &heraclitus_core::ProductPoint, norma: f64| {
-        if kind != DistKind::Hyp || p.hyp.len() != q.len() {
-            return eval_dist_point(kind, q, p);
-        }
-        if corte.get().is_some_and(|c| c.longe(q, &p.hyp, norma)) {
-            return Some(LONGE_DEMAIS);
-        }
-        let d = eval_dist_point(kind, q, p);
-        let mut vistas = vistas.borrow_mut();
-        vistas.push(chave(d));
-        if vistas.len() > 2 * orcamento + 1 {
-            let (_, pior, _) = vistas.select_nth_unstable_by(orcamento, f64::total_cmp);
-            corte.set(Some(heraclitus_manifold::CorteHiperbolico::novo(
-                q, c, *pior,
-            )));
-            vistas.truncate(orcamento + 1);
-        }
-        d
-    };
     let mut trocos = 0;
     let mut de = lo;
     while de < hi {
         let ate = de.saturating_add(ATALHO_VETORIAL_JANELA).min(hi);
-        let Some(residentes) = be.resident_vector_keys(de, ate, &medir)? else {
-            return Ok(None);
-        };
         let janela = (ate - de) as usize;
-        if residentes.len() < janela.div_ceil(2) {
-            return Ok(None);
-        }
         // Um bit por LSN da janela, para saber quais faltam sem ordenar.
         let mut ha = vec![0u64; janela.div_ceil(64)];
-        for (l, d) in residentes {
+        let (mut vetores, mut repetido) = (0, false);
+        let ha_indice = be.resident_vectors(de, ate, &mut |l, p, norma| {
             let i = match l.checked_sub(de) {
                 Some(i) if l < ate => i as usize,
-                _ => continue,
+                _ => return,
             };
-            if ha[i / 64] & (1 << (i % 64)) != 0 {
-                // Dois vetores para o mesmo LSN: o índice não descreve o log.
-                return Ok(None);
-            }
+            repetido |= ha[i / 64] & (1 << (i % 64)) != 0;
             ha[i / 64] |= 1 << (i % 64);
-            let d = chave(d);
-            // Os que ficam longe demais têm sempre `orcamento + 1` à frente.
-            if d != LONGE_DEMAIS {
-                entradas.push((d, l));
+            vetores += 1;
+            if corte.is_some_and(|c| c.longe_pela_norma(norma) || c.longe(q, &p.hyp, norma)) {
+                return;
             }
+            let d = chave(eval_dist_point(kind, q, p));
+            entradas.push((d, l));
+            if kind != DistKind::Hyp {
+                return;
+            }
+            vistas.push(d);
+            if vistas.len() > 2 * orcamento + 1 {
+                let (_, pior, _) = vistas.select_nth_unstable_by(orcamento, f64::total_cmp);
+                corte = Some(heraclitus_manifold::CorteHiperbolico::novo(q, c, *pior));
+                vistas.truncate(orcamento + 1);
+            }
+        })?;
+        // Dois vetores para o mesmo LSN: o índice não descreve o log.
+        if !ha_indice || repetido || vetores < janela.div_ceil(2) {
+            return Ok(Err(Desiste::Indice));
         }
         let mut lacunas: Vec<(Lsn, Lsn)> = Vec::new();
         for (n, palavra) in ha.iter().enumerate() {
@@ -1226,7 +1250,7 @@ fn topk_por_vetores_residentes(
                 }
             }
             if trocos + lacunas.len() > ATALHO_VETORIAL_MAX_TROCOS {
-                return Ok(None);
+                return Ok(Err(Desiste::Indice));
             }
         }
         trocos += lacunas.len();
@@ -1250,19 +1274,19 @@ fn topk_por_vetores_residentes(
             break;
         }
         if lidas >= orcamento {
-            return Ok(None);
+            return Ok(Err(Desiste::Orcamento));
         }
         let Some((lido, e)) = be.read_lsn(l)? else {
-            return Ok(None);
+            return Ok(Err(Desiste::Indice));
         };
         if lido != l || chave(eval_dist(kind, q, &e)).total_cmp(&d) != std::cmp::Ordering::Equal {
-            return Ok(None);
+            return Ok(Err(Desiste::Indice));
         }
         if aceita(l, &e) {
             linhas.push((l, e));
         }
     }
-    Ok(Some(linhas))
+    Ok(Ok(linhas))
 }
 
 /// Acumula as linhas aceites de um MATCH. Em modo top-k guarda no máximo
@@ -2980,18 +3004,19 @@ mod testes_topk_vetores_residentes {
             self.lidas.set(self.lidas.get() + 1);
             Ok(self.linhas.get(lsn as usize).cloned().map(|e| (lsn, e)))
         }
-        fn resident_vector_keys(
+        fn resident_vectors(
             &self,
             from: Lsn,
             to: Lsn,
-            key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-        ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
-            Ok(self.residentes.as_ref().map(|r| {
-                r.iter()
-                    .filter(|(l, _)| (from..to).contains(l))
-                    .map(|(l, p)| (*l, key(p, norma(p))))
-                    .collect()
-            }))
+            visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+        ) -> Result<bool, HeraclitusError> {
+            let Some(r) = &self.residentes else {
+                return Ok(false);
+            };
+            for (l, p) in r.iter().filter(|(l, _)| (from..to).contains(l)) {
+                visitar(*l, p, norma(p));
+            }
+            Ok(true)
         }
         fn builtin_eq_lsns(
             &self,
@@ -3265,9 +3290,13 @@ mod testes_topk_vetores_residentes {
                         3 => v.fill(0.1 + f32::EPSILON),
                         _ => {}
                     }
-                    episodio(i, (sorte.ate(900) != 0).then(|| ponto(v)))
+                    let mut e = episodio(i, (sorte.ate(900) != 0).then(|| ponto(v)));
+                    let cor = if i % 60 == 0 { "azul" } else { "verde" };
+                    e.attrs.insert("cor".into(), cor.into());
+                    e
                 })
                 .collect();
+            let mut gastou = false;
             for x in ["0.1", "0.0", "0.99", "7.0"] {
                 let q = vec![x; dim].join(", ");
                 for resto in ["LIMIT 10", "LIMIT 900"] {
@@ -3275,7 +3304,15 @@ mod testes_topk_vetores_residentes {
                     let be = igual_ao_varrimento(&gql, &linhas, Vetores::fiel(&linhas));
                     assert!(be.varridas.get() < 100, "{gql}: {}", be.varridas.get());
                 }
+                // Um filtro que gasta as primeiras 256 e chega nas 4096.
+                let gql = format!(
+                    "MATCH (n) WHERE n.cor = \"azul\" RETURN n ORDER BY DIST_HYP([{q}]) ASC LIMIT 10"
+                );
+                let be = igual_ao_varrimento(&gql, &linhas, Vetores::fiel(&linhas));
+                assert!(be.varridas.get() < 100, "{gql}: {}", be.varridas.get());
+                gastou |= be.lidas.get() > 500;
             }
+            assert!(gastou, "nenhuma consulta precisou de mais do que 256");
         }
     }
 

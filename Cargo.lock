@@ -3765,6 +3765,7 @@ name = "heraclitus-raft"
 version = "4.0.0"
 dependencies = [
  "bincode",
+ "blake3",
  "crc32fast",
  "heraclitus-core",
  "heraclitus-index-graph",

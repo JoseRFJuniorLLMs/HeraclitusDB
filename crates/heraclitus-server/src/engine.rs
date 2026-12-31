@@ -4114,19 +4114,17 @@ impl QueryBackend for Engine {
     /// H-VM, `AgentEvidence`, um `EventId` repetido, um append ainda entre o
     /// log e as views — simplesmente falta na lista, e o planner lê-o do log.
     /// Em LOG_ONLY as views não recebem nada: a lista seria toda buracos.
-    fn resident_vector_keys(
+    fn resident_vectors(
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> Result<Option<heraclitus_query::backend::ResidentVectorKeys>, HeraclitusError> {
-        if self.log_only {
-            return Ok(None);
+        visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
+        match &self.busca {
+            Some(b) if !self.log_only => b.ver_vetores(from, to, visitar),
+            _ => return Ok(false),
         }
-        Ok(self
-            .busca
-            .as_ref()
-            .map(|b| b.chaves_dos_vetores(from, to, key)))
+        Ok(true)
     }
 
     /// Range numérico (C1.6): resolvido pelo BTreeMap ordenado do índice de
@@ -7095,12 +7093,12 @@ mod tests {
             let lsn_evidencia = engine.append(evidencia).unwrap();
 
             // O indice nao tem o AgentEvidence nem os episodios sem embedding.
-            let residentes = engine
-                .resident_vector_keys(0, engine.head(), &|_, _| Some(0.0))
-                .unwrap()
-                .unwrap();
+            let mut residentes = Vec::new();
+            assert!(engine
+                .resident_vectors(0, engine.head(), &mut |l, _, _| residentes.push(l))
+                .unwrap());
             assert_eq!(residentes.len(), 300 - 28, "{formato:?}");
-            assert!(residentes.iter().all(|(l, _)| *l != lsn_evidencia));
+            assert!(residentes.iter().all(|l| *l != lsn_evidencia));
 
             // ORACULO: a mesma distancia do planner, sobre todos os episodios
             // do log, ordenada por (distancia, LSN), sem embedding no fim.
