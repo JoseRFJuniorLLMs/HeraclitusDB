@@ -491,6 +491,9 @@ heraclitus database --token-file admin.token create saude
 heraclitus database --token-file admin.token suspend saude      # tira do ar; os dados ficam
 ```
 
+Quem cria bancos é uma credencial `admin` com `"databases": ["*"]`, como a que o instalador faz. Se a sua
+instalação vem da versão 4, acrescente essa linha à dela em `credentials.json`; não é preciso reiniciar.
+
 Uma credencial diz em que bancos entra. Pedir um banco em que ela não entra dá a mesma resposta,
 exista ele ou não. A base que já existia é o banco `principal`, e quem só tem um banco não muda nada.
 

@@ -60,8 +60,12 @@ nesta versão:
   lia o texto em `error` deve passar a ler `message`.
 - As medidas de `/metrics` levam `database="..."` quando a credencial vê vários bancos.
 - Em cluster, atualize todos os nós antes de criar bancos, usuários ou regras de prazo.
-- Depois de criar bancos ou de retirar conteúdo por prazo, não volte para a versão 4: ela não conhece nem uns
-  nem outros. Faça uma [cópia](../runbooks/backup.md) antes de atualizar.
+- Para criar bancos e usuários numa instalação que vem da 4, a credencial de administração precisa de
+  `"databases": ["*"]` em `credentials.json`. As instalações novas já a trazem.
+- Dá para voltar para a 4 sem converter a base, enquanto não houver bancos novos, usuários criados em execução,
+  arquivos em partes nem prazos de guarda: a 4 não conhece nada disso. Faça uma
+  [cópia](../runbooks/backup.md) antes de atualizar.
+- As provas da 5 conferem no `heraclitus-verify` da 4, menos as de registros cujo conteúdo já saiu.
 
 ## O que não foi testado
 

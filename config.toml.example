@@ -89,6 +89,8 @@ v6_gc_keep_manifests = 3
 # mudou.     HERACLITUS_SCRUB_INTERVAL, HERACLITUS_SCRUB_RECORDS_PER_SEC
 scrub_interval_secs = 86400
 scrub_records_per_sec = 20000
+# De quanto em quanto tempo se aplicam as regras de retenção. Sem regras nada sai.
+retention_interval_secs = 3600                     # HERACLITUS_RETENTION_INTERVAL
 # Guarda o estado dos índices, para arrancar sem reler o log todo.
 #                                                 HERACLITUS_CHECKPOINT_INTERVAL
 checkpoint_interval_secs = 300
