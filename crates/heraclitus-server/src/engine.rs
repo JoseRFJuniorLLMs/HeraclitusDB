@@ -4118,7 +4118,7 @@ impl QueryBackend for Engine {
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint) -> Option<f64>,
+        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> Result<Option<heraclitus_query::backend::ResidentVectorKeys>, HeraclitusError> {
         if self.log_only {
             return Ok(None);
@@ -7096,7 +7096,7 @@ mod tests {
 
             // O indice nao tem o AgentEvidence nem os episodios sem embedding.
             let residentes = engine
-                .resident_vector_keys(0, engine.head(), &|_| Some(0.0))
+                .resident_vector_keys(0, engine.head(), &|_, _| Some(0.0))
                 .unwrap()
                 .unwrap();
             assert_eq!(residentes.len(), 300 - 28, "{formato:?}");

@@ -60,6 +60,7 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - Uma queda no meio da troca da chave de assinatura podia dar alarme falso nos auditores.
 - A busca por texto ficava várias vezes mais lenta com gravações ao mesmo tempo.
 - O número de arquivos abertos crescia com o tamanho da base.
+- A busca por distância entre vetores (`ORDER BY DIST_HYP(...)`) recusava bases com mais de 250 mil registros, e ficou mais rápida.
 - `connect(..., root_certificates=...)`, no cliente Python, ligava sem TLS se faltasse `tls=True`.
 - Bibliotecas de terceiros com avisos de segurança publicados foram atualizadas, entre elas a que lê
   JSON. As exceções que restam estão explicadas na [política de segurança](../../SECURITY.md).

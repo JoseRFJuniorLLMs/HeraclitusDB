@@ -47,7 +47,8 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
     assert!(clear.embedding.is_some());
 
     for entry in std::fs::read_dir(&log_dir).unwrap().flatten() {
-        if !entry.path().is_file() {
+        // Em Windows a trava não se lê enquanto a base está aberta.
+        if !entry.path().is_file() || entry.file_name() == ".heraclitus.lock" {
             continue;
         }
         let raw = std::fs::read(entry.path()).unwrap();
@@ -100,7 +101,8 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
 /// extraído para poder ser aplicado também DEPOIS do crypto-shred.
 fn varrer_log_dir_sem_pii(log_dir: &std::path::Path) {
     for entry in std::fs::read_dir(log_dir).unwrap().flatten() {
-        if !entry.path().is_file() {
+        // Em Windows a trava não se lê enquanto a base está aberta.
+        if !entry.path().is_file() || entry.file_name() == ".heraclitus.lock" {
             continue;
         }
         let raw = std::fs::read(entry.path()).unwrap();

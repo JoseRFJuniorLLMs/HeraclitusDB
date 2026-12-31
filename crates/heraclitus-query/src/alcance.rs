@@ -157,7 +157,7 @@ impl QueryBackend for ComAlcance<'_> {
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint) -> Option<f64>,
+        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
         // O top-k escolhe pelas chaves antes de ler: sem saber quais são
         // visíveis, escolheria registos que depois desaparecem.

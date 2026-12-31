@@ -41,7 +41,8 @@ fn algum_ficheiro_contem(dir: &Path, agulha: &[u8]) -> bool {
         if p.is_dir() {
             algum_ficheiro_contem(&p, agulha)
         } else {
-            contem(&std::fs::read(&p).unwrap(), agulha)
+            // Em Windows a trava não se lê enquanto a base está aberta.
+            !p.ends_with(".heraclitus.lock") && contem(&std::fs::read(&p).unwrap(), agulha)
         }
     })
 }
