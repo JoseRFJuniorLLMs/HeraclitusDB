@@ -40,6 +40,7 @@ pub struct Client {
     /// de vida longa e legitimamente silencioso entre eventos.
     request_timeout: Duration,
     authorization: Option<MetadataValue<Ascii>>,
+    database: Option<MetadataValue<Ascii>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +178,7 @@ impl Client {
             inner,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         })
     }
 
@@ -215,6 +217,13 @@ impl Client {
         Ok(self)
     }
 
+    /// Em que banco do servidor trabalhar. Sem isto é o da credencial, se ela só entra
+    /// num, ou o principal.
+    pub fn with_database(mut self, name: &str) -> Result<Self, InvalidMetadataValue> {
+        self.database = Some(name.parse()?);
+        Ok(self)
+    }
+
     /// Ajusta o teto por chamada unária (não afeta o `subscribe`).
     pub fn with_request_timeout(mut self, t: Duration) -> Self {
         self.request_timeout = t;
@@ -234,6 +243,11 @@ impl Client {
             request
                 .metadata_mut()
                 .insert("authorization", value.clone());
+        }
+        if let Some(value) = &self.database {
+            request
+                .metadata_mut()
+                .insert("heraclitus-database", value.clone());
         }
     }
 

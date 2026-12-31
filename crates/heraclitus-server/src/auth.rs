@@ -1,6 +1,9 @@
+use crate::engine::registo::Registo;
+use heraclitus_core::config::{BANCO_PRINCIPAL, TODOS_OS_BANCOS};
 use heraclitus_core::{
     AccessCredential, AccessRole, AccessScope, HeraclitusConfig, HeraclitusError,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tonic::{Request, Status};
 
@@ -13,39 +16,112 @@ pub struct Principal {
     pub credencial: Option<[u8; 32]>,
     /// Vazio = sem limite além do papel (ver `crate::alcance`).
     pub scopes: Arc<Vec<AccessScope>>,
+    /// Os bancos em que entra. Vazio é só o principal.
+    pub databases: Arc<Vec<String>>,
 }
 
 impl Principal {
     pub fn allows(&self, required: AccessRole) -> bool {
         self.roles.iter().any(|role| role.allows(required))
     }
+
+    pub fn entra_em(&self, banco: &str) -> bool {
+        if self.databases.is_empty() {
+            return banco == BANCO_PRINCIPAL;
+        }
+        self.databases
+            .iter()
+            .any(|b| b == TODOS_OS_BANCOS || b == banco)
+    }
+
+    /// O banco de um pedido que não diz qual quer: o único em que a credencial entra,
+    /// ou o principal.
+    pub fn banco_por_omissao(&self) -> &str {
+        match &self.databases[..] {
+            [so] if so != TODOS_OS_BANCOS => so,
+            _ => BANCO_PRINCIPAL,
+        }
+    }
+
+    /// Pode criar e suspender bancos e utilizadores.
+    pub fn administra_o_servidor(&self) -> bool {
+        self.allows(AccessRole::Admin) && self.databases.iter().any(|b| b == TODOS_OS_BANCOS)
+    }
 }
 
 type Credenciais = Arc<Vec<(Principal, [u8; 32])>>;
 
+/// Quem pode entrar. Uma credencial vem da configuração, do ficheiro de credenciais ou
+/// do registo de utilizadores, e as duas últimas mudam com o servidor ligado.
+///
+/// Todos os bancos partilham as mesmas; cada um tem o seu [`Self::do_banco`], que só
+/// reconhece as que lá entram.
 pub struct Authenticator {
-    /// Trocáveis em marcha ([`Authenticator::recarregar`]): uma credencial
-    /// revogada só deixava de valer no reinício seguinte.
+    geral: Arc<Geral>,
+    banco: Option<Arc<str>>,
+    /// O banco saiu do ar: quem ainda lá estava tem de sair.
+    fechado: AtomicBool,
+}
+
+struct Geral {
     credentials: RwLock<Credenciais>,
-    /// Os hashes que vêm da configuração (`auth_token`) e não do ficheiro.
+    /// As que não mudam sem reiniciar: o `auth_token`.
     fixas: Vec<(Principal, [u8; 32])>,
+    da_configuracao: RwLock<Vec<AccessCredential>>,
+    do_registo: RwLock<Vec<AccessCredential>>,
     auth_required: bool,
-    /// Ha credenciais que carregam PAPEIS (`access_credentials`), por oposicao
-    /// ao `auth_token` unico legado, que e sempre Admin.
-    ///
-    /// A distincao decide se vale a pena o REST aplicar papeis: com so o token
-    /// legado nao existe papel nenhum para contornar — tudo e Admin de
-    /// qualquer maneira — e exigir autenticacao ali seria mudar o
-    /// comportamento sem fechar buraco nenhum.
     com_papeis: bool,
+}
+
+fn trancar<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Geral {
+    /// Troca uma das listas e refaz o conjunto. Se não ficar válido, nada muda.
+    fn trocar(
+        &self,
+        qual: &RwLock<Vec<AccessCredential>>,
+        novas: &[AccessCredential],
+    ) -> Result<(), HeraclitusError> {
+        // Sempre pela mesma ordem, para duas trocas ao mesmo tempo não se perderem.
+        let mut credentials = trancar(&self.credentials);
+        let antigas = std::mem::replace(&mut *trancar(qual), novas.to_vec());
+        match self.juntar() {
+            Ok(todas) => {
+                *credentials = Arc::new(todas);
+                Ok(())
+            }
+            Err(e) => {
+                *trancar(qual) = antigas;
+                Err(e)
+            }
+        }
+    }
+
+    fn juntar(&self) -> Result<Vec<(Principal, [u8; 32])>, HeraclitusError> {
+        let ler =
+            |l: &RwLock<Vec<AccessCredential>>| l.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut todas = ler(&self.da_configuracao);
+        todas.extend(ler(&self.do_registo));
+        heraclitus_core::config::validar_credenciais(&todas)?;
+        let mut credentials = descodificar(&todas)?;
+        credentials.extend(self.fixas.iter().cloned());
+        Ok(credentials)
+    }
 }
 
 impl Authenticator {
     pub fn from_config(config: &HeraclitusConfig) -> Result<Self, HeraclitusError> {
-        let mut credentials = descodificar(&config.access_credentials)?;
+        Self::com_utilizadores(config, &Default::default())
+    }
+
+    /// Com os utilizadores que já estão no registo do banco principal.
+    pub fn com_utilizadores(
+        config: &HeraclitusConfig,
+        registo: &Registo,
+    ) -> Result<Self, HeraclitusError> {
         let mut fixas = Vec::new();
-        // Compatibilidade de transição: o token único antigo conserva poder de
-        // admin, mas production_mode o proíbe na validação de configuração.
         if let Some(token) = &config.auth_token {
             let digest = *blake3::hash(token.as_bytes()).as_bytes();
             fixas.push((
@@ -54,59 +130,117 @@ impl Authenticator {
                     roles: Arc::new(vec![AccessRole::Admin]),
                     credencial: Some(digest),
                     scopes: Default::default(),
+                    databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
                 },
                 digest,
             ));
-            credentials.extend(fixas.iter().cloned());
         }
-        Ok(Self {
-            auth_required: !credentials.is_empty(),
-            com_papeis: !config.access_credentials.is_empty(),
-            credentials: RwLock::new(Arc::new(credentials)),
+        // Também com os utilizadores todos bloqueados: bloquear o último não abre o
+        // servidor a toda a gente.
+        let com_papeis = !config.access_credentials.is_empty() || !registo.utilizadores.is_empty();
+        let geral = Geral {
+            credentials: Default::default(),
+            auth_required: com_papeis || !fixas.is_empty(),
+            com_papeis,
             fixas,
+            da_configuracao: RwLock::new(config.access_credentials.clone()),
+            do_registo: RwLock::new(registo.credenciais()),
+        };
+        *trancar(&geral.credentials) = Arc::new(geral.juntar()?);
+        Ok(Self {
+            geral: Arc::new(geral),
+            banco: None,
+            fechado: AtomicBool::new(false),
         })
     }
 
-    /// Substitui as credenciais com papéis. Uma lista vazia é recusada: abriria
-    /// o servidor a toda a gente, e o mais provável é ser um ficheiro truncado.
+    /// As mesmas credenciais, vistas de um banco: só valem as que lá entram.
+    pub fn do_banco(&self, nome: &str) -> Self {
+        Self {
+            geral: self.geral.clone(),
+            banco: Some(nome.into()),
+            fechado: AtomicBool::new(false),
+        }
+    }
+
+    /// O banco vai fechar: as subscrições abertas acabam.
+    pub fn fechar(&self) {
+        self.fechado.store(true, Ordering::Release);
+    }
+
+    /// Troca as do ficheiro de credenciais. Uma lista vazia recusa-se: deixava o
+    /// servidor sem ninguém que o administrasse.
     pub fn recarregar(&self, novas: &[AccessCredential]) -> Result<(), HeraclitusError> {
         if novas.is_empty() {
             return Err(HeraclitusError::Config(
                 "a lista de credenciais ficou vazia; mantêm-se as anteriores".into(),
             ));
         }
-        let mut credentials = descodificar(novas)?;
-        credentials.extend(self.fixas.iter().cloned());
-        *self.credentials.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(credentials);
-        Ok(())
+        self.geral.trocar(&self.geral.da_configuracao, novas)
     }
 
-    fn actuais(&self) -> Credenciais {
-        self.credentials
+    /// Troca as do registo de utilizadores.
+    pub fn utilizadores(&self, novos: &[AccessCredential]) -> Result<(), HeraclitusError> {
+        self.geral.trocar(&self.geral.do_registo, novos)
+    }
+
+    /// As que vêm da configuração ou do ficheiro.
+    pub fn da_configuracao(&self) -> Vec<AccessCredential> {
+        self.geral
+            .da_configuracao
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
+    /// `true` se, com estes no registo, ainda há quem administre o servidor.
+    pub fn ha_quem_administre(&self, registados: &[AccessCredential]) -> bool {
+        let administra = |c: &AccessCredential| {
+            c.roles.contains(&AccessRole::Admin)
+                && c.databases.iter().flatten().any(|b| b == TODOS_OS_BANCOS)
+        };
+        !self.geral.fixas.is_empty()
+            || registados
+                .iter()
+                .chain(&self.da_configuracao())
+                .any(administra)
+    }
+
+    fn actuais(&self) -> Credenciais {
+        self.geral
+            .credentials
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn entra(&self, p: &Principal) -> bool {
+        self.banco.as_ref().is_none_or(|b| p.entra_em(b))
+    }
+
     /// `true` se a credencial com que `p` entrou ainda existe e ainda lhe dá
     /// `papel`. Para as ligações longas, que só se autenticam ao abrir.
     pub fn ainda_vale(&self, p: &Principal, papel: AccessRole) -> bool {
-        !self.auth_required
+        if self.fechado.load(Ordering::Acquire) {
+            return false;
+        }
+        !self.geral.auth_required
             || self.actuais().iter().any(|(actual, digest)| {
                 Some(*digest) == p.credencial
                     && actual.name == p.name
                     && actual.allows(papel)
                     && actual.scopes == p.scopes
+                    && self.entra(actual)
             })
     }
 
     pub fn is_required(&self) -> bool {
-        self.auth_required
+        self.geral.auth_required
     }
 
     /// `true` quando estao configuradas credenciais com papeis.
     pub fn tem_papeis(&self) -> bool {
-        self.com_papeis
+        self.geral.com_papeis
     }
 
     /// Resolve um segredo em bruto no `Principal` correspondente, sem saber de
@@ -117,12 +251,13 @@ impl Authenticator {
     /// sobretudo — a regra de aberto-por-omissao. Duas copias desta decisao era
     /// como as duas superficies ficaram com autorizacoes diferentes.
     pub fn resolver(&self, segredo: Option<&str>) -> Option<Principal> {
-        if !self.auth_required {
+        if !self.geral.auth_required {
             return Some(Principal {
                 name: "local-loopback".into(),
                 roles: Arc::new(vec![AccessRole::Admin]),
                 credencial: None,
                 scopes: Default::default(),
+                databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
             });
         }
         let segredo = segredo.filter(|s| !s.is_empty())?;
@@ -131,6 +266,17 @@ impl Authenticator {
             .iter()
             .find(|(_, expected)| crate::rest::ct_eq(got.as_bytes(), expected))
             .map(|(principal, _)| principal.clone())
+            .filter(|p| self.entra(p))
+    }
+
+    /// `true` se o segredo é de alguém, mas não deste banco.
+    fn doutro_banco(&self, segredo: Option<&str>) -> bool {
+        let geral = Self {
+            geral: self.geral.clone(),
+            banco: None,
+            fechado: AtomicBool::new(false),
+        };
+        self.banco.is_some() && geral.resolver(segredo).is_some()
     }
 
     #[allow(clippy::result_large_err)]
@@ -158,6 +304,10 @@ impl Authenticator {
                 req.extensions_mut().insert(principal);
                 Ok(req)
             }
+            None if self.doutro_banco(token.as_deref()) => Err(Status::permission_denied(format!(
+                "esta credencial não entra no banco '{}'",
+                self.banco.as_deref().unwrap_or(BANCO_PRINCIPAL)
+            ))),
             None => Err(Status::unauthenticated("missing or invalid bearer token")),
         }
     }
@@ -177,6 +327,7 @@ fn descodificar(
                 roles: Arc::new(c.roles.clone()),
                 credencial: Some(digest),
                 scopes: Arc::new(c.scopes.clone().unwrap_or_default()),
+                databases: Arc::new(c.databases.clone().unwrap_or_default()),
             };
             Ok((p, digest))
         })
@@ -293,6 +444,7 @@ mod tests {
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),
             roles: vec![AccessRole::Writer],
             scopes: None,
+            databases: None,
         });
         let auth = Authenticator::from_config(&cfg).unwrap();
         let mut req = Request::new(());

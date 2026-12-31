@@ -111,6 +111,7 @@ fn nunca_sai(e: &Episode) -> bool {
         || is_compliance_reserved(e)
         || is_sentinel_reserved(e)
         || reservado(e)
+        || registo::do_registo(e)
         || vm_bridge::is_hvm(e)
         || matches!(
             &e.kind,

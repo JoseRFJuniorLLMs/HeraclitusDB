@@ -31,7 +31,8 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -53,6 +54,9 @@ enum RaftRpc {
     AppendEntries(AppendEntriesRequest<TypeConfig>),
     Vote(VoteRequest<NodeId>),
     InstallSnapshot(InstallSnapshotRequest<TypeConfig>),
+    /// O pedido é para outro grupo do nó. Um nó antigo não o sabe ler e fecha a
+    /// ligação, em vez de o entregar ao grupo errado.
+    NoGrupo(String, Box<RaftRpc>),
 }
 
 /// Resposta correspondente (inclui o `RaftError` remoto, também serializável).
@@ -63,6 +67,30 @@ enum RaftRpcResp {
     InstallSnapshot(
         Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
     ),
+    /// Este nó não tem o grupo aberto (ainda, ou porque está suspenso).
+    SemGrupo,
+}
+
+/// Os grupos de consenso que partilham a porta de um nó, um por banco. O do banco
+/// principal é o que não tem nome: no fio, é igual ao de quando só havia um.
+#[derive(Clone, Default)]
+pub struct Grupos(Arc<RwLock<HashMap<String, HeraclitusRaft>>>);
+
+impl Grupos {
+    pub fn por(&self, nome: &str, raft: HeraclitusRaft) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        g.insert(nome.into(), raft);
+    }
+
+    pub fn tirar(&self, nome: &str) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        g.remove(nome);
+    }
+
+    pub(crate) fn de(&self, nome: &str) -> Option<HeraclitusRaft> {
+        let g = self.0.read().unwrap_or_else(|e| e.into_inner());
+        g.get(nome).cloned()
+    }
 }
 
 // ── enquadramento ───────────────────────────────────────────────────────────
@@ -96,9 +124,19 @@ async fn read_frame<S: tokio::io::AsyncRead + Unpin>(sock: &mut S) -> std::io::R
 
 // ── servidor ────────────────────────────────────────────────────────────────
 
-/// Serve RPCs de raft para o `raft` local sobre um listener já ligado. Uma task
+async fn atender(rpc: RaftRpc, raft: HeraclitusRaft) -> RaftRpcResp {
+    match rpc {
+        RaftRpc::AppendEntries(r) => RaftRpcResp::AppendEntries(raft.append_entries(r).await),
+        RaftRpc::Vote(r) => RaftRpcResp::Vote(raft.vote(r).await),
+        RaftRpc::InstallSnapshot(r) => RaftRpcResp::InstallSnapshot(raft.install_snapshot(r).await),
+        // Um grupo dentro de outro não existe.
+        RaftRpc::NoGrupo(..) => RaftRpcResp::SemGrupo,
+    }
+}
+
+/// Serve RPCs de raft para os grupos locais sobre um listener já ligado. Uma task
 /// por ligação; cada ligação processa um fluxo de pedidos enquadrados.
-pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHandle<()> {
+pub fn serve(listener: TcpListener, grupos: Grupos) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             // Erros de accept transitórios (ECONNABORTED, EMFILE por esgotamento
@@ -124,7 +162,7 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
             // opção continua a servir, só mais devagar. Recusá-la por causa de
             // uma optimização seria trocar latência por indisponibilidade.
             let _ = sock.set_nodelay(true);
-            let raft = raft.clone();
+            let grupos = grupos.clone();
             tokio::spawn(async move {
                 loop {
                     let req = match read_frame(&mut sock).await {
@@ -135,14 +173,13 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
                         Ok((r, _)) => r,
                         Err(_) => break,
                     };
-                    let resp = match rpc {
-                        RaftRpc::AppendEntries(r) => {
-                            RaftRpcResp::AppendEntries(raft.append_entries(r).await)
-                        }
-                        RaftRpc::Vote(r) => RaftRpcResp::Vote(raft.vote(r).await),
-                        RaftRpc::InstallSnapshot(r) => {
-                            RaftRpcResp::InstallSnapshot(raft.install_snapshot(r).await)
-                        }
+                    let (grupo, rpc) = match rpc {
+                        RaftRpc::NoGrupo(nome, rpc) => (grupos.de(&nome), *rpc),
+                        rpc => (grupos.de(""), rpc),
+                    };
+                    let resp = match grupo {
+                        Some(raft) => atender(rpc, raft).await,
+                        None => RaftRpcResp::SemGrupo,
                     };
                     let bytes = match bincode::serde::encode_to_vec(&resp, BINCODE_CFG) {
                         Ok(b) => b,
@@ -162,6 +199,7 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
 /// Factory de rede TCP: descobre o destino pelo `addr` que vem na membership.
 #[derive(Clone, Default)]
 pub struct TcpNetworkFactory {
+    grupo: Arc<str>,
     /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
     batimento: std::time::Duration,
 }
@@ -173,6 +211,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
         TcpConnection {
             target,
             addr: node.addr.clone(),
+            grupo: self.grupo.clone(),
             batimento: self.batimento,
         }
     }
@@ -184,6 +223,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
 pub struct TcpConnection {
     target: NodeId,
     addr: String,
+    grupo: Arc<str>,
     batimento: std::time::Duration,
 }
 
@@ -216,6 +256,11 @@ impl TcpConnection {
         // servidor deixaria os pedidos a sofrê-lo na ida, que é metade da
         // latência de ida-e-volta que se está a tentar poupar.
         let _ = sock.set_nodelay(true);
+        let rpc = if self.grupo.is_empty() {
+            rpc
+        } else {
+            RaftRpc::NoGrupo(self.grupo.to_string(), Box::new(rpc))
+        };
         let req = bincode::serde::encode_to_vec(&rpc, BINCODE_CFG)
             .map_err(|e| Unreachable::new(&io_err(e)))?;
         write_frame(&mut sock, &req)
@@ -317,6 +362,30 @@ pub struct TcpNode {
     pub node: ConsensusNode,
     pub addr: String,
     pub server: tokio::task::JoinHandle<()>,
+    /// Para outros grupos entrarem na mesma porta, com [`entrar_no_grupo_tcp`].
+    pub grupos: Grupos,
+}
+
+/// Junta ao nó mais um grupo de consenso, com o seu log e a sua máquina de estados.
+pub async fn entrar_no_grupo_tcp<LS>(
+    grupos: &Grupos,
+    nome: &str,
+    id: NodeId,
+    log: Arc<AnyLog>,
+    config: Arc<openraft::Config>,
+    store: LS,
+    sm: EpisodeStateMachine,
+) -> Result<ConsensusNode, Box<dyn std::error::Error>>
+where
+    LS: openraft::storage::RaftLogStorage<crate::consensus::TypeConfig>,
+{
+    let rede = TcpNetworkFactory {
+        grupo: nome.into(),
+        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
+    };
+    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
+    grupos.por(nome, raft.clone());
+    Ok(ConsensusNode { id, raft, log })
 }
 
 /// Cria um nó com transporte TCP real, ligando o listener em `bind_addr` (use
@@ -336,15 +405,14 @@ where
 {
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?.to_string();
-    let rede = TcpNetworkFactory {
-        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
-    };
-    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
-    let server = serve(listener, raft.clone());
+    let grupos = Grupos::default();
+    let node = entrar_no_grupo_tcp(&grupos, "", id, log, config, store, sm).await?;
+    let server = serve(listener, grupos.clone());
     Ok(TcpNode {
-        node: ConsensusNode { id, raft, log },
+        node,
         addr,
         server,
+        grupos,
     })
 }
 
@@ -405,6 +473,7 @@ mod tests {
         let mut conn = TcpConnection {
             target: 2,
             addr,
+            grupo: "".into(),
             batimento: Duration::from_millis(50),
         };
         let pedido = VoteRequest::new(openraft::Vote::new(1, 1), None);

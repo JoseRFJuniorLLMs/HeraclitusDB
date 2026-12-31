@@ -316,6 +316,32 @@ pub struct AccessCredential {
     /// administra trabalha sobre a base inteira.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<AccessScope>>,
+    /// Os bancos em que a credencial entra. Ausente = só o principal. `["*"]` = todos,
+    /// e com o papel `admin` também cria e suspende bancos e utilizadores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<String>>,
+}
+
+/// O banco que está na raiz de `data_dir`: o único até à versão 4.
+pub const BANCO_PRINCIPAL: &str = "principal";
+/// Numa credencial, quer dizer todos os bancos.
+pub const TODOS_OS_BANCOS: &str = "*";
+
+/// O nome de um banco é o nome de uma pasta, em qualquer sistema.
+pub fn nome_de_banco_valido(nome: &str) -> bool {
+    let reservado_no_windows = matches!(nome, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"]
+            .iter()
+            .any(|p| nome.strip_prefix(p).is_some_and(|n| n.len() == 1));
+    (1..=48).contains(&nome.len())
+        && nome
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && nome
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !reservado_no_windows
 }
 
 /// Um conjunto de atributos e os valores aceites em cada um. O registo cabe se
@@ -529,6 +555,9 @@ pub struct HeraclitusConfig {
     /// De quanto em quanto tempo o vigia começa uma volta à base inteira, a
     /// conferir cada registo com a árvore de histórico. `0` desliga.
     pub scrub_interval_secs: u64,
+    /// De quanto em quanto tempo se aplicam as regras de retenção. Sem regras nada
+    /// sai. `0` desliga as passagens automáticas.
+    pub retention_interval_secs: u64,
     /// O tecto de registos que o vigia relê por segundo.
     pub scrub_records_per_sec: u64,
     /// O que cada cliente pode ocupar.
@@ -942,6 +971,7 @@ impl Default for HeraclitusConfig {
             v6_packing_interval_secs: 30,
             v6_seal_interval_secs: 3_600,
             scrub_interval_secs: 86_400,
+            retention_interval_secs: 3_600,
             scrub_records_per_sec: 20_000,
             client_limits: ClientLimits::default(),
             v6_gc_interval_secs: 300,
@@ -1057,7 +1087,7 @@ pub fn ler_credenciais(path: &std::path::Path) -> Result<Vec<AccessCredential>, 
     Ok(lidas)
 }
 
-fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), HeraclitusError> {
+pub fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), HeraclitusError> {
     let invalid = |message: String| HeraclitusError::Config(message);
     let mut principals = std::collections::BTreeSet::new();
     let mut token_hashes = std::collections::BTreeSet::new();
@@ -1107,6 +1137,19 @@ fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), Heraclitu
                 )));
             }
         }
+        if let Some(bancos) = &cred.databases {
+            if bancos.is_empty()
+                || !bancos
+                    .iter()
+                    .all(|b| b == TODOS_OS_BANCOS || nome_de_banco_valido(b))
+            {
+                return Err(invalid(format!(
+                    "a credencial {} tem databases vazio ou com um nome inválido; os nomes têm \
+                     letras minúsculas sem acento, algarismos, '-' e '_'",
+                    cred.principal
+                )));
+            }
+        }
         if !token_hashes.insert(cred.token_blake3.to_ascii_lowercase()) {
             return Err(invalid(
                 "duas credenciais RBAC não podem compartilhar o mesmo token".into(),
@@ -1144,6 +1187,29 @@ fn oid_decimal_valido(value: &str) -> bool {
 }
 
 impl HeraclitusConfig {
+    /// A configuração de outro banco do mesmo servidor: a mesma, com as pastas dele.
+    pub fn do_banco(&self, nome: &str) -> Self {
+        let sub = std::path::Path::new("bancos").join(nome);
+        let mut c = self.clone();
+        c.data_dir = self.data_dir.join(&sub);
+        c.cold_tier_path = self.cold_tier_path.join(&sub);
+        c.signing_dir = self.signing_dir.as_ref().map(|d| d.join(&sub));
+        if !c.v6_lakehouse_path.is_empty() {
+            c.v6_lakehouse_path = format!(
+                "{}/bancos/{nome}",
+                self.v6_lakehouse_path.trim_end_matches('/')
+            );
+        }
+        if let Some(r) = &mut c.replication {
+            r.raft_dir = PathBuf::new();
+            r.sm_dir = PathBuf::new();
+        }
+        // Têm porta própria, que é do principal.
+        c.flight_addr = None;
+        c.sentinel.enabled = false;
+        c
+    }
+
     /// Lê [`Self::default_utc_offset`](HeraclitusConfig#structfield.default_utc_offset).
     pub fn fuso(&self) -> Result<crate::data::Fuso, HeraclitusError> {
         crate::data::Fuso::ler(self.default_utc_offset.trim()).ok_or_else(|| {
@@ -1498,6 +1564,10 @@ impl HeraclitusConfig {
             &mut self.v6_seal_interval_secs,
         )?;
         env_num("HERACLITUS_SCRUB_INTERVAL", &mut self.scrub_interval_secs)?;
+        env_num(
+            "HERACLITUS_RETENTION_INTERVAL",
+            &mut self.retention_interval_secs,
+        )?;
         env_num(
             "HERACLITUS_SCRUB_RECORDS_PER_SEC",
             &mut self.scrub_records_per_sec,
@@ -2271,12 +2341,14 @@ max_graph_hops = 6
             token_blake3: "a".repeat(64),
             roles: vec![AccessRole::Admin],
             scopes: None,
+            databases: None,
         });
         cfg.access_credentials.push(AccessCredential {
             principal: "forge".into(),
             token_blake3: "b".repeat(64),
             roles: vec![AccessRole::Writer],
             scopes: None,
+            databases: None,
         });
         // O MODO manda, não o esquema do URL: `mode=http` com um URL `https://`
         // continua a ser o cliente em claro, e é recusado.

@@ -20,8 +20,8 @@ use heraclitus_raft::consensus::{
     self, episode_bytes, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
 };
 use heraclitus_raft::durable::FileRaftLog;
-use heraclitus_raft::grpc::{spawn_node_grpc_on_tls, GrpcTlsConfig};
-use heraclitus_raft::net::spawn_node_tcp_on;
+use heraclitus_raft::grpc::{entrar_no_grupo_grpc, spawn_node_grpc_on_tls, GrpcTlsConfig};
+use heraclitus_raft::net::{entrar_no_grupo_tcp, spawn_node_tcp_on, Grupos};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -149,6 +149,7 @@ impl heraclitus_sentinel::LeaderOwnership for ReplicationHandle {
 pub struct ClusterTasks {
     server: tokio::task::JoinHandle<()>,
     submit: tokio::task::JoinHandle<()>,
+    no: No,
 }
 
 impl ClusterTasks {
@@ -156,15 +157,99 @@ impl ClusterTasks {
         self.server.abort();
         self.submit.abort();
     }
+
+    /// Este nó, para os outros bancos se juntarem a ele.
+    pub fn no(&self) -> No {
+        self.no.clone()
+    }
 }
 
-/// Arranca o nó de cluster sobre o `Engine` e devolve o handle (a instalar via
-/// `Engine::set_replication`) mais as tasks a encerrar no fim.
-pub async fn spawn(
+/// Um nó do cluster: a porta, e o grupo do banco principal.
+#[derive(Clone)]
+pub struct No {
+    id: NodeId,
+    grupos: Grupos,
+    principal: HeraclitusRaft,
+    transport: RaftTransport,
+    tls: Option<GrpcTlsConfig>,
+}
+
+/// O consenso de um banco que não é o principal.
+pub struct DoBanco {
+    nome: String,
+    grupos: Grupos,
+    raft: HeraclitusRaft,
+    submit: tokio::task::JoinHandle<()>,
+}
+
+impl DoBanco {
+    /// Sai do grupo e espera que o consenso largue o log.
+    pub async fn sair(self) {
+        self.grupos.tirar(&self.nome);
+        self.submit.abort();
+        if let Err(e) = self.raft.shutdown().await {
+            tracing::warn!(banco = %self.nome, error = %e, "o consenso do banco não fechou bem");
+        }
+    }
+}
+
+impl No {
+    /// Junta um banco ao cluster, com o grupo de consenso dele na mesma porta.
+    pub async fn entrar(
+        &self,
+        nome: &str,
+        engine: &Arc<Engine>,
+        data_dir: &std::path::Path,
+    ) -> Result<(Arc<ReplicationHandle>, DoBanco), HeraclitusError> {
+        let erro = |e: Box<dyn std::error::Error>| {
+            HeraclitusError::Config(format!("o consenso do banco '{nome}': {e}"))
+        };
+        let (store, sm) = duraveis(engine, &data_dir.join("raft"), &data_dir.join("raft-sm"))?;
+        let fotografado = sm.fotografado();
+        let (log, config) = (engine.log.clone(), consensus::production_config());
+        let node = match self.transport {
+            RaftTransport::Tcp => {
+                entrar_no_grupo_tcp(&self.grupos, nome, self.id, log, config, store, sm)
+                    .await
+                    .map_err(erro)?
+            }
+            RaftTransport::Grpc => {
+                let tls = self.tls.clone();
+                entrar_no_grupo_grpc(&self.grupos, nome, self.id, log, config, store, sm, tls)
+                    .await
+                    .map_err(erro)?
+            }
+        };
+        // Todos os nós começam o grupo, com os mesmos membros: os do principal, que já
+        // têm de estar de acordo para o banco existir. Num grupo que já começou, isto
+        // recusa-se e não muda nada.
+        let membros: std::collections::BTreeMap<NodeId, String> = {
+            let m = self.principal.metrics().borrow().clone();
+            let nos = m.membership_config.membership().nodes();
+            nos.map(|(id, n)| (*id, n.addr.clone())).collect()
+        };
+        if let Err(e) = consensus::initialize_cluster(&node.raft, &membros).await {
+            tracing::debug!(banco = %nome, "o grupo já tinha começado: {e}");
+        }
+        let (handle, submit) = submissao(self.id, &node.raft, fotografado);
+        Ok((
+            handle,
+            DoBanco {
+                nome: nome.into(),
+                grupos: self.grupos.clone(),
+                raft: node.raft,
+                submit,
+            },
+        ))
+    }
+}
+
+/// O log do consenso e a máquina de estados de um banco, ligados ao motor dele.
+fn duraveis(
     engine: &Arc<Engine>,
-    cfg: &ReplicationConfig,
-    data_dir: &std::path::Path,
-) -> Result<(Arc<ReplicationHandle>, ClusterTasks), HeraclitusError> {
+    raft_dir: &std::path::Path,
+    sm_dir: &std::path::Path,
+) -> Result<(FileRaftLog, EpisodeStateMachine), HeraclitusError> {
     // Cada nó decide, ao aplicar, se uma chave ou uma versão já existe. Um nó sem
     // o índice de atributos inteiro decidiria outra coisa do que os outros.
     if engine.attr_incompleto() {
@@ -174,8 +259,6 @@ pub async fn spawn(
                 .into(),
         ));
     }
-    let raft_dir = default_dir(&cfg.raft_dir, data_dir, "raft");
-    let sm_dir = default_dir(&cfg.sm_dir, data_dir, "raft-sm");
     // O consenso é agnóstico ao formato físico: só usa `append_replicated`,
     // `head` e `scan`, que `AnyLog` publica para os dois backends. A suíte de
     // cluster corre contra ambos (ver `heraclitus_raft::formato_de_teste`).
@@ -196,18 +279,32 @@ pub async fn spawn(
         None => Err(HeraclitusError::StorageEngine("servidor a encerrar".into())),
     });
 
-    let sm = EpisodeStateMachine::open_durable(log.clone(), &sm_dir)
+    let sm = EpisodeStateMachine::open_durable(log, sm_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft sm durável: {e}")))?
         .with_apply_hook(hook)
         .with_condition_hook(condicao);
-    let fotografado = sm.fotografado();
-    let store = FileRaftLog::open(&raft_dir)
+    let store = FileRaftLog::open(raft_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?
         .seguindo(&sm);
+    Ok((store, sm))
+}
+
+/// Arranca o nó de cluster sobre o `Engine` e devolve o handle (a instalar via
+/// `Engine::set_replication`) mais as tasks a encerrar no fim.
+pub async fn spawn(
+    engine: &Arc<Engine>,
+    cfg: &ReplicationConfig,
+    data_dir: &std::path::Path,
+) -> Result<(Arc<ReplicationHandle>, ClusterTasks), HeraclitusError> {
+    let raft_dir = default_dir(&cfg.raft_dir, data_dir, "raft");
+    let sm_dir = default_dir(&cfg.sm_dir, data_dir, "raft-sm");
+    let (store, sm) = duraveis(engine, &raft_dir, &sm_dir)?;
+    let fotografado = sm.fotografado();
+    let log = engine.log.clone();
 
     // Transporte: TCP (referência) ou gRPC/tonic (superfície unificada do
     // servidor). Ambos correm os mesmos RPCs de raft sobre os mesmos tipos serde.
-    let (node, server_handle) = match cfg.transport {
+    let (node, server_handle, grupos, tls) = match cfg.transport {
         RaftTransport::Tcp => {
             let t = spawn_node_tcp_on(
                 cfg.node_id,
@@ -221,7 +318,7 @@ pub async fn spawn(
             .map_err(|e| {
                 HeraclitusError::Config(format!("nó raft TCP em {}: {e}", cfg.raft_addr))
             })?;
-            (t.node, t.server)
+            (t.node, t.server, t.grupos, None)
         }
         RaftTransport::Grpc => {
             let tls = match (&cfg.tls_cert_path, &cfg.tls_key_path, &cfg.tls_ca_path) {
@@ -251,13 +348,13 @@ pub async fn spawn(
                 &cfg.raft_addr,
                 store,
                 sm,
-                tls,
+                tls.clone(),
             )
             .await
             .map_err(|e| {
                 HeraclitusError::Config(format!("nó raft gRPC em {}: {e}", cfg.raft_addr))
             })?;
-            (g.node, g.server)
+            (g.node, g.server, g.grupos, tls)
         }
     };
 
@@ -277,6 +374,29 @@ pub async fn spawn(
         });
     }
 
+    let (handle, submit) = submissao(cfg.node_id, &node.raft, fotografado);
+    Ok((
+        handle,
+        ClusterTasks {
+            server: server_handle,
+            submit,
+            no: No {
+                id: cfg.node_id,
+                grupos,
+                principal: node.raft,
+                transport: cfg.transport,
+                tls,
+            },
+        },
+    ))
+}
+
+/// O que leva as escritas do motor ao consenso.
+fn submissao(
+    node_id: NodeId,
+    raft: &HeraclitusRaft,
+    fotografado: consensus::Fotografado,
+) -> (Arc<ReplicationHandle>, tokio::task::JoinHandle<()>) {
     // Loop de submissão: recebe escritas do Engine (síncrono) e fá-las passar pelo
     // raft (assíncrono), respondendo pelo canal std. Uma task por escrita ⇒
     // submissões concorrentes não se serializam entre si.
@@ -284,7 +404,7 @@ pub async fn spawn(
     // crescia ate a memoria acabar, e o cliente nunca sabia que o sistema nao
     // estava a acompanhar. Cheio, o `try_send` recusa depressa.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Submit>(SUBMIT_QUEUE);
-    let raft_for_loop = node.raft.clone();
+    let raft_for_loop = raft.clone();
     // Tecto de propostas EM VOO. A fila limitada acima trava quem espera para
     // entrar; sem isto, tudo o que entrasse virava imediatamente uma task
     // concorrente, e o limite passava a ser só a memória. Com o semáforo, o
@@ -320,18 +440,12 @@ pub async fn spawn(
 
     let handle = Arc::new(ReplicationHandle {
         submit: tx,
-        raft: node.raft.clone(),
-        node_id: cfg.node_id,
+        raft: raft.clone(),
+        node_id,
         fotografado,
         executor: tokio::runtime::Handle::current(),
     });
-    Ok((
-        handle,
-        ClusterTasks {
-            server: server_handle,
-            submit,
-        },
-    ))
+    (handle, submit)
 }
 
 fn default_dir(

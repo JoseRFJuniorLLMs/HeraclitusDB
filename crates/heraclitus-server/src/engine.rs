@@ -257,10 +257,14 @@ const PRIVACIDADE_RESERVADA: &str =
 const RETENCAO_RESERVADA: &str =
     "os tipos RetentionPolicy, RetentionApplied e Discarded e o agente heraclitus-retention são reservados à retenção";
 
+const REGISTO_RESERVADO: &str =
+    "os tipos DatabaseDefined e UserDefined e o agente heraclitus-registry são reservados à administração do servidor";
+
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
+pub mod registo;
 pub mod retencao;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
@@ -467,6 +471,8 @@ pub struct Engine {
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
     vigia: crate::vigia::Vigia,
     retencao: retencao::Retencao,
+    registo_mudou: tokio::sync::watch::Sender<Lsn>,
+    registo_vez: Mutex<()>,
     limites: Arc<crate::limites::Limites>,
 }
 
@@ -996,6 +1002,8 @@ impl Engine {
             limite_de_recusas: Default::default(),
             vigia: Default::default(),
             retencao: retencao::Retencao::nova(&ordens),
+            registo_mudou: Default::default(),
+            registo_vez: Mutex::new(()),
             limites: crate::limites::Limites::novos(config.client_limits),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
@@ -1210,6 +1218,9 @@ impl Engine {
         self.attr.write().unwrap().apply(lsn, episode);
         if let Some(ordem) = Ordem::ler(lsn, episode) {
             self.aplicar_ordem(&ordem);
+        }
+        if episode.agent_id == registo::REGISTO_AGENTE {
+            self.registo_mudou.send_replace(lsn);
         }
         // Count/byte eviction is safe only AFTER synchronous view publication.
         !agent_evidence
@@ -1662,6 +1673,11 @@ impl Engine {
     /// `tier` demote appenda o recibo direto ao log) para os recusar sob
     /// replicação em vez de deixar um nó divergir. O H-VM já passa por
     /// `Engine::append` (logo pelo consenso), por isso deixou de precisar disto.
+    /// `true` se é este servidor que decide: sozinho, ou líder do cluster.
+    pub fn lidera(&self) -> bool {
+        self.replication.get().is_none_or(|r| r.lidera())
+    }
+
     pub fn is_replicated(&self) -> bool {
         self.replication.get().is_some()
     }
@@ -2797,7 +2813,7 @@ impl Engine {
                 token.operation_id()
             )));
         }
-        if agent_id == "heraclitus-admin" || agent_id == ORDEM_AGENTE {
+        if ["heraclitus-admin", ORDEM_AGENTE, registo::REGISTO_AGENTE].contains(&agent_id) {
             return Err(HeraclitusError::Config(
                 "administrative journal cannot be shredded".into(),
             ));
@@ -3096,6 +3112,9 @@ impl Engine {
         if da_retencao(episode) {
             return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
         }
+        if registo::do_registo(episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3170,6 +3189,9 @@ impl Engine {
         if da_retencao(&episode) {
             return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
         }
+        if registo::do_registo(&episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3220,6 +3242,9 @@ impl Engine {
         }
         if da_retencao(&episode) {
             return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
+        }
+        if registo::do_registo(&episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
         }
         if key.is_empty() {
             // O `EventId` é gerado por `Episode::new` ANTES de chegar aqui, e
