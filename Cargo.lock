@@ -3863,9 +3863,7 @@ dependencies = [
  "toml",
  "tonic",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
- "windows-service",
 ]
 
 [[package]]
