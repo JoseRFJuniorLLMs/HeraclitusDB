@@ -13,6 +13,8 @@
 //! TigerBeetle. O código é daqui.
 
 #[cfg(feature = "simulacao")]
+pub mod cluster;
+#[cfg(feature = "simulacao")]
 pub mod log;
 
 #[cfg(test)]

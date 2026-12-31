@@ -115,9 +115,11 @@ impl GrpcTlsConfig {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct GrpcNetworkFactory {
     tls: Option<GrpcTlsConfig>,
+    /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
+    batimento: std::time::Duration,
 }
 
 impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
@@ -129,6 +131,7 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
             addr: node.addr.clone(),
             tls: self.tls.clone(),
             canal: None,
+            batimento: self.batimento,
         }
     }
 }
@@ -140,7 +143,9 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
 /// novo por cada heartbeat e cada lote de append. O canal tonic já gere
 /// reconexão por si; fica em cache e só é largado depois de um erro, para o
 /// RPC seguinte voltar a resolver e ligar.
+#[derive(Clone)]
 pub struct GrpcConnection {
+    batimento: std::time::Duration,
     target: NodeId,
     addr: String,
     tls: Option<GrpcTlsConfig>,
@@ -225,6 +230,20 @@ impl GrpcConnection {
 }
 
 impl RaftNetwork<TypeConfig> for GrpcConnection {
+    async fn full_snapshot(
+        &mut self,
+        vote: openraft::Vote<NodeId>,
+        snapshot: openraft::storage::Snapshot<TypeConfig>,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<
+        openraft::raft::SnapshotResponse<NodeId>,
+        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
+    > {
+        let batimento = self.batimento;
+        crate::fotografia::enviar(self, vote, snapshot, cancel, option, batimento).await
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -325,14 +344,11 @@ where
 {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?.to_string();
-    let raft = HeraclitusRaft::new(
-        id,
-        config,
-        GrpcNetworkFactory { tls: tls.clone() },
-        store,
-        sm,
-    )
-    .await?;
+    let rede = GrpcNetworkFactory {
+        tls: tls.clone(),
+        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
+    };
+    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
     let svc = RaftTransportSvc { raft: raft.clone() };
     // Um erro de `accept()` (ex.: EMFILE por exaustão de FDs sob carga) NÃO deve
     // terminar o serve — senão o nó cairia do cluster até restart, sem sinal. O

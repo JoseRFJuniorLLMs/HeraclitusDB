@@ -1,6 +1,6 @@
 //! `heraclitus-sim`: estraga máquinas inventadas até achar um defeito.
 
-use heraclitus_sim::log;
+use heraclitus_sim::{cluster, log};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 const AJUDA: &str = "\
 heraclitus-sim [opções]
 
+  --cluster      vários servidores em vez de um
   --semente N    corre só esta, a contar o que se passa
   --desde N      primeira semente (omissão: 1)
   --quantas N    quantas sementes (omissão: 1000)
@@ -28,6 +29,7 @@ struct Opcoes {
     fios: usize,
     repetir: bool,
     todas: bool,
+    cluster: bool,
 }
 
 fn ler_opcoes() -> Result<Opcoes, String> {
@@ -40,6 +42,7 @@ fn ler_opcoes() -> Result<Opcoes, String> {
         fios: std::thread::available_parallelism().map_or(1, |n| n.get()),
         repetir: false,
         todas: false,
+        cluster: false,
     };
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
@@ -57,14 +60,20 @@ fn ler_opcoes() -> Result<Opcoes, String> {
             "--fios" => o.fios = n()?.max(1) as usize,
             "--repetir" => o.repetir = true,
             "--todas" => o.todas = true,
+            "--cluster" => o.cluster = true,
             _ => return Err(AJUDA.into()),
         }
     }
     Ok(o)
 }
 
-fn uma(semente: u64, passos: u64, contar: bool) -> Result<log::Relatorio, String> {
-    match catch_unwind(AssertUnwindSafe(|| log::correr(semente, passos, contar))) {
+fn uma(o: &Opcoes, semente: u64, contar: bool) -> Result<log::Relatorio, String> {
+    let correr = if o.cluster {
+        cluster::correr
+    } else {
+        log::correr
+    };
+    match catch_unwind(AssertUnwindSafe(|| correr(semente, o.passos, contar))) {
         Ok(Ok(r)) => Ok(r),
         Ok(Err(d)) => Err(d.0),
         Err(p) => Err(format!(
@@ -86,7 +95,12 @@ fn main() {
         }
     };
     if let Some(s) = o.semente {
-        match uma(s, o.passos, true) {
+        // RUST_LOG=openraft=info mostra também o que o consenso vai dizendo.
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .without_time()
+            .init();
+        match uma(&o, s, true) {
             Ok(r) => println!("semente {s}: sem defeitos. {r:?}"),
             Err(e) => {
                 println!("semente {s}: DEFEITO: {e}");
@@ -101,7 +115,8 @@ fn main() {
     let fim = o.minutos.map(|m| Duration::from_secs(m * 60));
     let proxima = AtomicU64::new(o.desde);
     let parar = AtomicBool::new(false);
-    let (feitas, confirmados, quedas, recusas, operacoes, defeitos) = (
+    let (feitas, confirmados, quedas, recusas, operacoes, mensagens, defeitos) = (
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -121,10 +136,10 @@ fn main() {
                     if acabou {
                         break;
                     }
-                    let mut r = uma(s, o.passos, false);
+                    let mut r = uma(&o, s, false);
                     if o.repetir {
                         if let Ok(a) = &r {
-                            match uma(s, o.passos, false) {
+                            match uma(&o, s, false) {
                                 Ok(b) if b.rasto == a.rasto => {}
                                 Ok(_) => r = Err("não é determinística".into()),
                                 Err(e) => r = Err(format!("só falhou à segunda: {e}")),
@@ -138,6 +153,7 @@ fn main() {
                             quedas.fetch_add(r.quedas, Ordering::Relaxed);
                             recusas.fetch_add(r.recusas_justas, Ordering::Relaxed);
                             operacoes.fetch_add(r.operacoes, Ordering::Relaxed);
+                            mensagens.fetch_add(r.mensagens, Ordering::Relaxed);
                         }
                         Err(e) => {
                             defeitos.fetch_add(1, Ordering::Relaxed);
@@ -153,17 +169,19 @@ fn main() {
     });
     let d = defeitos.into_inner();
     println!(
-        "{} sementes em {:.0?}: {} registos confirmados, {} quedas, {} operações de disco, {} recusas por disco estragado, {d} defeitos",
+        "{} sementes em {:.0?}: {} registos confirmados, {} quedas, {} operações de disco, {} mensagens, {} recusas por disco estragado, {d} defeitos",
         feitas.into_inner(),
         inicio.elapsed(),
         confirmados.into_inner(),
         quedas.into_inner(),
         operacoes.into_inner(),
+        mensagens.into_inner(),
         recusas.into_inner(),
     );
     if d > 0 {
         println!(
-            "para repetir um: heraclitus-sim --passos {} --semente N",
+            "para repetir um: heraclitus-sim{} --passos {} --semente N",
+            if o.cluster { " --cluster" } else { "" },
             o.passos
         );
         std::process::exit(1);

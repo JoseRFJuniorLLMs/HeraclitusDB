@@ -871,21 +871,34 @@ impl V6Log {
         self.append_inner_locked(&mut state, episodios, None)
     }
 
-    /// Um lote que já vem carimbado pelo consenso, a partir de `lsn`.
+    /// Um lote que já vem carimbado pelo consenso, a partir de `lsn`. Não espera
+    /// pelo disco, como o [`Self::append_replicados`].
     pub fn append_lote_replicado(
         &self,
         lsn: Lsn,
         mut episodios: Vec<Episode>,
     ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
-        let (Some(primeiro), Some(ultimo)) = (episodios.first(), episodios.last()) else {
+        if let Some(primeiro) = episodios.first() {
+            crate::marcar_lote(&primeiro.id.to_string(), &mut episodios);
+        }
+        self.append_replicados(lsn, episodios)
+    }
+
+    /// Registos seguidos que vêm de outro nó, já carimbados, a partir de `lsn`.
+    ///
+    /// **Não espera pelo disco**: quem chama tem estes registos guardados noutro
+    /// sítio (o log do consenso) e confirma tudo de uma vez com
+    /// [`Self::persistir_ate`] antes de se esquecer deles.
+    pub fn append_replicados(
+        &self,
+        lsn: Lsn,
+        episodios: Vec<Episode>,
+    ) -> Result<Vec<(Lsn, Arc<Episode>)>, HeraclitusError> {
+        let Some(ultimo) = episodios.last() else {
             return Ok(Vec::new());
         };
         self.hlc.observe(ultimo.ts_hlc);
-        let fim = lsn + episodios.len() as u64 - 1;
-        crate::marcar_lote(&primeiro.id.to_string(), &mut episodios);
-        let gravados = self.append_inner_locked(&mut *self.lock_state()?, episodios, Some(lsn))?;
-        self.confirmar(fim)?;
-        Ok(gravados)
+        self.append_inner_locked(&mut *self.lock_state()?, episodios, Some(lsn))
     }
 
     /// Só devolve com êxito quando o registo `lsn` está no disco.
