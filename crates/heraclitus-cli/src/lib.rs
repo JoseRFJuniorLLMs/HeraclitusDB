@@ -7,6 +7,7 @@ pub mod top;
 
 use heraclitus_core::runtime::DatabaseManifest;
 use heraclitus_core::{FsyncPolicy, HeraclitusConfig};
+use heraclitus_crypto::assinatura::{Cofre, Guarda};
 use heraclitus_crypto::KeyStore;
 use heraclitus_log::v6::auditar_raiz;
 use heraclitus_log::v6::error::HARD_MAX_BLOCK_BYTES;
@@ -275,6 +276,27 @@ pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::Heraclit
     ))
 }
 
+/// O HSM indicado na linha de comando.
+#[cfg(feature = "hsm")]
+pub fn abrir_hsm(
+    modulo: &std::path::Path,
+    token: &str,
+    pin: &std::path::Path,
+) -> Result<Box<dyn Cofre>, String> {
+    heraclitus_hsm::Acesso::com_pin_em(modulo, token, pin)
+        .and_then(heraclitus_hsm::Hsm::abrir)
+        .map(|h| Box::new(h) as Box<dyn Cofre>)
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(feature = "hsm"))]
+pub fn abrir_hsm(
+    _: &std::path::Path,
+    _: &str,
+    _: &std::path::Path,
+) -> Result<Box<dyn Cofre>, String> {
+    Err("esta edição do comando não fala com um HSM; use a completa".into())
+}
+
 /// A chave pública com que a base assina o seu estado.
 pub fn chave_de_estado(
     dados: &std::path::Path,
@@ -293,11 +315,21 @@ pub fn chave_de_estado(
         })
 }
 
-/// Troca a chave de assinatura. O servidor tem de estar parado: guarda a chave em
-/// memória e continuaria a assinar com a antiga.
+/// Troca a chave de assinatura, sem HSM.
 pub fn trocar_chave_de_estado(
     dados: &std::path::Path,
     pasta: Option<&std::path::Path>,
+) -> Result<String, String> {
+    trocar_chave_de_estado_para(dados, pasta, None, None)
+}
+
+/// Troca a chave de assinatura. O servidor tem de estar parado: guarda a chave em
+/// memória e continuaria a assinar com a antiga.
+pub fn trocar_chave_de_estado_para(
+    dados: &std::path::Path,
+    pasta: Option<&std::path::Path>,
+    destino: Option<Guarda>,
+    cofre: Option<&dyn Cofre>,
 ) -> Result<String, String> {
     let actual = chave_de_estado(dados, pasta)?;
     let nome = heraclitus_proof::ChavePublica::ler(&actual)
@@ -309,10 +341,12 @@ pub fn trocar_chave_de_estado(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let pasta = pasta.map_or_else(|| dados.join("signing"), Into::into);
-    let (antiga, nova) = heraclitus_crypto::assinatura::ChaveDeEstado::trocar(
+    let (antiga, nova) = heraclitus_crypto::assinatura::ChaveDeEstado::trocar_para(
         &pasta,
         &nome,
         &heraclitus_core::data::rfc3339_utc(agora),
+        destino,
+        cofre,
     )
     .map_err(|e| format!("{}: {e}", pasta.display()))?;
     Ok(format!(

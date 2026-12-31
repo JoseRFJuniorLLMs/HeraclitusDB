@@ -28,6 +28,9 @@ encryption_at_rest = false
 # Onde fica a chave que assina o estado. Sem isto, <data_dir>/signing. Quem a lê
 # assina como a base: em produção, ponha-a noutro disco. HERACLITUS_SIGNING_DIR
 # signing_dir = "/etc/heraclitusdb/signing"
+# Ou num HSM, por PKCS#11, de onde não sai (edição completa). A chave tem de ser
+# Ed25519. Uma base que já tem chave passa-a com `heraclitus signing rotate`.
+# signing_hsm = { module = "/usr/lib/softhsm/libsofthsm2.so", token = "heraclitusdb", pin_file = "/etc/heraclitusdb/hsm.pin" }
 # O fuso das datas escritas sem fuso: Z, ou -03:00.
 #                                                  HERACLITUS_DEFAULT_UTC_OFFSET
 default_utc_offset = "Z"

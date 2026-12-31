@@ -20,6 +20,7 @@ heraclitus-core = { workspace = true }
 heraclitus-btree = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
+heraclitus-hsm = { workspace = true, optional = true }
 heraclitus-log = { workspace = true }
 heraclitus-sentinel = { workspace = true, optional = true }
 # SPEC-0074/0075/0076 — o plano de evidência de agentes. Opcional na
@@ -72,7 +73,7 @@ heraclitus-forensic = { workspace = true }
 # replicação entre servidores, que `[replication]` liga. O que arrasta muito
 # peso (analytics, tier, distill, gpu) pede-se à parte.
 default = []
-full = ["search", "graph", "soc", "agent", "replication"]
+full = ["search", "graph", "soc", "agent", "replication", "hsm"]
 # RECALL, NEAREST, FUSE: texto, vetores e ativação.
 search = [
     "dep:heraclitus-memtable",
@@ -90,6 +91,9 @@ soc = [
     "dep:heraclitus-case",
     "dep:heraclitus-content",
 ]
+# A chave que assina o estado num HSM, por PKCS#11. Só carrega o módulo do
+# fabricante se `signing_hsm` o pedir.
+hsm = ["dep:heraclitus-hsm", "heraclitus-compliance/hsm"]
 # Registo de agentes de IA e o gateway (SPEC-0074/0075/0076).
 agent = ["dep:heraclitus-agent", "dep:heraclitus-agent-gateway"]
 # Real wgpu dispatch for exact RECALL (M20.3.1): forwards down the chain

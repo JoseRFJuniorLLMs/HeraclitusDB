@@ -17,6 +17,8 @@ use std::sync::Arc;
 const FICHEIRO_CHAVE: &str = "state.key";
 const FICHEIRO_PUBLICA: &str = "state.pub";
 const FICHEIRO_TROCAS: &str = "rotations.json";
+/// Diz que chave de um equipamento é a desta base, em vez de `state.key`.
+const FICHEIRO_REFERENCIA: &str = "state.ref";
 const TROCA: &str = "heraclitusdb key rotation v1";
 
 /// Quem tem a chave privada e assina com ela (Ed25519): um ficheiro deste
@@ -24,6 +26,20 @@ const TROCA: &str = "heraclitusdb key rotation v1";
 pub trait Assinante: Send + Sync {
     fn publica(&self) -> [u8; 32];
     fn assinar(&self, mensagem: &[u8]) -> io::Result<[u8; 64]>;
+}
+
+/// Um equipamento que cria e guarda chaves de onde elas não saem.
+pub trait Cofre: Send + Sync {
+    /// Cria uma chave e devolve com ela o que é preciso para a voltar a achar.
+    fn criar(&self, rotulo: &str) -> io::Result<(String, Arc<dyn Assinante>)>;
+    fn abrir(&self, referencia: &str) -> io::Result<Arc<dyn Assinante>>;
+}
+
+/// Para onde vai uma chave nova.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarda {
+    Ficheiro,
+    Cofre,
 }
 
 struct EmFicheiro(Ed25519KeyPair);
@@ -207,53 +223,104 @@ impl ChaveDeEstado {
     /// Abre a chave em `dir`, criando-a na primeira vez. `nome` identifica a
     /// base e entra em tudo o que se assina.
     pub fn abrir_ou_criar(dir: &Path, nome: &str) -> io::Result<Self> {
-        let caminho = dir.join(FICHEIRO_CHAVE);
-        let quem = match abrir_ficheiro(&caminho) {
-            Ok(q) => q,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if dir.join(FICHEIRO_PUBLICA).exists() {
-                    // Criar outra calada faria todos os auditores tocar alarme.
-                    return Err(mau(format!(
-                        "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} \
-                         para começar outra (os auditores vão ter de receber a chave nova)",
-                        caminho.display(),
-                        dir.join(FICHEIRO_PUBLICA).display()
-                    )));
-                }
-                std::fs::create_dir_all(dir)?;
-                criar_ficheiro(&caminho)?
+        Self::abrir_ou_criar_em(dir, nome, None)
+    }
+
+    /// Como [`ChaveDeEstado::abrir_ou_criar`], com a chave num cofre.
+    ///
+    /// Uma base que já assina com um ficheiro não passa sozinha para o cofre, nem
+    /// volta: os auditores só seguem uma troca assinada pelas duas chaves.
+    pub fn abrir_ou_criar_em(
+        dir: &Path,
+        nome: &str,
+        cofre: Option<&dyn Cofre>,
+    ) -> io::Result<Self> {
+        let quem = match (guardada(dir)?, cofre) {
+            (Some(Guarda::Ficheiro), None) => abrir_ficheiro(&dir.join(FICHEIRO_CHAVE))?,
+            (Some(Guarda::Ficheiro), Some(_)) => {
+                return Err(mau(format!(
+                    "está configurado um HSM, mas esta base assina com a chave em {}; passe-a \
+                     com `heraclitus signing rotate`, que os auditores seguem",
+                    dir.join(FICHEIRO_CHAVE).display()
+                )))
             }
-            Err(e) => return Err(e),
-        };
-        let trocas = match std::fs::read(dir.join(FICHEIRO_TROCAS)) {
-            Ok(b) => ler_trocas(&b)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
+            (Some(Guarda::Cofre), None) => {
+                return Err(mau(format!(
+                    "a desta base está num HSM, segundo {}, e não há nenhum configurado; ver \
+                     [signing_hsm]",
+                    dir.join(FICHEIRO_REFERENCIA).display()
+                )))
+            }
+            (Some(Guarda::Cofre), Some(c)) => abrir_no_cofre(dir, c)?,
+            (None, _) if dir.join(FICHEIRO_PUBLICA).exists() => {
+                // Criar outra calada faria todos os auditores tocar alarme.
+                return Err(mau(format!(
+                    "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} para \
+                     começar outra (os auditores vão ter de receber a chave nova)",
+                    dir.join(FICHEIRO_CHAVE).display(),
+                    dir.join(FICHEIRO_PUBLICA).display()
+                )));
+            }
+            (None, None) => {
+                std::fs::create_dir_all(dir)?;
+                criar_ficheiro(&dir.join(FICHEIRO_CHAVE))?
+            }
+            (None, Some(c)) => {
+                std::fs::create_dir_all(dir)?;
+                let (referencia, quem) = c.criar(nome)?;
+                trocar_ficheiro(&dir.join(FICHEIRO_REFERENCIA), referencia.as_bytes())?;
+                quem
+            }
         };
         let chave = ChaveComNome::nova(nome, Papel::Base, quem)?;
-        let chave = Self {
-            trocas: que_levam_a(&chave.publica(), trocas),
-            chave,
+        let trocas = match std::fs::read(dir.join(FICHEIRO_TROCAS)) {
+            Ok(b) => que_levam_a(&chave.publica(), ler_trocas(&b)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
         };
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
         if std::fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
             std::fs::write(publica, texto)?;
         }
-        Ok(chave)
+        Ok(Self { chave, trocas })
     }
 
     /// Troca a chave em `dir`. A nota da troca fica assinada pelas duas, e é com
     /// ela que um auditor passa da antiga para a nova sem ninguém lha levar.
     pub fn trocar(dir: &Path, nome: &str, hora: &str) -> io::Result<(String, String)> {
-        use std::io::Write;
-        let antiga = Self::abrir_ou_criar(dir, nome)?;
+        Self::trocar_para(dir, nome, hora, None, None)
+    }
+
+    /// Como [`ChaveDeEstado::trocar`], para onde se disser; por omissão, para onde já
+    /// está. `cofre` tem de vir se a
+    /// chave de agora ou a nova lá estiverem.
+    pub fn trocar_para(
+        dir: &Path,
+        nome: &str,
+        hora: &str,
+        destino: Option<Guarda>,
+        cofre: Option<&dyn Cofre>,
+    ) -> io::Result<(String, String)> {
+        let de_agora = guardada(dir)?;
+        // Tirar a chave do HSM por esquecimento seria pior do que não a trocar.
+        let destino = destino.or(de_agora).unwrap_or(Guarda::Ficheiro);
+        let usado = cofre.filter(|_| de_agora != Some(Guarda::Ficheiro));
+        let antiga = Self::abrir_ou_criar_em(dir, nome, usado)?;
         let tmp = dir.join("state.key.new");
         match std::fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let nova = ChaveComNome::nova(nome, Papel::Base, criar_ficheiro(&tmp)?)?;
+        let (referencia, quem) = match destino {
+            Guarda::Ficheiro => (None, criar_ficheiro(&tmp)?),
+            Guarda::Cofre => {
+                let c = cofre.ok_or_else(|| mau("não há nenhum HSM configurado"))?;
+                let (r, q) = c.criar(nome)?;
+                (Some(r), q)
+            }
+        };
+        let nova = ChaveComNome::nova(nome, Papel::Base, quem)?;
         let texto = format!(
             "{TROCA}\n{}\n{}\ntime {hora}\n",
             antiga.publica(),
@@ -266,20 +333,30 @@ impl ChaveDeEstado {
         );
         let mut trocas = antiga.trocas.clone();
         trocas.push(nota);
-        // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais
-        // na lista, que se ignora ao abrir, e nunca uma chave nova sem explicação.
-        let destino = dir.join(FICHEIRO_TROCAS);
-        let lista = dir.join("rotations.json.tmp");
-        // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
-        let mut f = std::fs::File::create(&lista)?;
-        f.write_all(escrever_trocas(&trocas).as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&lista, destino)?;
-        std::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
+        // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais na
+        // lista, que se ignora ao abrir, e nunca uma chave nova sem explicação.
+        trocar_ficheiro(
+            &dir.join(FICHEIRO_TROCAS),
+            escrever_trocas(&trocas).as_bytes(),
+        )?;
+        let apagar = |f: &str| match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        // Enquanto houver referência é ela que manda.
+        match referencia {
+            None => {
+                std::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
+                sincronizar(dir)?;
+                apagar(FICHEIRO_REFERENCIA)?;
+            }
+            Some(r) => {
+                trocar_ficheiro(&dir.join(FICHEIRO_REFERENCIA), r.as_bytes())?;
+                apagar(FICHEIRO_CHAVE)?;
+            }
+        }
         std::fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
-        #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        sincronizar(dir)?;
         Ok((antiga.publica(), nova.publica()))
     }
 
@@ -329,6 +406,29 @@ impl ChaveDeEstado {
     }
 }
 
+/// Onde está a chave de `dir`. `None` se ainda não há nenhuma.
+fn guardada(dir: &Path) -> io::Result<Option<Guarda>> {
+    Ok(if dir.join(FICHEIRO_REFERENCIA).try_exists()? {
+        Some(Guarda::Cofre)
+    } else if dir.join(FICHEIRO_CHAVE).try_exists()? {
+        Some(Guarda::Ficheiro)
+    } else {
+        None
+    })
+}
+
+/// Abre a chave que a referência indica.
+fn abrir_no_cofre(dir: &Path, cofre: &dyn Cofre) -> io::Result<Arc<dyn Assinante>> {
+    let referencia = std::fs::read_to_string(dir.join(FICHEIRO_REFERENCIA))?;
+    let quem = cofre.abrir(referencia.trim())?;
+    // Um corte entre as duas escritas de uma troca deixa cá a antiga.
+    match std::fs::remove_file(dir.join(FICHEIRO_CHAVE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    Ok(quem)
+}
+
 /// As trocas que acabam na chave `publica`. Uma que ficou a meio, com a nota
 /// escrita e a chave por trocar, levaria os auditores para uma chave que ninguém
 /// tem.
@@ -346,6 +446,28 @@ fn que_levam_a(publica: &str, trocas: Vec<String>) -> Vec<String> {
     }
     v.reverse();
     v
+}
+
+fn sincronizar(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn trocar_ficheiro(destino: &Path, corpo: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut tmp = destino.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(corpo)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, destino)?;
+    sincronizar(destino.parent().unwrap_or(Path::new(".")))
 }
 
 /// Cria um par em `caminho`, só legível por quem corre o servidor.

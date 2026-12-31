@@ -677,7 +677,7 @@ impl Engine {
             log
         };
 
-        let notario = gravacao::Notario::abrir(&config.signing_dir(), &log)?;
+        let notario = gravacao::Notario::abrir(config, &log)?;
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;

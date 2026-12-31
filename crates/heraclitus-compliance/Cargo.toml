@@ -45,6 +45,11 @@ pkcs1 = "0.7"
 # arrancava. O `tls_config` daqui escolhe o provider explicitamente.
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pki-types = "1"
+# Só com a feature `hsm`.
+heraclitus-hsm = { workspace = true, optional = true }
+
+[features]
+hsm = ["dep:heraclitus-hsm"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,0 +1,21 @@
+[package]
+name = "heraclitus-hsm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Chaves de assinatura do HeraclitusDB guardadas num HSM, por PKCS#11"
+
+[dependencies]
+heraclitus-crypto = { workspace = true }
+# Carrega o módulo do fabricante quando se usa; não liga a nenhum ao compilar.
+cryptoki = "0.12"
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
+tracing = { workspace = true }
+zeroize = "1"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+heraclitus-proof = { workspace = true }
+heraclitus-compliance = { path = "../heraclitus-compliance", features = ["hsm"] }

@@ -777,6 +777,9 @@ pub struct HeraclitusConfig {
     /// Quem consegue ler esta pasta consegue assinar como o servidor: num sistema
     /// a sério, ponha-a noutro disco, com outras permissões.
     pub signing_dir: Option<PathBuf>,
+    /// O HSM onde está a chave que assina o estado, em vez de um ficheiro. Pede a
+    /// feature `hsm` no servidor.
+    pub signing_hsm: Option<SigningHsm>,
     /// O fuso das datas escritas sem fuso, em consultas e em `valid_from`/
     /// `valid_to`: `Z` (o default) ou um deslocamento como `-03:00`. Não segue o
     /// horário de verão; onde ele existe, escreva o fuso em cada data.
@@ -846,6 +849,18 @@ pub enum RaftTransport {
     /// gRPC/tonic sobre os mesmos tipos serde — a superfície unificada do
     /// servidor (requer a feature `replication`).
     Grpc,
+}
+
+/// Como chegar ao HSM que guarda a chave de assinatura.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningHsm {
+    /// A biblioteca PKCS#11 do fabricante.
+    pub module: PathBuf,
+    /// A etiqueta do token, ou o número de série.
+    pub token: String,
+    /// Ficheiro com o PIN, só legível por quem corre o servidor.
+    pub pin_file: PathBuf,
 }
 
 /// Configuração de um nó no cluster de consenso (SPEC-015/021).
@@ -983,6 +998,7 @@ impl Default for HeraclitusConfig {
             replication: None,
             modules: Vec::new(),
             signing_dir: None,
+            signing_hsm: None,
             default_utc_offset: "Z".into(),
             sentinel: SentinelConfig::default(),
         }

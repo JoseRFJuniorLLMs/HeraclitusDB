@@ -1714,6 +1714,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptoki"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
+dependencies = [
+ "bitflags 2.13.1",
+ "cryptoki-sys",
+ "libloading",
+ "log",
+ "secrecy",
+]
+
+[[package]]
+name = "cryptoki-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "csscolorparser"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3390,6 +3412,7 @@ dependencies = [
  "heraclitus-compliance",
  "heraclitus-core",
  "heraclitus-crypto",
+ "heraclitus-hsm",
  "heraclitus-index-vector",
  "heraclitus-log",
  "heraclitus-manifold",
@@ -3437,6 +3460,7 @@ dependencies = [
  "der",
  "fips204",
  "heraclitus-core",
+ "heraclitus-hsm",
  "heraclitus-log",
  "p256",
  "pkcs1",
@@ -3529,6 +3553,20 @@ dependencies = [
  "heraclitus-manifold",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "heraclitus-hsm"
+version = "4.0.0"
+dependencies = [
+ "cryptoki",
+ "heraclitus-compliance",
+ "heraclitus-crypto",
+ "heraclitus-proof",
+ "ring",
+ "tempfile",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3843,6 +3881,7 @@ dependencies = [
  "heraclitus-crypto",
  "heraclitus-distill",
  "heraclitus-forensic",
+ "heraclitus-hsm",
  "heraclitus-index-attr",
  "heraclitus-index-graph",
  "heraclitus-index-text",
@@ -6844,6 +6883,15 @@ dependencies = [
  "generic-array",
  "pkcs8",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
  "zeroize",
 ]
 

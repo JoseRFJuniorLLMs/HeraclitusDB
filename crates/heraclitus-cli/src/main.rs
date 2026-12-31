@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use heraclitus_crypto::assinatura::Guarda;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -413,6 +414,12 @@ enum BackupCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum KeyPlace {
+    File,
+    Hsm,
+}
+
 #[derive(Subcommand)]
 enum SigningCmd {
     /// Print the public key, to hand to auditors and clients by another channel.
@@ -424,10 +431,25 @@ enum SigningCmd {
     },
     /// Replace the key, with the server stopped. The change is signed by both
     /// keys, so whoever trusts the old one follows it to the new one.
+    ///
+    /// Also moves the key to an HSM, or out of it: say where with `--to`.
     Rotate {
         data_dir: PathBuf,
         #[arg(long)]
         signing_dir: Option<PathBuf>,
+        /// Where to create the new key. Without it, where the current one is.
+        #[arg(long, value_enum)]
+        to: Option<KeyPlace>,
+        /// PKCS#11 library of the HSM. Needed if the current key or the new one is
+        /// there.
+        #[arg(long, requires_all = ["hsm_token", "hsm_pin_file"])]
+        hsm_module: Option<PathBuf>,
+        /// Token label, or serial number.
+        #[arg(long, requires = "hsm_module")]
+        hsm_token: Option<String>,
+        /// File with the PIN.
+        #[arg(long, requires = "hsm_module")]
+        hsm_pin_file: Option<PathBuf>,
     },
 }
 
@@ -634,7 +656,28 @@ fn main() {
             SigningCmd::Rotate {
                 data_dir,
                 signing_dir,
-            } => heraclitus_cli::trocar_chave_de_estado(&data_dir, signing_dir.as_deref()),
+                to,
+                hsm_module,
+                hsm_token,
+                hsm_pin_file,
+            } => {
+                let destino = to.map(|t| match t {
+                    KeyPlace::File => Guarda::Ficheiro,
+                    KeyPlace::Hsm => Guarda::Cofre,
+                });
+                let hsm = match (hsm_module, hsm_token, hsm_pin_file) {
+                    (Some(m), Some(t), Some(p)) => heraclitus_cli::abrir_hsm(&m, &t, &p).map(Some),
+                    _ => Ok(None),
+                };
+                hsm.and_then(|h| {
+                    heraclitus_cli::trocar_chave_de_estado_para(
+                        &data_dir,
+                        signing_dir.as_deref(),
+                        destino,
+                        h.as_deref(),
+                    )
+                })
+            }
         },
         Cmd::Backup { command } => match command {
             BackupCmd::Create {

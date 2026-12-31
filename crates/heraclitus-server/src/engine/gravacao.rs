@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::auth::Principal;
-use heraclitus_crypto::assinatura::ChaveDeEstado;
+use heraclitus_crypto::assinatura::{ChaveDeEstado, Cofre};
 use heraclitus_log::v6::{EstadoDaArvore, Provado};
 
 /// Um registo por gravar, como o cliente o pediu.
@@ -32,15 +32,17 @@ pub(super) struct Notario {
 
 impl Notario {
     pub(super) fn abrir(
-        dir: &std::path::Path,
+        config: &HeraclitusConfig,
         log: &AnyLog,
     ) -> Result<Option<Self>, HeraclitusError> {
+        let cofre = abrir_cofre(config)?;
         let AnyLog::V6(log) = log else {
             return Ok(None);
         };
-        let chave = ChaveDeEstado::abrir_ou_criar(dir, &nome_da_base(log))?;
+        let dir = config.signing_dir();
+        let chave = ChaveDeEstado::abrir_ou_criar_em(&dir, &nome_da_base(log), cofre.as_deref())?;
         Ok(Some(Self {
-            testemunhado: testemunhas::Testemunhado::abrir(dir, &chave),
+            testemunhado: testemunhas::Testemunhado::abrir(&dir, &chave),
             chave,
             ultima: Mutex::new(None),
         }))
@@ -70,6 +72,30 @@ impl Notario {
         *ultima = Some((*e, agora, nota.clone()));
         Ok(nota)
     }
+}
+
+/// O HSM da configuração. Pedi-lo a um programa que não o traz impede o arranque:
+/// assinar com um ficheiro calado seria pior.
+#[cfg(feature = "hsm")]
+fn abrir_cofre(config: &HeraclitusConfig) -> Result<Option<Box<dyn Cofre>>, HeraclitusError> {
+    let Some(c) = &config.signing_hsm else {
+        return Ok(None);
+    };
+    let h = heraclitus_hsm::Acesso::com_pin_em(&c.module, &c.token, &c.pin_file)
+        .and_then(heraclitus_hsm::Hsm::abrir)
+        .map_err(|e| HeraclitusError::Config(format!("signing_hsm: {e}")))?;
+    Ok(Some(Box::new(h)))
+}
+#[cfg(not(feature = "hsm"))]
+fn abrir_cofre(config: &HeraclitusConfig) -> Result<Option<Box<dyn Cofre>>, HeraclitusError> {
+    if config.signing_hsm.is_none() {
+        return Ok(None);
+    }
+    Err(HeraclitusError::Config(
+        "signing_hsm está configurado, mas esta edição do servidor não fala com um HSM; use a \
+         completa (cargo build --features full, ou a imagem -full)"
+            .into(),
+    ))
 }
 
 /// O nome que entra em tudo o que esta base assina.
