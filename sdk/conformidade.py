@@ -23,6 +23,7 @@ CLIENTES = {
     "node": ("node", ["node", "--test"]),
     "go": ("go", ["go", "test", "-count=1", "./..."]),
     "java": ("javac", ["sh", "conformidade.sh"]),
+    "python": ("pytest", ["pytest", "-q"]),
     "dotnet": ("dotnet", ["dotnet", "run", "--project", "test"]),
 }
 
@@ -62,7 +63,7 @@ def main():
                 ]
             )
         )
-        token = next((t / "cred").glob("admin.token")).read_text().strip()
+        token = (t / "cred" / "admin.token").read_text().strip()
         registo = open(t / "servidor.log", "w+")
         servidor = subprocess.Popen(
             [executavel("heraclitus-server"), str(config)], stdout=registo, stderr=registo
@@ -83,10 +84,11 @@ def main():
                 registo.seek(0)
                 sys.exit("o servidor não subiu:\n" + registo.read()[-3000:])
             ambiente = {**os.environ, "HERACLITUS_URL": url, "HERACLITUS_TOKEN": token}
+            ambiente["HERACLITUS_TEST_ADDR"] = f"127.0.0.1:{grpc}"
             falharam = []
             for c in pedidos:
                 print(f"── {c}", flush=True)
-                r = subprocess.run(CLIENTES[c][1], cwd=RAIZ / "sdk" / c, env=ambiente)
+                r = subprocess.run(CLIENTES[c][1], check=False, cwd=RAIZ / "sdk" / c, env=ambiente)
                 if r.returncode:
                     falharam.append(c)
         finally:

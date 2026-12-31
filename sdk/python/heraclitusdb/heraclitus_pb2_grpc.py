@@ -81,6 +81,26 @@ class HeraclitusStub(object):
                 request_serializer=heraclitus__pb2.AdminRequest.SerializeToString,
                 response_deserializer=heraclitus__pb2.AdminResponse.FromString,
                 _registered_method=True)
+        self.PutPart = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/PutPart',
+                request_serializer=heraclitus__pb2.PutPartRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.PutPartResponse.FromString,
+                _registered_method=True)
+        self.ListParts = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/ListParts',
+                request_serializer=heraclitus__pb2.ListPartsRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.ListPartsResponse.FromString,
+                _registered_method=True)
+        self.CompleteFile = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/CompleteFile',
+                request_serializer=heraclitus__pb2.CompleteFileRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.AppendResponse.FromString,
+                _registered_method=True)
+        self.ReadFile = channel.unary_stream(
+                '/heraclitus.v1.Heraclitus/ReadFile',
+                request_serializer=heraclitus__pb2.ReadFileRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.FileChunk.FromString,
+                _registered_method=True)
 
 
 class HeraclitusServicer(object):
@@ -150,6 +170,35 @@ class HeraclitusServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PutPart(self, request, context):
+        """A file too large for one request, sent in parts of up to 8 MiB. Parts may
+        arrive in any order and are safe to repeat; an interrupted upload goes on from
+        what ListParts says is already there.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListParts(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CompleteFile(self, request, context):
+        """Checks every part against the size and the SHA-256 and appends the record of
+        the file. Nobody sees the file before this.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReadFile(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HeraclitusServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -197,6 +246,26 @@ def add_HeraclitusServicer_to_server(servicer, server):
                     servicer.Admin,
                     request_deserializer=heraclitus__pb2.AdminRequest.FromString,
                     response_serializer=heraclitus__pb2.AdminResponse.SerializeToString,
+            ),
+            'PutPart': grpc.unary_unary_rpc_method_handler(
+                    servicer.PutPart,
+                    request_deserializer=heraclitus__pb2.PutPartRequest.FromString,
+                    response_serializer=heraclitus__pb2.PutPartResponse.SerializeToString,
+            ),
+            'ListParts': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListParts,
+                    request_deserializer=heraclitus__pb2.ListPartsRequest.FromString,
+                    response_serializer=heraclitus__pb2.ListPartsResponse.SerializeToString,
+            ),
+            'CompleteFile': grpc.unary_unary_rpc_method_handler(
+                    servicer.CompleteFile,
+                    request_deserializer=heraclitus__pb2.CompleteFileRequest.FromString,
+                    response_serializer=heraclitus__pb2.AppendResponse.SerializeToString,
+            ),
+            'ReadFile': grpc.unary_stream_rpc_method_handler(
+                    servicer.ReadFile,
+                    request_deserializer=heraclitus__pb2.ReadFileRequest.FromString,
+                    response_serializer=heraclitus__pb2.FileChunk.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -444,6 +513,114 @@ class Heraclitus(object):
             '/heraclitus.v1.Heraclitus/Admin',
             heraclitus__pb2.AdminRequest.SerializeToString,
             heraclitus__pb2.AdminResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PutPart(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/PutPart',
+            heraclitus__pb2.PutPartRequest.SerializeToString,
+            heraclitus__pb2.PutPartResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListParts(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/ListParts',
+            heraclitus__pb2.ListPartsRequest.SerializeToString,
+            heraclitus__pb2.ListPartsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CompleteFile(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/CompleteFile',
+            heraclitus__pb2.CompleteFileRequest.SerializeToString,
+            heraclitus__pb2.AppendResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReadFile(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_stream(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/ReadFile',
+            heraclitus__pb2.ReadFileRequest.SerializeToString,
+            heraclitus__pb2.FileChunk.FromString,
             options,
             channel_credentials,
             insecure,
