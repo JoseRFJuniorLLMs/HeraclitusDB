@@ -237,6 +237,48 @@ impl ProductMetric {
     }
 }
 
+/// Diz, só pelas normas, que um ponto está mais longe do que um limite.
+///
+/// `|u - v|` nunca é menor do que a diferença das normas, e a distância de
+/// Poincaré cresce com ela. A folga deixa passar o que esteja mesmo em cima do
+/// limite: nunca se descarta um ponto à distância do limite ou mais perto.
+#[derive(Debug, Clone, Copy)]
+pub struct CorteHiperbolico {
+    c: f64,
+    max_norm: f64,
+    norma: f64,
+    /// O maior `|u - v|² / (1 - c·|v|²)` que ainda interessa.
+    limite: f64,
+}
+
+impl CorteHiperbolico {
+    #[must_use]
+    pub fn novo(q: &[f32], c: f64, distancia: f64) -> Self {
+        let max_norm = (1.0 - BALL_EPS) / c.sqrt();
+        let norma = norm_f32(q);
+        let limite = if norma < max_norm {
+            let s = (distancia * c.sqrt() / 2.0).sinh();
+            s * s * (1.0 - c * norma * norma) / c * (1.0 + 1e-9) + 1e-12
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            c,
+            max_norm,
+            norma,
+            limite,
+        }
+    }
+
+    /// `norma` é a do outro ponto, sem recorte.
+    #[inline]
+    #[must_use]
+    pub fn longe(&self, norma: f64) -> bool {
+        let d = self.norma - norma;
+        norma < self.max_norm && d * d > self.limite * (1.0 - self.c * norma * norma)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SPEC-otimizacao itens 1--3: consulta preparada, normas pre-calculadas, e
 // ranking por distancia AO QUADRADO.
@@ -268,6 +310,12 @@ impl PreparedPoint {
         let c = -metric.sig.k1;
         let max_norm_h = (1.0 - BALL_EPS) / c.sqrt();
         Self::with_max_norm(point, max_norm_h)
+    }
+
+    /// A norma da parte hiperbólica, tal como veio, sem recorte.
+    #[must_use]
+    pub fn hyp_norm(&self) -> f64 {
+        self.hyp_norm
     }
 
     fn with_max_norm(point: &ProductPoint, max_norm_h: f64) -> Self {

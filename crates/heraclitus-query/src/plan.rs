@@ -1099,6 +1099,13 @@ fn ordenar_por_chave(
 /// troço custaria mais do que o varrimento por páginas que o atalho substitui.
 const ATALHO_VETORIAL_MAX_TROCOS: usize = 1024;
 
+/// LSNs que o atalho olha de cada vez, para a memória que usa não crescer com
+/// o log.
+const ATALHO_VETORIAL_JANELA: u64 = 1 << 20;
+
+/// Chave de um vetor que se sabe ficar depois de todos os que se vão olhar.
+const LONGE_DEMAIS: f64 = f64::MAX;
+
 /// Top-k exacto de `ORDER BY DIST_*(...) ASC LIMIT k` a partir dos vetores
 /// residentes do backend, sem descodificar a janela inteira do log.
 ///
@@ -1124,9 +1131,11 @@ const ATALHO_VETORIAL_MAX_TROCOS: usize = 1024;
 /// Só ASC, por causa desse último ponto: em DESC o `+inf` vem primeiro, e um
 /// embedding que deixou de se ler saltaria para a frente sem ser visto.
 ///
-/// `None` também quando o atalho não se aplica ou não compensa: janela acima
-/// de QUERY_SCAN_CAP (é o varrimento que decide o erro de materialização),
-/// mais lacunas do que residentes, lacunas muito fragmentadas, ou filtros que
+/// O tamanho da janela não conta: não se materializa nada, e por isso o tecto
+/// QUERY_SCAN_CAP, que é o do varrimento, aqui não se aplica.
+///
+/// `None` também quando o atalho não se aplica ou não compensa: mais lacunas do
+/// que residentes, lacunas muito fragmentadas, ou filtros que
 /// rejeitam tantas linhas que a hidratação uma a uma deixaria de ser barata.
 fn topk_por_vetores_residentes(
     be: &dyn QueryBackend,
@@ -1137,57 +1146,89 @@ fn topk_por_vetores_residentes(
     hi: Lsn,
     aceita: &dyn Fn(Lsn, &Episode) -> bool,
 ) -> Result<Option<Vec<(Lsn, Episode)>>, HeraclitusError> {
-    if hi <= lo || hi - lo > QUERY_SCAN_CAP as u64 {
+    if hi <= lo {
         return Ok(None);
-    }
-    let Some(mut residentes) = be.resident_vector_keys(lo, hi, &|p| eval_dist_point(kind, q, p))?
-    else {
-        return Ok(None);
-    };
-    residentes.retain(|(l, _)| (lo..hi).contains(l));
-    residentes.sort_unstable_by_key(|(l, _)| *l);
-    if residentes.windows(2).any(|par| par[0].0 == par[1].0) {
-        // Dois vetores para o mesmo LSN: o índice não descreve o log.
-        return Ok(None);
-    }
-    let janela = (hi - lo) as usize;
-    if janela - residentes.len() > janela / 2 {
-        return Ok(None);
-    }
-    let mut trocos = Vec::new();
-    let mut cursor = lo;
-    for &(l, _) in &residentes {
-        if l > cursor {
-            trocos.push((cursor, l));
-        }
-        cursor = l + 1;
-    }
-    if cursor < hi {
-        trocos.push((cursor, hi));
-    }
-    if trocos.len() > ATALHO_VETORIAL_MAX_TROCOS {
-        return Ok(None);
-    }
-
-    let chave = |d: Option<f64>| d.unwrap_or(f64::INFINITY);
-    let mut entradas: Vec<(f64, Lsn)> =
-        residentes.into_iter().map(|(l, d)| (chave(d), l)).collect();
-    for (inicio, fim) in trocos {
-        let mut de = inicio;
-        while de < fim {
-            let ate = de.saturating_add(4096).min(fim);
-            for (l, e) in be.scan_range(de, ate)? {
-                entradas.push((chave(eval_dist(kind, q, &e)), l));
-            }
-            de = ate;
-        }
     }
     let orcamento = k.saturating_mul(8).max(4096);
+    let chave = |d: Option<f64>| d.unwrap_or(f64::INFINITY);
     let ordem = |a: &(f64, Lsn), b: &(f64, Lsn)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
-    // Só se olha para as primeiras: separam-se antes de ordenar.
-    if entradas.len() > orcamento + 1 {
-        entradas.select_nth_unstable_by(orcamento, ordem);
-        entradas.truncate(orcamento + 1);
+    // Só se olha para as primeiras `orcamento`, e uma a mais para saber se acabaram.
+    let ficar_com_as_melhores = |v: &mut Vec<(f64, Lsn)>| {
+        if v.len() > orcamento + 1 {
+            v.select_nth_unstable_by(orcamento, ordem);
+            v.truncate(orcamento + 1);
+        }
+    };
+    let mut entradas: Vec<(f64, Lsn)> = Vec::new();
+    // As distâncias já vistas dizem a partir de onde um ponto não entra nas
+    // primeiras. Um que as normas mostrem ficar para lá disso não se mede.
+    let vistas = std::cell::RefCell::new(Vec::<f64>::new());
+    let corte = std::cell::Cell::new(None::<heraclitus_manifold::CorteHiperbolico>);
+    let c = -heraclitus_manifold::ProductMetric::default().sig.k1;
+    let medir = |p: &heraclitus_core::ProductPoint, norma: f64| {
+        if kind != DistKind::Hyp || p.hyp.len() != q.len() {
+            return eval_dist_point(kind, q, p);
+        }
+        if corte.get().is_some_and(|c| c.longe(norma)) {
+            return Some(LONGE_DEMAIS);
+        }
+        let d = eval_dist_point(kind, q, p);
+        let mut vistas = vistas.borrow_mut();
+        vistas.push(chave(d));
+        if vistas.len() > 2 * orcamento + 1 {
+            let (_, pior, _) = vistas.select_nth_unstable_by(orcamento, f64::total_cmp);
+            corte.set(Some(heraclitus_manifold::CorteHiperbolico::novo(
+                q, c, *pior,
+            )));
+            vistas.truncate(orcamento + 1);
+        }
+        d
+    };
+    let mut trocos = 0;
+    let mut de = lo;
+    while de < hi {
+        let ate = de.saturating_add(ATALHO_VETORIAL_JANELA).min(hi);
+        let Some(mut residentes) = be.resident_vector_keys(de, ate, &medir)? else {
+            return Ok(None);
+        };
+        residentes.retain(|(l, _)| (de..ate).contains(l));
+        residentes.sort_unstable_by_key(|(l, _)| *l);
+        if residentes.windows(2).any(|par| par[0].0 == par[1].0) {
+            // Dois vetores para o mesmo LSN: o índice não descreve o log.
+            return Ok(None);
+        }
+        let janela = (ate - de) as usize;
+        if janela - residentes.len() > janela / 2 {
+            return Ok(None);
+        }
+        let mut lacunas = Vec::new();
+        let mut cursor = de;
+        for &(l, _) in &residentes {
+            if l > cursor {
+                lacunas.push((cursor, l));
+            }
+            cursor = l + 1;
+        }
+        if cursor < ate {
+            lacunas.push((cursor, ate));
+        }
+        trocos += lacunas.len();
+        if trocos > ATALHO_VETORIAL_MAX_TROCOS {
+            return Ok(None);
+        }
+        entradas.extend(residentes.into_iter().map(|(l, d)| (chave(d), l)));
+        for (inicio, fim) in lacunas {
+            let mut a = inicio;
+            while a < fim {
+                let b = a.saturating_add(4096).min(fim);
+                for (l, e) in be.scan_range(a, b)? {
+                    entradas.push((chave(eval_dist(kind, q, &e)), l));
+                }
+                a = b;
+            }
+        }
+        ficar_com_as_melhores(&mut entradas);
+        de = ate;
     }
     entradas.sort_unstable_by(ordem);
     let mut linhas = Vec::with_capacity(k.min(entradas.len()));
@@ -2930,12 +2971,12 @@ mod testes_topk_vetores_residentes {
             &self,
             from: Lsn,
             to: Lsn,
-            key: &dyn Fn(&ProductPoint) -> Option<f64>,
+            key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
         ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
             Ok(self.residentes.as_ref().map(|r| {
                 r.iter()
                     .filter(|(l, _)| (from..to).contains(l))
-                    .map(|(l, p)| (*l, key(p)))
+                    .map(|(l, p)| (*l, key(p, norma(p))))
                     .collect()
             }))
         }
@@ -3066,6 +3107,10 @@ mod testes_topk_vetores_residentes {
         }
     }
 
+    fn norma(p: &ProductPoint) -> f64 {
+        heraclitus_manifold::PreparedPoint::new(&Default::default(), p).hyp_norm()
+    }
+
     /// xorshift64: determinístico, sem depender de `rand` nos testes.
     struct Sorte(u64);
 
@@ -3186,6 +3231,52 @@ mod testes_topk_vetores_residentes {
         let be = igual_ao_varrimento(gql, &linhas, Vetores::fiel(&linhas));
         assert_eq!(be.varridas.get(), 0);
         assert_eq!(be.lidas.get(), 10);
+    }
+
+    /// Com mais vetores do que os que se guardam, os que as normas afastam não
+    /// se medem, e a resposta é a mesma: com pontos fora da bola, à distância
+    /// zero, com `NaN`, repetidos e em qualquer dimensão.
+    #[test]
+    fn o_corte_pelas_normas_nao_muda_a_resposta() {
+        for (semente, dim) in [(1u64, 1usize), (2, 2), (3, 2), (4, 5)] {
+            let mut sorte = Sorte(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let linhas: Vec<Episode> = (0..20_000)
+                .map(|i| {
+                    let mut v: Vec<f32> = (0..dim)
+                        .map(|_| (sorte.ate(2001) as f32 - 1000.0) / 1100.0)
+                        .collect();
+                    match sorte.ate(500) {
+                        0 => v[0] = f32::NAN,
+                        1 => v[0] = 3.0,
+                        2 => v.fill(0.1),
+                        3 => v.fill(0.1 + f32::EPSILON),
+                        _ => {}
+                    }
+                    episodio(i, (sorte.ate(900) != 0).then(|| ponto(v)))
+                })
+                .collect();
+            for x in ["0.1", "0.0", "0.99", "7.0"] {
+                let q = vec![x; dim].join(", ");
+                for resto in ["LIMIT 10", "LIMIT 900"] {
+                    let gql = format!("MATCH (n) RETURN n ORDER BY DIST_HYP([{q}]) ASC {resto}");
+                    let be = igual_ao_varrimento(&gql, &linhas, Vetores::fiel(&linhas));
+                    assert!(be.varridas.get() < 100, "{gql}: {}", be.varridas.get());
+                }
+            }
+        }
+    }
+
+    /// Acima do tecto do varrimento não há o que materializar.
+    #[test]
+    fn mais_vetores_do_que_o_tecto_do_varrimento() {
+        let n = QUERY_SCAN_CAP + 10;
+        let mut linhas = vec![episodio(0, Some(ponto(vec![0.5, 0.5]))); n];
+        linhas[n - 1].embedding = Some(ponto(vec![0.1, 0.1]));
+        let be = Vetores::novo(linhas.clone(), Some(Vetores::fiel(&linhas)));
+        let gql = "MATCH (n) RETURN n ORDER BY DIST_HYP([0.1, 0.1]) ASC LIMIT 2";
+        let r = crate::execute(gql, &be).unwrap();
+        assert_eq!((&r[0]["lsn"], &r[1]["lsn"]), (&json!(n - 1), &json!(0)));
+        assert_eq!(be.lidas.get(), 2);
     }
 
     /// Um ponto residente que já não descreve o episódio (crypto-shred apagou

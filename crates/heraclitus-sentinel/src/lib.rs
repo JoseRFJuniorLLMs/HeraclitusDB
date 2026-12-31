@@ -7258,8 +7258,16 @@ mod testes_snapshot_spec0072 {
         let runtime = SentinelRuntime::start(log.clone(), config)
             .unwrap()
             .unwrap();
+        let relogio = |r: &SentinelRuntime| *r.inner.ultimo_snapshot.lock().unwrap();
+        let antes = relogio(&runtime);
         log.append(evento_bruto("heidi")).unwrap();
         esperar_normalizados(&runtime, 1);
+        // O worker também publica o seu, e enquanto o faz mais ninguém publica.
+        let prazo = Instant::now() + Duration::from_secs(30);
+        while relogio(&runtime) == antes && Instant::now() < prazo {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(runtime.inner.publicacao_snapshot.lock().unwrap());
         let _ = std::fs::remove_file(&caminho);
 
         // Prender o relogio a partir de outra thread, com sinalizacao, para o

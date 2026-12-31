@@ -644,8 +644,9 @@ pub trait QueryBackend {
         Ok(None)
     }
     /// Chaves de ordenação por distância calculadas sobre os vetores
-    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto))` por vetor
-    /// indexado com LSN em `[from, to)`. É o que deixa `ORDER BY DIST_*(...)
+    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto, norma))` por
+    /// vetor indexado com LSN em `[from, to)`, em que `norma` é a da parte
+    /// hiperbólica do ponto, que o índice já tem calculada. É o que deixa `ORDER BY DIST_*(...)
     /// LIMIT k` sair sem descodificar a janela inteira do log.
     ///
     /// Contrato, de que depende o top-k exacto do planner:
@@ -661,7 +662,7 @@ pub trait QueryBackend {
         &self,
         _from: Lsn,
         _to: Lsn,
-        _key: &dyn Fn(&ProductPoint) -> Option<f64>,
+        _key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
         Ok(None)
     }
