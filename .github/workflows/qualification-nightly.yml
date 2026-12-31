@@ -56,7 +56,8 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - name: Build the release binaries under qualification
-        run: cargo build --release --locked -p heraclitus-server -p heraclitus-qualifier
+        # A carga mista procura por texto, por vetor e no grafo: pede a edição completa.
+        run: cargo build --release --locked -p heraclitus-server -p heraclitus-qualifier --features heraclitus-server/full
       - name: Abrupt kill, reopen and re-read every acknowledgement
         run: >-
           ./target/release/heraclitus-qualifier crash-loop
@@ -78,6 +79,7 @@ jobs:
           grpc_addr = "127.0.0.1:7474"
           rest_addr = "127.0.0.1:7475"
           segment_max_bytes = 8388608
+          modules = ["search", "graph"]
           [fsync]
           mode = "always"
           EOF

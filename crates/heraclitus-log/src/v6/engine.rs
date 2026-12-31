@@ -72,7 +72,7 @@ const RAW_GENERATION: u32 = 0;
 /// HRKI nunca pode produzir. [`V6Log::build_pending_hrki`] recusa, por isso,
 /// publicar tal sidecar no manifest.
 const BUILTINS_PODADOS_EM_CLARO: [&str; 2] = ["agent_id", "session_id"];
-type SharedPackedReader = Arc<super::packed::PackedSegmentReader<super::packed::FileSource>>;
+type SharedPackedReader = Arc<super::packed::PackedSegmentReader<super::packed::PathSource>>;
 
 /// Offsets dos registos de cada RAW selado, guardados no seal até ao pack.
 ///
@@ -1414,8 +1414,11 @@ impl V6Log {
         if let Some(reader) = cache.get(path) {
             return Ok(Arc::clone(reader));
         }
-        let reader = Arc::new(open_packed(path, HARD_MAX_BLOCK_BYTES)?);
-        // Metadata and open descriptors have an explicit bound. Generations
+        let reader = Arc::new(super::packed::PackedSegmentReader::open(
+            super::packed::PathSource::new(path)?,
+            HARD_MAX_BLOCK_BYTES,
+        )?);
+        // Metadata has an explicit bound, and no descriptor stays open. Generations
         // are immutable; a read pins its selected generation independently.
         if cache.len() >= 32 {
             cache.clear();
@@ -5057,6 +5060,9 @@ mod tests {
             (0..5).collect::<Vec<Lsn>>(),
             "a janela só toca segmentos selados: o rolo não lhe pode mexer"
         );
+        // O gancho que sobrou segura o log. Largado só com o fio, em Windows, o
+        // log pararia os seus fios dentro da saída deste, e o processo prendia.
+        GANCHO_POS_INSTANTANEO.with(|celula| celula.borrow_mut().take());
     }
 
     #[test]
