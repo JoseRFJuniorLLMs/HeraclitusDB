@@ -1182,9 +1182,14 @@ fn topk_por_vetores_residentes(
             de = ate;
         }
     }
-    entradas.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-
     let orcamento = k.saturating_mul(8).max(4096);
+    let ordem = |a: &(f64, Lsn), b: &(f64, Lsn)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    // Só se olha para as primeiras: separam-se antes de ordenar.
+    if entradas.len() > orcamento + 1 {
+        entradas.select_nth_unstable_by(orcamento, ordem);
+        entradas.truncate(orcamento + 1);
+    }
+    entradas.sort_unstable_by(ordem);
     let mut linhas = Vec::with_capacity(k.min(entradas.len()));
     for (lidas, (d, l)) in entradas.into_iter().enumerate() {
         if linhas.len() >= k {
