@@ -61,6 +61,26 @@ class HeraclitusStub(object):
                 request_serializer=heraclitus__pb2.SignedStateRequest.SerializeToString,
                 response_deserializer=heraclitus__pb2.SignedStateResponse.FromString,
                 _registered_method=True)
+        self.Consistency = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/Consistency',
+                request_serializer=heraclitus__pb2.ConsistencyRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.ConsistencyResponse.FromString,
+                _registered_method=True)
+        self.SubmitWitnessedState = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/SubmitWitnessedState',
+                request_serializer=heraclitus__pb2.WitnessedState.SerializeToString,
+                response_deserializer=heraclitus__pb2.WitnessedStateAccepted.FromString,
+                _registered_method=True)
+        self.SubmitAuthorKey = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/SubmitAuthorKey',
+                request_serializer=heraclitus__pb2.AuthorKeyStatement.SerializeToString,
+                response_deserializer=heraclitus__pb2.AppendResponse.FromString,
+                _registered_method=True)
+        self.AuthorKeys = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/AuthorKeys',
+                request_serializer=heraclitus__pb2.AuthorKeysRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.AuthorKeysResponse.FromString,
+                _registered_method=True)
         self.Recall = channel.unary_unary(
                 '/heraclitus.v1.Heraclitus/Recall',
                 request_serializer=heraclitus__pb2.RecallRequest.SerializeToString,
@@ -126,6 +146,37 @@ class HeraclitusServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Consistency(self, request, context):
+        """The proof that the log with `to_size` records continues the one with
+        `from_size`, for whoever already holds both signed states.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubmitWitnessedState(self, request, context):
+        """Hands the server a state it signed, now with the cosignatures of the
+        witnesses. From then on evidence can be asked against it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SubmitAuthorKey(self, request, context):
+        """A signed change to the key of an author: enroll, rotate or revoke. It becomes
+        a record of the log like any other.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def AuthorKeys(self, request, context):
+        """Every key an author has had, and since when.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def Recall(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -177,6 +228,26 @@ def add_HeraclitusServicer_to_server(servicer, server):
                     servicer.SignedState,
                     request_deserializer=heraclitus__pb2.SignedStateRequest.FromString,
                     response_serializer=heraclitus__pb2.SignedStateResponse.SerializeToString,
+            ),
+            'Consistency': grpc.unary_unary_rpc_method_handler(
+                    servicer.Consistency,
+                    request_deserializer=heraclitus__pb2.ConsistencyRequest.FromString,
+                    response_serializer=heraclitus__pb2.ConsistencyResponse.SerializeToString,
+            ),
+            'SubmitWitnessedState': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitWitnessedState,
+                    request_deserializer=heraclitus__pb2.WitnessedState.FromString,
+                    response_serializer=heraclitus__pb2.WitnessedStateAccepted.SerializeToString,
+            ),
+            'SubmitAuthorKey': grpc.unary_unary_rpc_method_handler(
+                    servicer.SubmitAuthorKey,
+                    request_deserializer=heraclitus__pb2.AuthorKeyStatement.FromString,
+                    response_serializer=heraclitus__pb2.AppendResponse.SerializeToString,
+            ),
+            'AuthorKeys': grpc.unary_unary_rpc_method_handler(
+                    servicer.AuthorKeys,
+                    request_deserializer=heraclitus__pb2.AuthorKeysRequest.FromString,
+                    response_serializer=heraclitus__pb2.AuthorKeysResponse.SerializeToString,
             ),
             'Recall': grpc.unary_unary_rpc_method_handler(
                     servicer.Recall,
@@ -336,6 +407,114 @@ class Heraclitus(object):
             '/heraclitus.v1.Heraclitus/SignedState',
             heraclitus__pb2.SignedStateRequest.SerializeToString,
             heraclitus__pb2.SignedStateResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Consistency(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/Consistency',
+            heraclitus__pb2.ConsistencyRequest.SerializeToString,
+            heraclitus__pb2.ConsistencyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitWitnessedState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/SubmitWitnessedState',
+            heraclitus__pb2.WitnessedState.SerializeToString,
+            heraclitus__pb2.WitnessedStateAccepted.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SubmitAuthorKey(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/SubmitAuthorKey',
+            heraclitus__pb2.AuthorKeyStatement.SerializeToString,
+            heraclitus__pb2.AppendResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def AuthorKeys(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/AuthorKeys',
+            heraclitus__pb2.AuthorKeysRequest.SerializeToString,
+            heraclitus__pb2.AuthorKeysResponse.FromString,
             options,
             channel_credentials,
             insecure,

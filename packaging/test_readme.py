@@ -164,8 +164,30 @@ def correr(base, trabalho):
     r = shell("heraclitus verify nova")
     conferir(r.returncode == 0, "a base restaurada confere", r.stdout[-400:] + r.stderr[-400:])
 
+    r = shell(blocos(seccao("Dados que nem o servidor lê"), "bash")[0])
+    conferir(
+        r.returncode == 0 and "Pagamento da obra da escola" in r.stdout,
+        "cifrar antes de enviar, e procurar",
+        r.stdout[-300:] + r.stderr[-300:],
+    )
+
+    # Destes precisam de outra máquina ou de outro sistema: confere-se que cada opção
+    # escrita no README existe.
+    for titulo in (
+        "Testemunhas de outra instituição",
+        "Assinatura de quem envia",
+        "Entregar a outros sistemas",
+    ):
+        for linha in "\n".join(blocos(seccao(titulo), "bash")).replace("\\\n", "").splitlines():
+            programa, *resto = linha.split("#")[0].split()
+            sub = [resto[0]] if not resto[0].endswith(".json") else []
+            ajuda = shell(" ".join([programa, *sub, "--help"]))
+            faltam = [o for o in resto if o.startswith("--") and o not in ajuda.stdout]
+            conferir(ajuda.returncode == 0 and not faltam, " ".join([programa, *sub]), str(faltam))
+
     for comando in (
         "heraclitus signing show /var/lib/heraclitusdb",
+        "heraclitus repair nova",
         "openssl rand -hex 32 | tr -d '\\n' > saude.token; heraclitus-server --credential-hash-stdin < saude.token",
         "heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
         "heraclitus-auditor --help; heraclitus-intake http --help; heraclitus-intake postgres --help",
