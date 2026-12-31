@@ -23,7 +23,7 @@ CLIENTES = {
     "node": ("node", ["node", "--test"]),
     "go": ("go", ["go", "test", "-count=1", "./..."]),
     "java": ("mvn", ["mvn", "-q", "-B", "test"]),
-    "dotnet": ("dotnet", ["dotnet", "test", "--nologo", "-v", "q"]),
+    "dotnet": ("dotnet", ["dotnet", "run", "--project", "test"]),
 }
 
 
