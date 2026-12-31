@@ -68,11 +68,16 @@ fn portos() -> [String; 3] {
     l.map(|l| l.local_addr().unwrap().to_string())
 }
 
+/// Um servidor de cada vez: dois testes a escolher portos livres ao mesmo tempo podiam
+/// ficar com o mesmo, e um falava com o servidor do outro.
+static UM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn com_servidor<F: std::future::Future>(
     ca_de_clientes: Option<&Autoridade>,
     ca: &Autoridade,
     corpo: impl FnOnce(String) -> F,
 ) {
+    let _vez = UM.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let (cert, chave) = ca.emitir("localhost");
     std::fs::write(dir.path().join("s.crt"), cert).unwrap();

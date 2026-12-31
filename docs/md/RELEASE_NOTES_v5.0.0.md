@@ -48,11 +48,8 @@ continuam no repositório, sem teste nem pacote.
 ## O que foi corrigido
 
 O simulador achou 24 defeitos raros. A maior parte já saiu corrigida na 4.0.0, que se fez ao mesmo tempo. Só
-nesta versão:
-
-- em cluster, um registro grande podia não chegar a um nó por uma rede lenta: o envio repetia-se sem fim;
-- em cluster, partes de uma cópia recebidas fora de ordem podiam deixar um buraco no nó que se atualizava. A
-  cópia agora leva o resumo dela, e quem recebe confere antes de usar.
+nesta versão: em cluster, um registro grande podia não chegar a um nó por uma rede lenta, porque o envio era
+cortado a meio e recomeçava sem fim.
 
 ## O que muda ao atualizar
 
