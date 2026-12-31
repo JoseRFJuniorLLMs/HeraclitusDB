@@ -33,12 +33,12 @@
 //! plaintext content never starts with it, so a mixed log (old plaintext +
 //! new ciphertext) reads correctly.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 pub mod stream;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use dashmap::DashMap;
-use rand::RngCore;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -168,9 +168,16 @@ fn seal_with_nonce(
     out
 }
 
+/// Números aleatórios para chaves, nonces e sais.
+pub(crate) fn aleatorio(destino: &mut [u8]) {
+    if !heraclitus_core::mundo::acaso::encher(destino) {
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), destino);
+    }
+}
+
 fn seal_with_magic(key: &[u8; 32], magic: &[u8; 8], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut nonce);
+    crate::aleatorio(&mut nonce);
     seal_with_nonce(key, magic, &nonce, plaintext, aad)
 }
 
@@ -267,6 +274,8 @@ pub struct KeyStore {
     /// Costura SO de teste (ver `shred`): barreira POR INSTANCIA, para um
     /// teste parar o seu proprio shred na janela critica sem prender os
     /// shreds dos outros testes que correm em paralelo no mesmo binario.
+    /// Uma chave nova de cada vez.
+    criacao: std::sync::Mutex<()>,
     #[cfg(test)]
     ponto_shred: std::sync::Mutex<Option<Arc<std::sync::Barrier>>>,
 }
@@ -277,7 +286,10 @@ pub struct KeyStore {
 #[cfg(unix)]
 fn restrict_dir_perms(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    heraclitus_core::mundo::fs::set_permissions(
+        dir,
+        heraclitus_core::mundo::fs::Permissions::from_mode(0o700),
+    )
 }
 #[cfg(not(unix))]
 fn restrict_dir_perms(_dir: &Path) -> io::Result<()> {
@@ -292,7 +304,10 @@ fn restrict_dir_perms(_dir: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn restrict_file_perms(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    heraclitus_core::mundo::fs::set_permissions(
+        path,
+        heraclitus_core::mundo::fs::Permissions::from_mode(0o600),
+    )
 }
 #[cfg(not(unix))]
 fn restrict_file_perms(_path: &Path) -> io::Result<()> {
@@ -310,7 +325,7 @@ fn restrict_file_perms(_path: &Path) -> io::Result<()> {
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        heraclitus_core::mundo::fs::File::open(dir)?.sync_all()
     }
     #[cfg(not(unix))]
     {
@@ -325,9 +340,10 @@ impl KeyStore {
     /// Open (or create) the key directory.
     pub fn open(dir: impl Into<PathBuf>) -> io::Result<Arc<Self>> {
         let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        heraclitus_core::ficheiros::criar_pastas(&dir)?;
         restrict_dir_perms(&dir)?;
-        let legacy_bindings = match std::fs::read(dir.join("legacy-bindings.v1")) {
+        let legacy_bindings = match heraclitus_core::mundo::fs::read(dir.join("legacy-bindings.v1"))
+        {
             Ok(bytes) => {
                 if bytes.len() < 40
                     || &bytes[..8] != b"HRKLB001"
@@ -360,6 +376,7 @@ impl KeyStore {
             cache: DashMap::new(),
             legacy_bindings: RwLock::new(legacy_bindings),
             guarda: RwLock::new(()),
+            criacao: Default::default(),
             #[cfg(test)]
             ponto_shred: std::sync::Mutex::new(None),
         }))
@@ -388,7 +405,7 @@ impl KeyStore {
         bindings.sort_unstable();
         bindings.dedup();
         let tmp = self.dir.join("legacy-bindings.v1.tmp");
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut file = heraclitus_core::mundo::fs::File::create(&tmp)?;
         restrict_file_perms(&tmp)?;
         let mut digest = blake3::Hasher::new();
         file.write_all(b"HRKLB001")?;
@@ -400,7 +417,7 @@ impl KeyStore {
         file.write_all(digest.finalize().as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(tmp, self.dir.join("legacy-bindings.v1"))?;
+        heraclitus_core::mundo::fs::rename(tmp, self.dir.join("legacy-bindings.v1"))?;
         sync_dir(&self.dir)?;
         *policy = Some(bindings);
         Ok(())
@@ -464,7 +481,7 @@ impl KeyStore {
     /// erro `Crypto` e qualquer scan do log inteiro abortava. Esta marca
     /// sobrevive à chave nova e deixa o leitor distinguir os dois casos.
     pub fn was_shredded(&self, agent_id: &str) -> bool {
-        self.shred_marker_path(agent_id).exists()
+        self.shred_marker_path(agent_id).existe()
     }
 
     /// Escreve a marca de [`Self::was_shredded`] SEM tocar na chave.
@@ -490,7 +507,7 @@ impl KeyStore {
     /// adulteração. Auditoria recursiva 2026-10-03, iteração 2.
     pub fn unmark_shredded(&self, agent_id: &str) -> io::Result<()> {
         let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
-        match std::fs::remove_file(self.shred_marker_path(agent_id)) {
+        match heraclitus_core::mundo::fs::remove_file(self.shred_marker_path(agent_id)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
@@ -501,7 +518,7 @@ impl KeyStore {
     /// Cria a marca de forma durável (ficheiro E entrada de directório).
     /// Idempotente; o chamador segura a `guarda` em escrita.
     fn escrever_marca(&self, agent_id: &str) -> io::Result<()> {
-        std::fs::OpenOptions::new()
+        heraclitus_core::mundo::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
@@ -524,7 +541,7 @@ impl KeyStore {
     /// chave", e uma chave viva era relatada como apagada — e copiada assim,
     /// de forma durável, pelo `migrate-encrypted`. Só `NotFound` é ausência.
     fn read_key_checked(path: &Path) -> io::Result<Option<[u8; 32]>> {
-        let bytes = match std::fs::read(path) {
+        let bytes = match heraclitus_core::mundo::fs::read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -558,8 +575,13 @@ impl KeyStore {
     /// ficheiro geravam chaves DIFERENTES e ambos faziam rename para o mesmo
     /// destino — o último ganhava o disco, mas cada thread cacheava a SUA
     /// chave. Dados selados com a chave perdedora ficavam ilegíveis após
-    /// restart. O árbitro agora é `create_new` no caminho final: exatamente um
-    /// thread cria; os outros leem a chave do vencedor.
+    /// restart. O árbitro é a tranca de criação e, entre instâncias, a ligação
+    /// ao caminho final, que falha se ele já existir: exatamente um cria; os
+    /// outros leem a chave do vencedor.
+    ///
+    /// A chave só aparece no caminho final depois de estar inteira no disco.
+    /// Escrevê-la lá directamente deixava, num corte de energia, um ficheiro
+    /// vazio ou a zeros, e aquele titular nunca mais podia gravar.
     pub fn get_or_create(&self, agent_id: &str) -> io::Result<[u8; 32]> {
         // Leitura partilhada: varios agentes criam chaves em paralelo; um
         // `shred` espera que todos saiam, e nenhum entra a meio dele.
@@ -570,70 +592,12 @@ impl KeyStore {
         let path = self.key_path(agent_id);
         let key = match Self::read_key(&path) {
             Some(k) => k,
-            None => {
-                use std::io::Write as _;
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                {
-                    Ok(mut f) => {
-                        // Vencedor: 0600 ANTES de escrever os bytes da chave.
-                        restrict_file_perms(&path)?;
-                        let mut k = [0u8; 32];
-                        rand::thread_rng().fill_bytes(&mut k);
-                        f.write_all(&k)?;
-                        f.sync_all()?;
-                        // A chave só existe de verdade quando a ENTRADA DE
-                        // DIRECTÓRIO for durável. Sem isto, uma falha de
-                        // energia entre o `sync_all` e o flush dos metadados
-                        // levava a chave — e com ela todos os episódios que
-                        // ela cifra, de forma irrecuperável.
-                        sync_dir(&self.dir)?;
-                        k
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        // Perdedor: o vencedor pode estar a meio do write_all —
-                        // espera curta e limitada pela chave completa (32 bytes).
-                        let mut got = None;
-                        let mut last_err = None;
-                        for _ in 0..100 {
-                            match Self::read_key_checked(&path) {
-                                Ok(Some(k)) => {
-                                    got = Some(k);
-                                    break;
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    if let Ok(meta) = std::fs::metadata(&path) {
-                                        if meta.len() > 32 {
-                                            return Err(err);
-                                        }
-                                    }
-                                    last_err = Some(err);
-                                }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        if let Some(k) = got {
-                            k
-                        } else if let Some(err) = last_err {
-                            return Err(err);
-                        } else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "ficheiro de chave existe mas está incompleto (artefacto de crash?)",
-                            ));
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
+            None => self.criar_chave(&path)?,
         };
         // A competing reader may observe all 32 bytes before the creator's
         // fsync. Make the key AND directory durable before publishing it to
         // the cache; this also covers another KeyStore instance's creator.
-        std::fs::OpenOptions::new()
+        heraclitus_core::mundo::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)?
@@ -641,6 +605,67 @@ impl KeyStore {
         sync_dir(&self.dir)?;
         self.cache.insert(agent_id.to_string(), key);
         Ok(key)
+    }
+
+    fn criar_chave(&self, path: &Path) -> io::Result<[u8; 32]> {
+        use std::io::Write as _;
+        let _so_um = self.criacao.lock().unwrap_or_else(|e| e.into_inner());
+        // Nomes curtos: o do titular já pode ocupar tudo o que o sistema deixa.
+        let mut sorte = [0u8; 8];
+        crate::aleatorio(&mut sorte);
+        let sorte = format!("{:016x}", u64::from_le_bytes(sorte));
+        let restos = match Self::read_key_checked(path) {
+            Ok(Some(k)) => return Ok(k),
+            // Zeros: um apagamento, ou uma criação, que um corte interrompeu.
+            Ok(None) => path.existe(),
+            // Curto: o mesmo. Uma chave só se usa depois de estar inteira no
+            // disco, por isso nada foi cifrado com esta, a não ser que o disco a
+            // tenha estragado depois; para esse caso guarda-se o que ficou.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                if heraclitus_core::mundo::fs::metadata(path)?.len() > 32 {
+                    return Err(e);
+                }
+                let copia = self.dir.join(format!("incompleta-{sorte}.bak"));
+                heraclitus_core::mundo::fs::copy(path, &copia)?;
+                restrict_file_perms(&copia)?;
+                tracing::warn!(
+                    copia = %copia.display(),
+                    "um ficheiro de chave ficou incompleto e foi substituído por uma chave nova"
+                );
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        let mut k = [0u8; 32];
+        crate::aleatorio(&mut k);
+        let tmp = self.dir.join(format!("nova-{sorte}.tmp"));
+        let publicar = || {
+            let mut f = heraclitus_core::mundo::fs::File::create_new(&tmp)?;
+            // Vencedor: 0600 ANTES de escrever os bytes da chave.
+            restrict_file_perms(&tmp)?;
+            f.write_all(&k)?;
+            f.sync_all()?;
+            drop(f);
+            if restos {
+                return heraclitus_core::ficheiros::substituir(&tmp, path);
+            }
+            match heraclitus_core::mundo::fs::hard_link(&tmp, path) {
+                Ok(()) => heraclitus_core::mundo::fs::remove_file(&tmp),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+                // Um sistema de ficheiros sem ligações.
+                Err(_) => heraclitus_core::ficheiros::substituir(&tmp, path),
+            }
+        };
+        match publicar() {
+            Ok(()) => Ok(k),
+            Err(e) => {
+                let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
+                match Self::read_key_checked(path)? {
+                    Some(outra) if e.kind() == io::ErrorKind::AlreadyExists => Ok(outra),
+                    _ => Err(e),
+                }
+            }
+        }
     }
 
     /// Fetch the agent's key if it still exists (`None` if never created or
@@ -670,7 +695,7 @@ impl KeyStore {
         let Some(k) = Self::read_key_checked(&path)? else {
             return Ok(None);
         };
-        std::fs::OpenOptions::new()
+        heraclitus_core::mundo::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)?
@@ -717,7 +742,7 @@ impl KeyStore {
             b.wait();
         }
         let path = self.key_path(agent_id);
-        if !path.exists() {
+        if !path.existe() {
             return Ok(false);
         }
         // Marca persistente ANTES de destruir a chave (ver `was_shredded`).
@@ -730,15 +755,18 @@ impl KeyStore {
         // Sobrescrever antes de remover, para os bytes da chave não ficarem no
         // disco. O `sync_all` a seguir não é zelo: sem ele os zeros ficam em
         // buffers e o bloco original pode sobreviver à falha.
-        if let Ok(meta) = std::fs::metadata(&path) {
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+        if let Ok(meta) = heraclitus_core::mundo::fs::metadata(&path) {
+            if let Ok(f) = heraclitus_core::mundo::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+            {
                 use std::io::Write as _;
                 let mut f = f;
                 let _ = f.write_all(&vec![0u8; meta.len() as usize]);
                 let _ = f.sync_all();
             }
         }
-        std::fs::remove_file(&path)?;
+        heraclitus_core::mundo::fs::remove_file(&path)?;
         // O apagamento só conta depois de a remoção ser durável. Sem este
         // fsync do directório, um crash logo a seguir ressuscitava a chave —
         // e um crypto-shred que reverte devolve acesso a dados que foram
@@ -752,7 +780,7 @@ impl KeyStore {
     /// recebeu quando voltou. Devolve quantas destruiu.
     pub fn herdar_apagamentos(&self, outra: &Path) -> io::Result<u64> {
         let mut n = 0;
-        for e in std::fs::read_dir(outra)? {
+        for e in heraclitus_core::mundo::fs::read_dir(outra)? {
             let nome = e?.file_name();
             let Some(stem) = nome.to_str().and_then(|n| n.strip_suffix(".shredded")) else {
                 continue;
@@ -767,7 +795,7 @@ impl KeyStore {
     /// O ficheiro da chave viva do titular cujo identificador tem este BLAKE3, se
     /// ele não constar como apagado.
     fn vivo_por_resumo(&self, resumo: &str) -> io::Result<Option<String>> {
-        for e in std::fs::read_dir(&self.dir)? {
+        for e in heraclitus_core::mundo::fs::read_dir(&self.dir)? {
             let nome = e?.file_name();
             let Some(stem) = nome.to_str().and_then(|n| n.strip_suffix(".key")) else {
                 continue;
@@ -780,7 +808,7 @@ impl KeyStore {
                     .is_some_and(|id| blake3::hash(&id).to_hex().as_str() == resumo),
             };
             if deste {
-                let apagado = self.dir.join(format!("{stem}.shredded")).exists();
+                let apagado = self.dir.join(format!("{stem}.shredded")).existe();
                 return Ok((!apagado).then(|| stem.to_string()));
             }
         }
@@ -805,14 +833,15 @@ impl KeyStore {
     fn apagar_ficheiro(&self, stem: &str, chave: bool) -> io::Result<bool> {
         let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
         self.cache.clear();
-        std::fs::File::create(self.dir.join(format!("{stem}.shredded")))?.sync_all()?;
+        heraclitus_core::mundo::fs::File::create(self.dir.join(format!("{stem}.shredded")))?
+            .sync_all()?;
         sync_dir(&self.dir)?;
         let p = self.dir.join(format!("{stem}.key"));
-        if !chave || !p.exists() {
+        if !chave || !p.existe() {
             return Ok(false);
         }
-        std::fs::write(&p, [0u8; 32])?;
-        std::fs::remove_file(&p)?;
+        heraclitus_core::mundo::fs::write(&p, [0u8; 32])?;
+        heraclitus_core::mundo::fs::remove_file(&p)?;
         sync_dir(&self.dir)?;
         Ok(true)
     }
@@ -827,16 +856,16 @@ impl KeyStore {
             return Ok(k);
         }
         let mut k = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut k);
+        crate::aleatorio(&mut k);
         let tmp = self.dir.join(format!("{DERIVED_KEY_FILE}.tmp"));
         {
             use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = heraclitus_core::mundo::fs::File::create(&tmp)?;
             restrict_file_perms(&tmp)?;
             f.write_all(&k)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, &path)?;
+        heraclitus_core::mundo::fs::rename(&tmp, &path)?;
         sync_dir(&self.dir)?;
         Ok(k)
     }
@@ -847,7 +876,7 @@ impl KeyStore {
     pub fn rotate_derived_state_key(&self) -> io::Result<[u8; 32]> {
         {
             let _g = self.guarda.write().unwrap_or_else(|e| e.into_inner());
-            match std::fs::remove_file(self.dir.join(DERIVED_KEY_FILE)) {
+            match heraclitus_core::mundo::fs::remove_file(self.dir.join(DERIVED_KEY_FILE)) {
                 Ok(()) => sync_dir(&self.dir)?,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -860,7 +889,7 @@ impl KeyStore {
     /// alguma ter sido destruída, nem a chave do estado derivado — o que se vê
     /// depois de restaurar sem ela.
     pub fn is_blank(&self) -> io::Result<bool> {
-        for e in std::fs::read_dir(&self.dir)? {
+        for e in heraclitus_core::mundo::fs::read_dir(&self.dir)? {
             let p = e?.path();
             if p.ends_with(DERIVED_KEY_FILE)
                 || p.extension().is_some_and(|x| x == "key" || x == "shredded")
@@ -873,7 +902,7 @@ impl KeyStore {
 
     /// Number of agents with a live key on disk.
     pub fn agent_count(&self) -> usize {
-        std::fs::read_dir(&self.dir)
+        heraclitus_core::mundo::fs::read_dir(&self.dir)
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
                     .filter(|e| e.path().extension().is_some_and(|x| x == "key"))

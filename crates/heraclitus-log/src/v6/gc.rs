@@ -603,7 +603,7 @@ pub fn unlink_gc_targets(
     let mut removed = Vec::new();
     let mut orphaned = Vec::new();
     for path in pending.targets {
-        match std::fs::remove_file(&path) {
+        match heraclitus_core::mundo::fs::remove_file(&path) {
             Ok(()) => removed.push(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // Idempotência: já não existir é o estado final desejado.
@@ -624,7 +624,7 @@ pub fn unlink_gc_targets(
 }
 fn resolve_gc_path(storage_root: &Path, location: &str) -> V6Result<PathBuf> {
     const CTX: &str = "hrkl v6 gc path";
-    let root = std::fs::canonicalize(storage_root)?;
+    let root = heraclitus_core::mundo::fs::canonicalize(storage_root)?;
     let declared = Path::new(location);
     if declared.components().any(|component| {
         matches!(
@@ -643,7 +643,7 @@ fn resolve_gc_path(storage_root: &Path, location: &str) -> V6Result<PathBuf> {
     let parent = candidate
         .parent()
         .ok_or_else(|| corrupt(CTX, "GC target has no parent directory"))?;
-    let canonical_parent = std::fs::canonicalize(parent)?;
+    let canonical_parent = heraclitus_core::mundo::fs::canonicalize(parent)?;
     if !canonical_parent.starts_with(&root) {
         return Err(corrupt(CTX, "GC target is outside the storage root"));
     }

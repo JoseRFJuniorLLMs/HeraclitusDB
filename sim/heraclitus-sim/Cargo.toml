@@ -4,10 +4,31 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Deterministic simulation tests: turmoil partition suite (M6)"
+description = "Simulador determinístico de falhas de disco, relógio e rede"
+
+[features]
+# Sem ela o simulador não se compila: troca o disco, o relógio e o acaso do banco
+# pelos de uma máquina inventada, e isso não pode ir parar a um binário que se
+# entrega. `cargo run --release -p heraclitus-sim --features simulacao -- --ajuda`
+simulacao = [
+    "heraclitus-core/simulacao",
+    "dep:heraclitus-log",
+    "dep:heraclitus-crypto",
+    "dep:heraclitus-proof",
+    "dep:blake3",
+]
+
+[[bin]]
+name = "heraclitus-sim"
+path = "src/main.rs"
+required-features = ["simulacao"]
 
 [dependencies]
 heraclitus-core = { workspace = true }
+heraclitus-log = { workspace = true, optional = true }
+heraclitus-crypto = { workspace = true, optional = true }
+heraclitus-proof = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
 
 [dev-dependencies]
 heraclitus-log = { workspace = true }

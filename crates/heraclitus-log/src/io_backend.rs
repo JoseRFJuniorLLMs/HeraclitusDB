@@ -37,7 +37,7 @@
 //! `LinuxUringIo` passa a ser escrever uma implementação deste contrato e
 //! provar as suas propriedades, em vez de mexer no ciclo do writer.
 
-use std::fs::File;
+use heraclitus_core::mundo::fs::File;
 use std::io;
 use std::io::Write;
 

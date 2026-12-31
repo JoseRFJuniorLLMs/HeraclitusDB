@@ -22,7 +22,7 @@
 //! o segmento inteiro" e passa a ser footer → directório → `GET` por intervalo
 //! dos blocos que sobrevivem ao pruning.
 
-use std::fs::{File, OpenOptions};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 

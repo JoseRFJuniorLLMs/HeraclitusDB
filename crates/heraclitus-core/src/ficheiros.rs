@@ -12,7 +12,7 @@ pub fn substituir(de: impl AsRef<Path>, para: impl AsRef<Path>) -> io::Result<()
     let (de, para) = (de.as_ref(), para.as_ref());
     #[cfg(windows)]
     for espera in [1, 2, 5, 10, 20, 50, 100, 200, 400, 800] {
-        match std::fs::rename(de, para) {
+        match crate::mundo::fs::rename(de, para) {
             // ACCESS_DENIED, SHARING_VIOLATION, LOCK_VIOLATION
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                 std::thread::sleep(std::time::Duration::from_millis(espera));
@@ -20,5 +20,46 @@ pub fn substituir(de: impl AsRef<Path>, para: impl AsRef<Path>) -> io::Result<()
             r => return r,
         }
     }
-    std::fs::rename(de, para)
+    crate::mundo::fs::rename(de, para)
+}
+
+/// Torna duráveis os nomes que uma pasta tem: ficheiros criados, apagados ou com
+/// outro nome. Em Windows não se faz (não se abre uma pasta como ficheiro, e o
+/// NTFS trata disso no diário dele).
+pub fn sincronizar_pasta(pasta: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    crate::mundo::fs::File::open(pasta)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = pasta;
+    Ok(())
+}
+
+/// `create_dir_all` que sobrevive a um corte de energia.
+///
+/// Uma pasta nova só existe de certeza depois de a pasta de cima ser
+/// sincronizada. Sem isso, um corte logo a seguir à primeira gravação podia levar
+/// a base inteira, com registos que já tinham sido confirmados: os ficheiros
+/// estavam no disco, e o caminho até eles não.
+pub fn criar_pastas(pasta: impl AsRef<Path>) -> io::Result<()> {
+    use crate::mundo::fs::Caminho as _;
+    let pasta = pasta.as_ref();
+    let novas: Vec<&Path> = pasta
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.existe())
+        .collect();
+    crate::mundo::fs::create_dir_all(pasta)?;
+    // A própria também, se já cá estava: quem a criou pode ter morrido antes.
+    for p in novas.into_iter().chain([pasta]) {
+        let de_cima = match p.parent() {
+            Some(c) if c.as_os_str().is_empty() => Path::new("."),
+            Some(c) => c,
+            None => continue,
+        };
+        match sincronizar_pasta(de_cima) {
+            // Uma pasta de cima que não é nossa pode não se deixar abrir.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            r => r?,
+        }
+    }
+    Ok(())
 }

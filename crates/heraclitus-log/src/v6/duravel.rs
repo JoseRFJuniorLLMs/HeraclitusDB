@@ -26,11 +26,12 @@
 //! mais curto do que o limite perdeu registos confirmados, e também é recusado.
 
 use super::error::{corrupt, V6Result};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
+use heraclitus_core::mundo::relogio::Instant;
 use heraclitus_core::{Lsn, SegmentId};
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Nome do ficheiro, na raiz do log.
 pub const FICHEIRO: &str = "durable.hrkd";
@@ -107,8 +108,8 @@ pub fn confirmado(raiz: &Path, id: SegmentId) -> V6Result<Confirmado> {
     })
 }
 
-/// Publica o limite. Um erro aqui nunca falha a gravação: o limite antigo
-/// continua verdadeiro, só fica menos apertado.
+/// Publica o limite. Num segmento já conhecido um erro nunca falha a gravação: o
+/// limite antigo continua verdadeiro, só fica menos apertado.
 #[derive(Debug)]
 pub struct Marcador {
     ficheiro: File,
@@ -125,6 +126,8 @@ impl Marcador {
             .create(true)
             .truncate(false)
             .open(raiz.join(FICHEIRO))?;
+        // Acabado de criar, o nome dele também tem de sobreviver a um corte.
+        heraclitus_core::ficheiros::sincronizar_pasta(raiz)?;
         Ok(Self {
             ficheiro,
             sequencia,
@@ -133,10 +136,15 @@ impl Marcador {
         })
     }
 
+    /// O primeiro limite de um segmento, antes de lá se gravar seja o que for. Tem
+    /// de ficar no disco.
+    pub fn publicar_segmento_novo(&mut self, segmento: SegmentId, bytes: u64) -> V6Result<()> {
+        Ok(self.tentar(segmento, bytes, true)?)
+    }
+
     /// Chamar só depois de um `fsync` do segmento ter voltado com êxito.
-    /// `ja` obriga a sincronizar o próprio limite (segmento novo, fecho).
-    pub fn publicar(&mut self, segmento: SegmentId, bytes: u64, ja: bool) {
-        if let Err(erro) = self.tentar(segmento, bytes, ja) {
+    pub fn publicar(&mut self, segmento: SegmentId, bytes: u64) {
+        if let Err(erro) = self.tentar(segmento, bytes, false) {
             if !std::mem::replace(&mut self.avisado, true) {
                 tracing::warn!(%erro, "não foi possível registar até onde o log está confirmado");
             }
@@ -174,7 +182,7 @@ pub(super) fn por_em_quarentena(
     desde: u64,
 ) -> V6Result<PathBuf> {
     let pasta = raiz.join(QUARENTENA);
-    std::fs::create_dir_all(&pasta)?;
+    heraclitus_core::ficheiros::criar_pastas(&pasta)?;
     let mut origem = File::open(caminho)?;
     let tamanho = origem.metadata()?.len();
     if desde > tamanho {
@@ -224,7 +232,7 @@ pub struct CaudaDanificada {
 /// O dano que impede o log em `raiz` de abrir, se for na cauda activa. Só lê.
 pub fn analisar_cauda(raiz: &Path) -> V6Result<Option<CaudaDanificada>> {
     let mut activos = Vec::new();
-    for entrada in std::fs::read_dir(raiz.join("segments"))? {
+    for entrada in heraclitus_core::mundo::fs::read_dir(raiz.join("segments"))? {
         let caminho = entrada?.path();
         if caminho
             .file_name()
@@ -247,7 +255,7 @@ pub fn analisar_cauda(raiz: &Path) -> V6Result<Option<CaudaDanificada>> {
     let Some(motivo) = super::raw::rasgo_corrompido(caminho, &scan)? else {
         return Ok(None);
     };
-    let tamanho = std::fs::metadata(caminho)?.len();
+    let tamanho = heraclitus_core::mundo::fs::metadata(caminho)?.len();
     let offset = scan.torn_at.unwrap_or(tamanho);
     Ok(Some(CaudaDanificada {
         segmento: scan.header.segment_id,
@@ -285,8 +293,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(confirmado(d.path(), 3).unwrap(), Confirmado::Desconhecido);
         let mut m = Marcador::abrir(d.path()).unwrap();
-        m.publicar(3, 100, true);
-        m.publicar(3, 200, true);
+        m.publicar_segmento_novo(3, 100).unwrap();
+        m.publicar_segmento_novo(3, 200).unwrap();
         assert_eq!(confirmado(d.path(), 3).unwrap(), Confirmado::Ate(200));
         assert_eq!(confirmado(d.path(), 4).unwrap(), Confirmado::Desconhecido);
         assert_eq!(confirmado(d.path(), 2).unwrap(), Confirmado::Desconhecido);
@@ -297,7 +305,10 @@ mod tests {
         std::fs::write(&p, &b).unwrap();
         assert_eq!(confirmado(d.path(), 3).unwrap(), Confirmado::Ate(100));
         // Reabrir continua a sequência: a próxima ganha às duas.
-        Marcador::abrir(d.path()).unwrap().publicar(5, 64, true);
+        Marcador::abrir(d.path())
+            .unwrap()
+            .publicar_segmento_novo(5, 64)
+            .unwrap();
         assert_eq!(confirmado(d.path(), 5).unwrap(), Confirmado::Ate(64));
     }
 }

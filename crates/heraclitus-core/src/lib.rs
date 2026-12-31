@@ -24,6 +24,7 @@ pub mod hlc;
 pub mod id;
 pub mod ir;
 pub mod memoria;
+pub mod mundo;
 pub mod numa;
 pub mod runtime;
 pub mod sandbox;

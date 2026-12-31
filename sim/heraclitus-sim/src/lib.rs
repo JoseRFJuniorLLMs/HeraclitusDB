@@ -1,10 +1,19 @@
-//! heraclitus-sim — deterministic simulation tests.
+//! O simulador de falhas do HeraclitusDB.
 //!
-//! The full turmoil suite (network partition, leader kill, clock skew over
-//! `heraclitus-raft`) is the M6 acceptance gate and lands with replication.
-//! Until then this crate hosts simulation-friendly invariant checks that do
-//! not require a network: deterministic replay equivalence under arbitrary
-//! batch boundaries.
+//! Corre o código de produção dentro de uma máquina inventada
+//! ([`heraclitus_core::mundo`]) e estraga-a de propósito: desliga-a a meio de uma
+//! gravação, enche-lhe o disco, faz o `fsync` falhar, troca bits, atrasa o
+//! relógio. Depois de cada volta compara o que o banco diz com o que ele tinha
+//! confirmado.
+//!
+//! Tudo sai de uma semente. A mesma semente repete exactamente a mesma história,
+//! e por isso cada defeito encontrado é um número que o reproduz.
+//!
+//! O método é o da simulação determinística, o mesmo de FoundationDB e
+//! TigerBeetle. O código é daqui.
+
+#[cfg(feature = "simulacao")]
+pub mod log;
 
 #[cfg(test)]
 mod tests {

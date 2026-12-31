@@ -8,6 +8,7 @@
 //!
 //! A chave privada não é a da cifra, não sai do servidor e não vai nos backups.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::io;
@@ -53,10 +54,10 @@ impl ChaveDeEstado {
     /// base e entra em tudo o que se assina.
     pub fn abrir_ou_criar(dir: &Path, nome: &str) -> io::Result<Self> {
         let caminho = dir.join(FICHEIRO_CHAVE);
-        let pkcs8 = match std::fs::read(&caminho) {
+        let pkcs8 = match heraclitus_core::mundo::fs::read(&caminho) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if dir.join(FICHEIRO_PUBLICA).exists() {
+                if dir.join(FICHEIRO_PUBLICA).existe() {
                     // Criar outra calada faria todos os auditores tocar alarme.
                     return Err(mau(format!(
                         "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} \
@@ -65,12 +66,12 @@ impl ChaveDeEstado {
                         dir.join(FICHEIRO_PUBLICA).display()
                     )));
                 }
-                std::fs::create_dir_all(dir)?;
+                heraclitus_core::ficheiros::criar_pastas(dir)?;
                 gerar(&caminho)?
             }
             Err(e) => return Err(e),
         };
-        let trocas = match std::fs::read(dir.join(FICHEIRO_TROCAS)) {
+        let trocas = match heraclitus_core::mundo::fs::read(dir.join(FICHEIRO_TROCAS)) {
             Ok(b) => ler_trocas(&b)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
@@ -78,8 +79,12 @@ impl ChaveDeEstado {
         let chave = Self::de_pkcs8(&pkcs8, nome, trocas)?;
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
-        if std::fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
-            std::fs::write(publica, texto)?;
+        if heraclitus_core::mundo::fs::read_to_string(&publica)
+            .ok()
+            .as_deref()
+            != Some(&texto)
+        {
+            heraclitus_core::mundo::fs::write(publica, texto)?;
         }
         Ok(chave)
     }
@@ -101,7 +106,7 @@ impl ChaveDeEstado {
         use std::io::Write;
         let antiga = Self::abrir_ou_criar(dir, nome)?;
         let tmp = dir.join("state.key.new");
-        match std::fs::remove_file(&tmp) {
+        match heraclitus_core::mundo::fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -119,15 +124,18 @@ impl ChaveDeEstado {
         let destino = dir.join(FICHEIRO_TROCAS);
         let lista = dir.join("rotations.json.tmp");
         // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
-        let mut f = std::fs::File::create(&lista)?;
+        let mut f = heraclitus_core::mundo::fs::File::create(&lista)?;
         f.write_all(escrever_trocas(&trocas).as_bytes())?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&lista, destino)?;
-        std::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
-        std::fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
+        heraclitus_core::mundo::fs::rename(&lista, destino)?;
+        heraclitus_core::mundo::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
+        heraclitus_core::mundo::fs::write(
+            dir.join(FICHEIRO_PUBLICA),
+            format!("{}\n", nova.publica()),
+        )?;
         #[cfg(unix)]
-        std::fs::File::open(dir)?.sync_all()?;
+        heraclitus_core::mundo::fs::File::open(dir)?.sync_all()?;
         Ok((antiga.publica(), nova.publica()))
     }
 
@@ -186,18 +194,38 @@ impl ChaveDeEstado {
 /// Cria um par em `caminho`, só legível por quem corre o servidor.
 fn gerar(caminho: &Path) -> io::Result<Vec<u8>> {
     use std::io::Write;
-    let par = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| mau("o sistema não deu números aleatórios"))?;
+    let par = par_novo()?;
     let tmp: PathBuf = caminho.with_extension("tmp");
-    let mut o = std::fs::OpenOptions::new();
+    let mut o = heraclitus_core::mundo::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    {
+        #[allow(unused_imports)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
     let mut f = o.open(&tmp)?;
-    f.write_all(par.as_ref())?;
+    f.write_all(&par)?;
     f.sync_all()?;
-    std::fs::rename(&tmp, caminho)?;
-    Ok(par.as_ref().to_vec())
+    heraclitus_core::mundo::fs::rename(&tmp, caminho)?;
+    Ok(par)
+}
+
+/// Um par novo, em PKCS#8.
+fn par_novo() -> io::Result<Vec<u8>> {
+    let mut semente = [0u8; 32];
+    if heraclitus_core::mundo::acaso::encher(&mut semente) {
+        // Numa simulação a chave também sai da semente dela.
+        let publica = Ed25519KeyPair::from_seed_unchecked(&semente).map_err(mau)?;
+        let mut p = b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
+        p.extend_from_slice(&semente);
+        p.extend_from_slice(&[0x81, 0x21, 0x00]);
+        p.extend_from_slice(publica.public_key().as_ref());
+        return Ok(p);
+    }
+    Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map(|p| p.as_ref().to_vec())
+        .map_err(|_| mau("o sistema não deu números aleatórios"))
 }
 
 // Uma lista JSON de textos. As notas só têm letras, dígitos, espaços, `+/=:.-`,

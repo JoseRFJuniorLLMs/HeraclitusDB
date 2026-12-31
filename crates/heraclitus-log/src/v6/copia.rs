@@ -13,9 +13,9 @@ use super::error::{corrupt, V6Result};
 use super::header::{FileHeaderV6, FILE_HEADER_LEN};
 use super::manifest::ManifestStore;
 use super::raw::{is_crash_stub, percorrer_raw_segmento, ControloVarredura};
+use heraclitus_core::mundo::fs::File;
 use heraclitus_core::runtime::SegmentDescriptorV2;
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -38,8 +38,8 @@ pub struct Copia {
 /// `anterior`, a raiz do log de outra cópia da mesma base, liga-se em vez de se
 /// copiar.
 pub fn copiar(raiz: &Path, destino: &Path, anterior: Option<&Path>) -> V6Result<Copia> {
-    std::fs::create_dir_all(destino.join("segments"))?;
-    std::fs::create_dir_all(destino.join("manifests"))?;
+    heraclitus_core::ficheiros::criar_pastas(destino.join("segments"))?;
+    heraclitus_core::ficheiros::criar_pastas(destino.join("manifests"))?;
     let mut selados = Selados {
         raiz,
         destino,
@@ -109,7 +109,11 @@ impl Selados<'_> {
                 let chave = (g.location.clone(), g.physical_size, g.physical_digest);
                 let ligado = match &self.anterior {
                     Some((a, iguais)) if iguais.contains(&chave) => {
-                        std::fs::hard_link(resolve_location(a, &g.location)?, &alvo).is_ok()
+                        heraclitus_core::mundo::fs::hard_link(
+                            resolve_location(a, &g.location)?,
+                            &alvo,
+                        )
+                        .is_ok()
                     }
                     _ => false,
                 };
@@ -150,7 +154,7 @@ fn uma_volta(
     let store = ManifestStore::open_read_only(raiz.join("manifests"))?;
     let mut ficheiros = BTreeSet::new();
     let (mut proximo_id, mut head) = (0, 0);
-    match std::fs::read_to_string(store.current_path()) {
+    match heraclitus_core::mundo::fs::read_to_string(store.current_path()) {
         Ok(current) => {
             let nome = current.lines().next().unwrap_or_default().trim();
             let carregado = store.load()?;
@@ -167,7 +171,9 @@ fn uma_volta(
             // O catálogo, e só depois o `CURRENT` que aponta para ele.
             let rel = format!("manifests/{nome}");
             if !passar(&m.path, &destino.join(&rel))?
-                || super::manifest::manifest_digest(&std::fs::read(destino.join(&rel))?) != m.digest
+                || super::manifest::manifest_digest(&heraclitus_core::mundo::fs::read(
+                    destino.join(&rel),
+                )?) != m.digest
             {
                 return Ok(Err("o catálogo não parou de mudar"));
             }
@@ -213,7 +219,7 @@ fn uma_volta(
             f.sync_all()?;
             head += p.registos;
             // Daqui em diante, bytes a menos nesta cópia são uma avaria.
-            duravel::Marcador::abrir(destino)?.publicar(*id, p.bytes, true);
+            duravel::Marcador::abrir(destino)?.publicar_segmento_novo(*id, p.bytes)?;
             ficheiros.extend([duravel::FICHEIRO.to_string(), rel]);
         }
     }
@@ -227,15 +233,15 @@ fn uma_volta(
 /// Tira o que sobrou de voltas anteriores.
 fn limpar(destino: &Path, ficheiros: &BTreeSet<String>) -> V6Result<()> {
     for pasta in ["segments", "manifests"] {
-        for e in std::fs::read_dir(destino.join(pasta))? {
+        for e in heraclitus_core::mundo::fs::read_dir(destino.join(pasta))? {
             let e = e?;
             if !ficheiros.contains(&format!("{pasta}/{}", e.file_name().to_string_lossy())) {
-                std::fs::remove_file(e.path())?;
+                heraclitus_core::mundo::fs::remove_file(e.path())?;
             }
         }
     }
     if !ficheiros.contains(duravel::FICHEIRO) {
-        let _ = std::fs::remove_file(destino.join(duravel::FICHEIRO));
+        let _ = heraclitus_core::mundo::fs::remove_file(destino.join(duravel::FICHEIRO));
     }
     Ok(())
 }
