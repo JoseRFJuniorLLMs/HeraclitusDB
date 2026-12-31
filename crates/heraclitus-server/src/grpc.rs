@@ -675,7 +675,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
-        let from = req.into_inner().from_lsn;
+        let pb::SubscribeRequest {
+            from_lsn: from,
+            durable,
+        } = req.into_inner();
         let engine = self.engine.clone();
         // Auditoria recursiva 2026-10-03, iteração 2: o Subscribe entrega
         // conteúdo e attrs de todos os episódios desde `from_lsn` (o log
@@ -723,7 +726,11 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let engine_scan = engine.clone();
                     let start = next;
                     let batch = match tokio::task::spawn_blocking(move || {
-                        engine_scan.log.scan(start, start.saturating_add(256))
+                        let lidos = engine_scan.log.scan(start, start.saturating_add(256))?;
+                        if let (true, Some((ultimo, _))) = (durable, lidos.last()) {
+                            engine_scan.log.no_disco(*ultimo)?;
+                        }
+                        Ok::<_, heraclitus_core::HeraclitusError>(lidos)
                     })
                     .await
                     {
@@ -780,8 +787,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                             if lsn < next {
                                 continue;
                             }
-                            if lsn > next {
-                                // missed events: re-read from the log
+                            if lsn > next || durable {
+                                // missed events: re-read from the log. O aviso de
+                                // um registo novo sai antes de ele estar no disco.
                                 continue 'catchup;
                             }
                             next = lsn + 1;
@@ -1812,7 +1820,10 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(leitor.clone());
         svc.recall(req).await.unwrap();
 
-        let mut req = Request::new(pb::SubscribeRequest { from_lsn: 0 });
+        let mut req = Request::new(pb::SubscribeRequest {
+            from_lsn: 0,
+            durable: false,
+        });
         req.extensions_mut().insert(leitor);
         let mut stream = svc.subscribe(req).await.unwrap().into_inner();
         // Consome o primeiro episódio para garantir que o stream entregou dados.
@@ -1843,6 +1854,57 @@ mod testes_dimensao_do_embedding {
         // O relatório de acessos do titular passa a ver o Recall.
         let r = engine.titular_acessos("maria", 100);
         assert_eq!(r["total"], 1, "{r}");
+    }
+
+    /// Com fsync de tempos a tempos, um registo vê-se antes de estar no disco. Quem
+    /// o copia para outro lado só o pode receber depois.
+    #[tokio::test]
+    async fn uma_subscricao_duravel_so_entrega_o_que_esta_no_disco() {
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().into(),
+            fsync: heraclitus_core::FsyncPolicy::GroupCommit {
+                interval_ms: 3_600_000,
+            },
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let svc = Service::new(engine.clone());
+        let duraveis = || {
+            let v6 = engine.log.so_v6().unwrap();
+            v6.estado_duravel().unwrap().tamanho
+        };
+        let gravar = |n: usize| svc.append_batch(lote(vec![item("x", ""); n]));
+        gravar(300).await.unwrap();
+        assert_eq!(duraveis(), 0, "nada pediu o disco ainda");
+        let abrir = |durable| {
+            let mut req = Request::new(pb::SubscribeRequest {
+                from_lsn: 0,
+                durable,
+            });
+            req.extensions_mut().insert(Principal {
+                name: "leitor".into(),
+                roles: Arc::new(vec![AccessRole::Reader]),
+                credencial: None,
+                scopes: Default::default(),
+            });
+            req
+        };
+        let mut solta = svc.subscribe(abrir(false)).await.unwrap().into_inner();
+        assert_eq!(solta.next().await.unwrap().unwrap().lsn, 0);
+        assert_eq!(duraveis(), 0);
+        let mut firme = svc.subscribe(abrir(true)).await.unwrap().into_inner();
+        for lsn in 0..300 {
+            assert_eq!(firme.next().await.unwrap().unwrap().lsn, lsn);
+            assert!(duraveis() > lsn);
+        }
+        // E os que chegam com ela já aberta.
+        for lsn in 300..320 {
+            gravar(1).await.unwrap();
+            assert_eq!(firme.next().await.unwrap().unwrap().lsn, lsn);
+            assert!(duraveis() > lsn);
+        }
     }
 
     /// Segunda ronda: num índice vazio o `embedding_layout()` era None para

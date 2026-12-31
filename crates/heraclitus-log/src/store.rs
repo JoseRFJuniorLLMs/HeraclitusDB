@@ -448,6 +448,15 @@ impl AnyLog {
         EpisodeLog::flush(self)
     }
 
+    /// Só devolve com êxito quando o registo `lsn` está no disco, seja qual for a
+    /// política de fsync.
+    pub fn no_disco(&self, lsn: Lsn) -> Result<(), HeraclitusError> {
+        match self {
+            Self::V6(log) => log.persistir_ate(lsn),
+            Self::Legacy(_) => self.flush(),
+        }
+    }
+
     pub fn head(&self) -> Lsn {
         EpisodeLog::head(self)
     }

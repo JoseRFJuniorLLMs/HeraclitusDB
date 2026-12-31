@@ -24,6 +24,8 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// evita que cada consumidor declare a sua própria dependência e arrisque
 /// divergir de versão.
 pub use tonic;
+/// O que chega numa subscrição.
+pub use heraclitus_proto::v1::EventMessage;
 
 /// `Clone` é barato e é o que torna a ingestão concorrente possível: o
 /// `Channel` do tonic já é um handle partilhado (multiplexa HTTP/2 sobre a
@@ -408,7 +410,24 @@ impl Client {
         &mut self,
         from_lsn: u64,
     ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
-        let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn });
+        self.subscrever(from_lsn, false).await
+    }
+
+    /// Como [`Client::subscribe`], só com registos que já estão no disco: para quem os
+    /// copia para outro lado.
+    pub async fn subscribe_durable(
+        &mut self,
+        from_lsn: u64,
+    ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
+        self.subscrever(from_lsn, true).await
+    }
+
+    async fn subscrever(
+        &mut self,
+        from_lsn: u64,
+        durable: bool,
+    ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
+        let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn, durable });
         self.authorize(&mut request);
         Ok(self.inner.subscribe(request).await?.into_inner())
     }

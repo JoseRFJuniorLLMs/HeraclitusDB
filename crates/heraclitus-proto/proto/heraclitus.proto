@@ -124,7 +124,12 @@ message QueryResponse { string json = 1; }  // rows (or plan text) as JSON
 
 message RecallRequest { string text = 1; uint32 k = 2; }
 
-message SubscribeRequest { uint64 from_lsn = 1; }
+message SubscribeRequest {
+  uint64 from_lsn = 1;
+  // Only records that are already on disk. Whoever copies them elsewhere needs
+  // this: after a power cut, a record that was not could give way to another.
+  bool durable = 30;
+}
 message EventMessage { uint64 lsn = 1; string episode_json = 2; }
 
 message SnapshotRequest {}
