@@ -15,7 +15,6 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use rand::RngCore;
 use std::io::{self, Read, Write};
 
 pub const STREAM_MAGIC: &[u8; 8] = b"HRKLSTR1";
@@ -64,7 +63,7 @@ pub struct SealedWriter<W: Write> {
 impl<W: Write> SealedWriter<W> {
     pub fn new(mut inner: W, chave: &[u8; 32], contexto: &str) -> io::Result<Self> {
         let mut sal = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut sal);
+        crate::aleatorio(&mut sal);
         inner.write_all(STREAM_MAGIC)?;
         inner.write_all(&sal)?;
         Ok(Self {

@@ -8,6 +8,8 @@
 //!
 //! A chave privada não é a da cifra, não sai do servidor e não vai nos backups.
 
+use heraclitus_core::ficheiros::{criar_pastas, sincronizar_pasta, trocar as trocar_ficheiro};
+use heraclitus_core::mundo::fs::{self, Caminho as _};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::io;
@@ -65,13 +67,13 @@ impl Assinante for EmFicheiro {
 
 /// Abre a chave privada em `caminho`.
 pub fn abrir_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
-    Ok(Arc::new(EmFicheiro::de_pkcs8(&std::fs::read(caminho)?)?))
+    Ok(Arc::new(EmFicheiro::de_pkcs8(&fs::read(caminho)?)?))
 }
 
 /// Cria uma chave privada em `caminho`, que não pode existir, só legível por quem
 /// corre o programa.
 pub fn criar_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
-    if caminho.exists() {
+    if caminho.existe() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} já existe", caminho.display()),
@@ -252,7 +254,7 @@ impl ChaveDeEstado {
                 )))
             }
             (Some(Guarda::Cofre), Some(c)) => abrir_no_cofre(dir, c)?,
-            (None, _) if dir.join(FICHEIRO_PUBLICA).exists() => {
+            (None, _) if dir.join(FICHEIRO_PUBLICA).existe() => {
                 // Criar outra calada faria todos os auditores tocar alarme.
                 return Err(mau(format!(
                     "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} para \
@@ -262,26 +264,26 @@ impl ChaveDeEstado {
                 )));
             }
             (None, None) => {
-                std::fs::create_dir_all(dir)?;
+                criar_pastas(dir)?;
                 criar_ficheiro(&dir.join(FICHEIRO_CHAVE))?
             }
             (None, Some(c)) => {
-                std::fs::create_dir_all(dir)?;
+                criar_pastas(dir)?;
                 let (referencia, quem) = c.criar(nome)?;
                 trocar_ficheiro(&dir.join(FICHEIRO_REFERENCIA), referencia.as_bytes())?;
                 quem
             }
         };
         let chave = ChaveComNome::nova(nome, Papel::Base, quem)?;
-        let trocas = match std::fs::read(dir.join(FICHEIRO_TROCAS)) {
+        let trocas = match fs::read(dir.join(FICHEIRO_TROCAS)) {
             Ok(b) => que_levam_a(&chave.publica(), ler_trocas(&b)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
-        if std::fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
-            std::fs::write(publica, texto)?;
+        if fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
+            fs::write(publica, texto)?;
         }
         Ok(Self { chave, trocas })
     }
@@ -308,7 +310,7 @@ impl ChaveDeEstado {
         let usado = cofre.filter(|_| de_agora != Some(Guarda::Ficheiro));
         let antiga = Self::abrir_ou_criar_em(dir, nome, usado)?;
         let tmp = dir.join("state.key.new");
-        match std::fs::remove_file(&tmp) {
+        match fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
@@ -339,15 +341,15 @@ impl ChaveDeEstado {
             &dir.join(FICHEIRO_TROCAS),
             escrever_trocas(&trocas).as_bytes(),
         )?;
-        let apagar = |f: &str| match std::fs::remove_file(dir.join(f)) {
+        let apagar = |f: &str| match fs::remove_file(dir.join(f)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
         // Enquanto houver referência é ela que manda.
         match referencia {
             None => {
-                std::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
-                sincronizar(dir)?;
+                fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
+                sincronizar_pasta(dir)?;
                 apagar(FICHEIRO_REFERENCIA)?;
             }
             Some(r) => {
@@ -355,8 +357,8 @@ impl ChaveDeEstado {
                 apagar(FICHEIRO_CHAVE)?;
             }
         }
-        std::fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
-        sincronizar(dir)?;
+        fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
+        sincronizar_pasta(dir)?;
         Ok((antiga.publica(), nova.publica()))
     }
 
@@ -408,9 +410,9 @@ impl ChaveDeEstado {
 
 /// Onde está a chave de `dir`. `None` se ainda não há nenhuma.
 fn guardada(dir: &Path) -> io::Result<Option<Guarda>> {
-    Ok(if dir.join(FICHEIRO_REFERENCIA).try_exists()? {
+    Ok(if dir.join(FICHEIRO_REFERENCIA).existe() {
         Some(Guarda::Cofre)
-    } else if dir.join(FICHEIRO_CHAVE).try_exists()? {
+    } else if dir.join(FICHEIRO_CHAVE).existe() {
         Some(Guarda::Ficheiro)
     } else {
         None
@@ -419,10 +421,10 @@ fn guardada(dir: &Path) -> io::Result<Option<Guarda>> {
 
 /// Abre a chave que a referência indica.
 fn abrir_no_cofre(dir: &Path, cofre: &dyn Cofre) -> io::Result<Arc<dyn Assinante>> {
-    let referencia = std::fs::read_to_string(dir.join(FICHEIRO_REFERENCIA))?;
+    let referencia = fs::read_to_string(dir.join(FICHEIRO_REFERENCIA))?;
     let quem = cofre.abrir(referencia.trim())?;
     // Um corte entre as duas escritas de uma troca deixa cá a antiga.
-    match std::fs::remove_file(dir.join(FICHEIRO_CHAVE)) {
+    match fs::remove_file(dir.join(FICHEIRO_CHAVE)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
@@ -448,43 +450,41 @@ fn que_levam_a(publica: &str, trocas: Vec<String>) -> Vec<String> {
     v
 }
 
-fn sincronizar(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-fn trocar_ficheiro(destino: &Path, corpo: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    let mut tmp = destino.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(corpo)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, destino)?;
-    sincronizar(destino.parent().unwrap_or(Path::new(".")))
-}
-
 /// Cria um par em `caminho`, só legível por quem corre o servidor.
 fn gerar(caminho: &Path) -> io::Result<Vec<u8>> {
     use std::io::Write;
-    let par = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| mau("o sistema não deu números aleatórios"))?;
+    let par = par_novo()?;
     let tmp: PathBuf = caminho.with_extension("tmp");
-    let mut o = std::fs::OpenOptions::new();
+    let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    {
+        #[allow(unused_imports)]
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
     let mut f = o.open(&tmp)?;
-    f.write_all(par.as_ref())?;
+    f.write_all(&par)?;
     f.sync_all()?;
-    std::fs::rename(&tmp, caminho)?;
-    Ok(par.as_ref().to_vec())
+    fs::rename(&tmp, caminho)?;
+    Ok(par)
+}
+
+/// Um par novo, em PKCS#8.
+fn par_novo() -> io::Result<Vec<u8>> {
+    let mut semente = [0u8; 32];
+    if heraclitus_core::mundo::acaso::encher(&mut semente) {
+        // Numa simulação a chave também sai da semente dela.
+        let publica = Ed25519KeyPair::from_seed_unchecked(&semente).map_err(mau)?;
+        let mut p = b"\x30\x51\x02\x01\x01\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
+        p.extend_from_slice(&semente);
+        p.extend_from_slice(&[0x81, 0x21, 0x00]);
+        p.extend_from_slice(publica.public_key().as_ref());
+        return Ok(p);
+    }
+    Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map(|p| p.as_ref().to_vec())
+        .map_err(|_| mau("o sistema não deu números aleatórios"))
 }
 
 // Uma lista JSON de textos. As notas só têm letras, dígitos, espaços, `+/=:.-`,

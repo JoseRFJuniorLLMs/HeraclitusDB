@@ -160,14 +160,14 @@ impl SkipScanner {
     /// cache derivada, apagá-la só força a reconstrução.
     fn limpar_sidecars_residuais(&self) {
         self.varrido.call_once(|| {
-            let Ok(entradas) = std::fs::read_dir(self.log.dir()) else {
+            let Ok(entradas) = heraclitus_core::mundo::fs::read_dir(self.log.dir()) else {
                 return;
             };
             for entrada in entradas.flatten() {
                 let nome = entrada.file_name();
                 let Some(nome) = nome.to_str() else { continue };
                 if nome.ends_with(".zmap") || nome.ends_with(".zmap.tmp") {
-                    let _ = std::fs::remove_file(entrada.path());
+                    let _ = heraclitus_core::mundo::fs::remove_file(entrada.path());
                 }
             }
         });
@@ -212,8 +212,8 @@ impl SkipScanner {
             // continuaria a servir esses min/max em claro ao pruning (e a
             // sobreviver a um shred). O ficheiro é derivado e descartável:
             // apagá-lo só força a reconstrução, o log fica intacto.
-            let _ = std::fs::remove_file(&path);
-        } else if let Ok(bytes) = std::fs::read(&path) {
+            let _ = heraclitus_core::mundo::fs::remove_file(&path);
+        } else if let Ok(bytes) = heraclitus_core::mundo::fs::read(&path) {
             // Try the persisted sidecar first (avoids the full-segment warm read).
             if let Some(payload) = zmap_decode(&bytes) {
                 if let Ok((zm, _)) =
@@ -252,24 +252,24 @@ impl SkipScanner {
         // query saltar segmentos que devia ler.
         let escrito = (|| -> std::io::Result<()> {
             use std::io::Write as _;
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = heraclitus_core::mundo::fs::File::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
             Ok(())
         })();
         if escrito.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
             return;
         }
-        if std::fs::rename(&tmp, path).is_ok() {
+        if heraclitus_core::mundo::fs::rename(&tmp, path).is_ok() {
             #[cfg(unix)]
             if let Some(dir) = path.parent() {
-                if let Ok(d) = std::fs::File::open(dir) {
+                if let Ok(d) = heraclitus_core::mundo::fs::File::open(dir) {
                     let _ = d.sync_all();
                 }
             }
         } else {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
         }
     }
 

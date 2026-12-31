@@ -50,9 +50,9 @@
 //! mapping itself.
 
 use crate::format::{self, Decoded, SegmentHeader, HEADER_LEN};
+use heraclitus_core::mundo::fs::File;
 use heraclitus_core::{HeraclitusError, Lsn};
 use memmap2::Mmap;
-use std::fs::File;
 use std::path::Path;
 
 /// A read-only memory-mapped sealed segment (CPM-600).
@@ -76,7 +76,11 @@ impl MappedSegment {
             detail: e.to_string(),
         })?;
         // SAFETY: sealed segment, opened read-only, never mutated in place.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| HeraclitusError::Corruption {
+        let mmap = match heraclitus_core::mundo::fs::de_verdade(&file) {
+            Some(file) => unsafe { Mmap::map(file) },
+            None => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+        .map_err(|e| HeraclitusError::Corruption {
             context: format!("mmap map {}", path.display()),
             detail: e.to_string(),
         })?;

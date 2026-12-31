@@ -32,7 +32,7 @@ impl Testemunhado {
     /// serve para provar nada: espera-se pela próxima.
     pub(super) fn abrir(dir: &Path, chave: &ChaveDeEstado) -> Self {
         let caminho = dir.join(FICHEIRO);
-        let ultimo = std::fs::read_to_string(&caminho)
+        let ultimo = heraclitus_core::mundo::fs::read_to_string(&caminho)
             .ok()
             .and_then(|n| Some((ler(chave, &n)?, n.into())));
         if ultimo.is_none() && caminho.exists() {

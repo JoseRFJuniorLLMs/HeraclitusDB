@@ -1,9 +1,8 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// Identificador de Tenant validado (SPEC-0086 §10).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -202,7 +201,7 @@ impl EncryptionEnvelopeV2 {
     ) -> Vec<u8> {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        crate::aleatorio(&mut nonce);
 
         let aad_digest = *blake3::hash(aad).as_bytes();
 
@@ -381,7 +380,7 @@ impl SoftwareKeyProvider {
         let mut state = self.state.lock().map_err(|_| "key provider poisoned")?;
         let keys = state.entry(tenant.clone()).or_insert_with(|| {
             let mut key = [0; 32];
-            rand::thread_rng().fill_bytes(&mut key);
+            crate::aleatorio(&mut key);
             TenantKeys {
                 epoch: 1,
                 keys: HashMap::from([(1, Some(key))]),
@@ -428,7 +427,7 @@ impl KeyProvider for SoftwareKeyProvider {
 
     fn generate_data_key(&self, tenant: &TenantId) -> Result<(KeyRef, [u8; 32]), String> {
         let mut data_key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut data_key);
+        crate::aleatorio(&mut data_key);
 
         let (key_ref, _) = self.current(tenant)?;
         Ok((key_ref, data_key))
@@ -444,7 +443,7 @@ impl KeyProvider for SoftwareKeyProvider {
         let aad = reference_aad(&key_ref);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(master.as_ref()));
         let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        crate::aleatorio(&mut nonce);
         let ct = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -462,7 +461,7 @@ impl KeyProvider for SoftwareKeyProvider {
             key_ref,
             wrapped_ciphertext: wrapped,
             wrapping_algorithm: "ChaCha20-Poly1305/keyref-v2".into(),
-            created_at_secs: SystemTime::now()
+            created_at_secs: heraclitus_core::mundo::relogio::agora()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
@@ -509,7 +508,7 @@ impl KeyProvider for SoftwareKeyProvider {
         let keys = state.get_mut(tenant).ok_or("tenant unavailable")?;
         let epoch = keys.epoch.checked_add(1).ok_or("key epoch overflow")?;
         let mut key = [0; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        crate::aleatorio(&mut key);
         keys.keys.insert(epoch, Some(key));
         {
             use zeroize::Zeroize;
@@ -534,7 +533,7 @@ impl KeyProvider for SoftwareKeyProvider {
             key_bytes.zeroize();
         }
         *slot = None;
-        let destroyed_at = SystemTime::now()
+        let destroyed_at = heraclitus_core::mundo::relogio::agora()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
@@ -633,7 +632,7 @@ mod tests {
         let epoch = 1;
 
         let mut key = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut key);
+        crate::aleatorio(&mut key);
 
         let plaintext = b"Mensagem ultra secreta!";
         let aad = b"Contexto de autenticacao";

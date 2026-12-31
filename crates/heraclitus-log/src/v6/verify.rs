@@ -85,7 +85,7 @@ pub fn verify_segment(
 
 fn read_head(path: &Path) -> V6Result<PhysicalLayout> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+    let mut f = heraclitus_core::mundo::fs::File::open(path)?;
     let mut buf = [0u8; super::header::FILE_HEADER_LEN];
     f.read_exact(&mut buf)?;
     Ok(super::header::FileHeaderV6::decode(&buf)?.physical_layout)
@@ -408,7 +408,7 @@ pub fn hex32(b: &[u8; 32]) -> String {
 /// Resumo humano de um segmento — o `heraclitus inspect` de §119.
 pub fn inspect(path: &Path, max_block_bytes: usize) -> V6Result<String> {
     let layout = read_head(path)?;
-    let physical_size = std::fs::metadata(path)?.len();
+    let physical_size = heraclitus_core::mundo::fs::metadata(path)?.len();
     let mut out = String::new();
     out.push_str("HRKL Segment\n\n");
     match layout {

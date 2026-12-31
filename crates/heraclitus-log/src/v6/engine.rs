@@ -20,11 +20,13 @@
 //! footer estiver danificado; nesse caso o motor falha alto em vez de truncar
 //! história.
 
+use heraclitus_core::mundo::fs::Caminho as _;
+use heraclitus_core::mundo::relogio::Instant;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use heraclitus_core::runtime::{
     DatabaseManifest, DerivedArtifactRef, PhysicalLayout, SegmentDescriptorV2,
@@ -323,19 +325,11 @@ impl V6State {
             .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
         active.writer.sync()?;
         self.marcador
-            .publicar(active.id, active.writer.bytes_written(), false);
+            .publicar(active.id, active.writer.bytes_written());
         self.duravel = active.writer.next_expected_lsn();
         self.last_sync = Instant::now();
         self.dirty = false;
         Ok(())
-    }
-
-    /// Antes da primeira gravação de um segmento o limite já aponta para ele.
-    fn confirmar_segmento_novo(&mut self) {
-        if let Some(active) = &self.active {
-            self.marcador
-                .publicar(active.id, active.writer.bytes_written(), true);
-        }
     }
 }
 
@@ -475,13 +469,19 @@ impl V6Log {
             ));
         }
         let root = root.into();
-        std::fs::create_dir_all(&root)?;
+        heraclitus_core::ficheiros::criar_pastas(&root)?;
         reject_legacy_root(&root)?;
         // Antes de qualquer recuperação: tudo abaixo renomeia, trunca ou apaga.
         let trava = crate::trava::TravaDoLog::adquirir(&root)?;
         let segments_dir = root.join(SEGMENTS_DIR);
-        std::fs::create_dir_all(&segments_dir)?;
+        heraclitus_core::ficheiros::criar_pastas(&segments_dir)?;
         let manifest_store = ManifestStore::open(root.join(MANIFESTS_DIR))?;
+        // O processo anterior pode ter morrido entre um `rename` e o `fsync` da
+        // pasta. Os nomes que daqui se vêem ainda podiam sumir num corte de
+        // energia, e o arranque vai publicar um catálogo que conta com eles.
+        for pasta in [&root, &segments_dir, manifest_store.dir()] {
+            heraclitus_core::ficheiros::sincronizar_pasta(pasta)?;
+        }
         // `.tmp` nunca é apontado por CURRENT, portanto é seguro varrê-lo
         // antes de decidir quais gerações são visíveis.
         let _ = manifest_store.sweep_orphan_temps()?;
@@ -528,7 +528,7 @@ impl V6Log {
                 path = %path.display(),
                 "segmento activo sem header completo: toco de um crash durante a criação; removido"
             );
-            std::fs::remove_file(path)?;
+            heraclitus_core::mundo::fs::remove_file(path)?;
         }
         if !tocos.is_empty() {
             inventory
@@ -585,6 +585,7 @@ impl V6Log {
         // leitura de cabeçalho; aqui o activo, se existir, tem header completo.
         let mut active_from_disk = inventory.active.into_iter().next();
         if let Some((id, path)) = active_from_disk.as_ref() {
+            super::raw::reescrever_por_confirmar(path, *id)?;
             let header = read_v6_header(path)?;
             check_header_identity(&header, *id, namespace, PhysicalLayout::Raw)?;
             // `read_sealing_footer` e não `read_footer`: os últimos 128 bytes de
@@ -594,13 +595,14 @@ impl V6Log {
             // recursiva 2026-10-03, iteração 1).
             if read_sealing_footer(path)?.is_some() {
                 let final_path = raw_path(&segments_dir, *id);
-                if final_path.exists() {
+                if final_path.existe() {
                     return Err(corrupt(
                         "hrkl v6 boot",
                         "active file with footer collides with an existing RAW generation",
                     ));
                 }
                 heraclitus_core::ficheiros::substituir(path, &final_path)?;
+                super::raw::sync_parent_dir(&final_path)?;
                 manifest_changed |=
                     reconcile_raw(&mut manifest, &root, *id, &final_path, namespace)?;
                 active_from_disk = None;
@@ -665,7 +667,7 @@ impl V6Log {
         let mut active = active;
         active.writer.sync()?;
         let mut marcador = super::duravel::Marcador::abrir(&root)?;
-        marcador.publicar(active.id, active.writer.bytes_written(), true);
+        marcador.publicar_segmento_novo(active.id, active.writer.bytes_written())?;
 
         let base = manifest
             .segments_v2
@@ -688,7 +690,11 @@ impl V6Log {
             ativo_pendente: None,
             degradado: None,
         }));
+        // Numa simulação não há fios de fundo: quem simula chama `flush` e
+        // `guardar_a_arvore`, na ordem que a semente manda.
+        let sem_fios = heraclitus_core::mundo::simulado();
         let (sync_stop, sync_worker) = match &fsync {
+            _ if sem_fios => (None, None),
             FsyncPolicy::Always | FsyncPolicy::Shared => (None, None),
             FsyncPolicy::GroupCommit { interval_ms } => {
                 let (stop, wake) = std::sync::mpsc::channel();
@@ -746,7 +752,12 @@ impl V6Log {
                 (Some(stop), Some(worker))
             }
         };
-        let (arvore_stop, arvore_worker) = historico::guardar_de_vez_em_quando(&state, &arvore)?;
+        let (arvore_stop, arvore_worker) = if sem_fios {
+            (None, None)
+        } else {
+            let (stop, worker) = historico::guardar_de_vez_em_quando(&state, &arvore)?;
+            (Some(stop), Some(worker))
+        };
         let mut log = Self {
             root,
             segments_dir,
@@ -761,8 +772,8 @@ impl V6Log {
             offsets_raw_selados: Mutex::new(OffsetsRawSelados::default()),
             fila_do_disco: Default::default(),
             arvore,
-            arvore_stop: Some(arvore_stop),
-            arvore_worker: Some(arvore_worker),
+            arvore_stop,
+            arvore_worker,
             hlc,
             fsync,
             segment_max_bytes,
@@ -945,7 +956,7 @@ impl V6Log {
         // Se entretanto o segmento fechou, foi com um `fsync` dele, e `duravel`
         // já vai mais à frente do que isto.
         if state.active.as_ref().is_some_and(|a| a.id == id) && ate > state.duravel {
-            state.marcador.publicar(id, bytes, false);
+            state.marcador.publicar(id, bytes);
             state.duravel = ate;
             state.last_sync = Instant::now();
             state.dirty = state.next_lsn > ate;
@@ -1012,7 +1023,7 @@ impl V6Log {
         let Some(primeiro) = state.active.as_ref().and_then(|a| a.writer.min_hlc()) else {
             return Ok(None);
         };
-        let agora_ms = std::time::SystemTime::now()
+        let agora_ms = heraclitus_core::mundo::relogio::agora()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
@@ -1121,7 +1132,8 @@ impl V6Log {
             .as_ref()
             .map(|active| active.path.clone())
         {
-            raw_bytes = raw_bytes.saturating_add(std::fs::metadata(active_path)?.len());
+            raw_bytes =
+                raw_bytes.saturating_add(heraclitus_core::mundo::fs::metadata(active_path)?.len());
         }
 
         let pack_nanos = self.metrics.pack_nanos.load(Ordering::Relaxed);
@@ -1307,7 +1319,7 @@ impl V6Log {
                 }
                 // O ficheiro deixou de existir: alguem selou o segmento entre a
                 // resolucao do caminho e a abertura. Nao e erro — e a corrida.
-                Err(_) if !path.exists() => return Err(TentativaFalhou::Rolou),
+                Err(_) if !path.existe() => return Err(TentativaFalhou::Rolou),
                 Err(e) => return Err(TentativaFalhou::Erro(e)),
             },
             ReadSource::Sealed(path, PhysicalLayout::Raw) => {
@@ -1736,7 +1748,7 @@ impl V6Log {
                             // depois do instantâneo. Repetir com estado fresco — o
                             // segmento está agora no catálogo, e é lá que os
                             // registos aparecem.
-                            Err(_) if !path.exists() => return Err(TentativaFalhou::Rolou),
+                            Err(_) if !path.existe() => return Err(TentativaFalhou::Rolou),
                             Err(e) => return Err(TentativaFalhou::Erro(e)),
                         };
                     // `percurso.bytes` é o offset onde o percurso acabou; o que
@@ -1906,7 +1918,7 @@ impl V6Log {
                     stats.segments_read += 1;
                     stats.blocks_candidate += 1;
                     stats.blocks_read += 1;
-                    stats.bytes_physical_read += std::fs::metadata(path)
+                    stats.bytes_physical_read += heraclitus_core::mundo::fs::metadata(path)
                         .map_err(|e| TentativaFalhou::Erro(HeraclitusError::from(e)))?
                         .len();
                     self.collect_builtin_matches(
@@ -1939,7 +1951,7 @@ impl V6Log {
                             stats.bytes_pruned += tamanho_fisico;
                             continue;
                         }
-                    } else if sidecar_declared.is_some() || sidecar_path.is_file() {
+                    } else if sidecar_declared.is_some() || sidecar_path.e_ficheiro() {
                         stats.hrki_ignored += 1;
                         stats.hrki_misses += 1;
                     } else {
@@ -2048,7 +2060,7 @@ impl V6Log {
                     });
                     let traversal = match result {
                         Ok(value) => value,
-                        Err(_) if !path.exists() => return Err(TentativaFalhou::Rolou),
+                        Err(_) if !path.existe() => return Err(TentativaFalhou::Rolou),
                         Err(error) => return Err(error.into()),
                     };
                     stats.bytes_candidate += traversal.bytes;
@@ -2590,7 +2602,7 @@ impl V6Log {
             &decode,
         )?;
         let path = caminho_sidecar(&packed);
-        let size = std::fs::metadata(&path)?.len();
+        let size = heraclitus_core::mundo::fs::metadata(&path)?.len();
         let digest = physical_digest_of_file(&path)?;
         let created_hlc = self.hlc.now();
 
@@ -3182,31 +3194,27 @@ impl V6Log {
         // necessidade de reiniciar.
         if let Some(activo) = state.active.as_ref() {
             let destino = raw_path(&self.segments_dir, activo.id);
-            if activo.writer.record_count() > 0 && destino.exists() {
+            if activo.writer.record_count() > 0 && destino.existe() {
                 return Err(corrupt(
                     "hrkl v6 seal",
                     "immutable RAW generation path already exists",
                 ));
             }
         }
+        // Um segmento sem registos não representa história nenhuma: fica como está.
+        // Apagá-lo e voltar a criá-lo com o mesmo nome só abria uma janela para um
+        // corte de energia deixar o segundo a meio.
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|a| a.writer.record_count() == 0)
+        {
+            return Ok(());
+        }
         let active = state
             .active
             .take()
             .ok_or_else(|| HeraclitusError::StorageEngine("V6Log sem segmento ativo".into()))?;
-        if active.writer.record_count() == 0 {
-            drop(active.writer);
-            std::fs::remove_file(&active.path)?;
-            state.active = Some(create_active(
-                &self.segments_dir,
-                active.id,
-                state.next_lsn,
-                state.manifest.storage_namespace_id,
-                &self.hlc,
-                state.manifest.manifest_generation,
-            )?);
-            state.confirmar_segmento_novo();
-            return Ok(());
-        }
 
         // Daqui até ao commit do manifesto, uma falha deixa o directório e o
         // manifesto possivelmente divergentes e o writer já consumido: o motor
@@ -3246,7 +3254,7 @@ impl V6Log {
         // Ja verificado acima, antes de o estado ser tocado; aqui fica so como
         // rede, porque entre as duas verificacoes nada mais cria este nome.
         let final_path = raw_path(&self.segments_dir, active.id);
-        if final_path.exists() {
+        if final_path.existe() {
             return Err(corrupt(
                 "hrkl v6 seal",
                 "immutable RAW generation path already exists",
@@ -3315,7 +3323,7 @@ impl V6Log {
             ));
         };
         let caminho = active_path(&self.segments_dir, id);
-        if let Ok(meta) = std::fs::metadata(&caminho) {
+        if let Ok(meta) = heraclitus_core::mundo::fs::metadata(&caminho) {
             if meta.is_dir() {
                 // Não é um resto nosso (só criamos ficheiros): não se apaga
                 // nada, tenta-se de novo no próximo append.
@@ -3335,18 +3343,24 @@ impl V6Log {
                     caminho.display()
                 )));
             }
-            std::fs::remove_file(&caminho)?;
+            heraclitus_core::mundo::fs::remove_file(&caminho)?;
         }
-        state.active = Some(create_active(
+        let active = create_active(
             &self.segments_dir,
             id,
             state.next_lsn,
             state.manifest.storage_namespace_id,
             &self.hlc,
             state.manifest.manifest_generation,
-        )?);
+        )?;
+        // Antes da primeira gravação o limite confirmado já aponta para este
+        // segmento. Sem isso um corte de energia deixava uma cauda que o arranque
+        // não sabia julgar, e o servidor não voltava sozinho.
+        state
+            .marcador
+            .publicar_segmento_novo(active.id, active.writer.bytes_written())?;
+        state.active = Some(active);
         state.ativo_pendente = None;
-        state.confirmar_segmento_novo();
         Ok(())
     }
 
@@ -3614,7 +3628,7 @@ fn create_active(
     manifest_generation: u64,
 ) -> V6Result<ActiveSegment> {
     let path = active_path(segments_dir, id);
-    if path.exists() {
+    if path.existe() {
         return Err(corrupt(
             "hrkl v6 create active",
             "active generation path already exists",
@@ -3674,7 +3688,7 @@ fn reconcile_raw(
         if existing.logical_root != footer.logical_root
             || raw.location != location
             || raw.physical_digest != digest
-            || raw.physical_size != std::fs::metadata(path)?.len()
+            || raw.physical_size != heraclitus_core::mundo::fs::metadata(path)?.len()
         {
             return Err(corrupt(
                 "hrkl v6 boot",
@@ -3690,7 +3704,7 @@ fn reconcile_raw(
         &footer,
         scan.header.canonical_codec as u16,
         &location,
-        std::fs::metadata(path)?.len(),
+        heraclitus_core::mundo::fs::metadata(path)?.len(),
         digest,
         footer.max_hlc,
     )?;
@@ -3830,13 +3844,13 @@ fn validate_catalogued_generations(
                 continue;
             }
             let path = resolve_location(root, &generation.location)?;
-            if !path.is_file() {
+            if !path.e_ficheiro() {
                 return Err(corrupt(
                     "hrkl v6 boot",
                     format!("catalogued generation is missing: {}", path.display()),
                 ));
             }
-            let size = std::fs::metadata(&path)?.len();
+            let size = heraclitus_core::mundo::fs::metadata(&path)?.len();
             if size != generation.physical_size {
                 return Err(corrupt(
                     "hrkl v6 boot",
@@ -3939,7 +3953,7 @@ pub(super) fn check_header_identity(
 
 fn read_v6_header(path: &Path) -> V6Result<FileHeaderV6> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = heraclitus_core::mundo::fs::File::open(path)?;
     let mut bytes = [0u8; super::header::FILE_HEADER_LEN];
     file.read_exact(&mut bytes)?;
     FileHeaderV6::decode(&bytes)
@@ -3974,11 +3988,15 @@ fn discover_namespace(inventory: &Inventory) -> V6Result<Option<[u8; 16]>> {
 /// próprio: dois geradores de identidade de storage acabariam por divergir, e
 /// a identidade é a última coisa que se quer ver a divergir.
 pub(crate) fn new_namespace(root: &Path) -> [u8; 16] {
+    let mut simulado = [0u8; 16];
+    if heraclitus_core::mundo::acaso::encher(&mut simulado) {
+        return simulado;
+    }
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"HERACLITUS:HRKL:V6:NAMESPACE\0");
     hasher.update(root.to_string_lossy().as_bytes());
     hasher.update(&std::process::id().to_le_bytes());
-    let nanos = SystemTime::now()
+    let nanos = heraclitus_core::mundo::relogio::agora()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
@@ -3991,7 +4009,7 @@ pub(crate) fn new_namespace(root: &Path) -> [u8; 16] {
 
 pub(super) fn discover(segments_dir: &Path) -> V6Result<Inventory> {
     let mut out = Inventory::default();
-    for entry in std::fs::read_dir(segments_dir)? {
+    for entry in heraclitus_core::mundo::fs::read_dir(segments_dir)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;
@@ -4046,7 +4064,7 @@ fn parse_id(value: &str) -> Option<SegmentId> {
 }
 
 fn reject_legacy_root(root: &Path) -> V6Result<()> {
-    for entry in std::fs::read_dir(root)? {
+    for entry in heraclitus_core::mundo::fs::read_dir(root)? {
         let entry = entry?;
         if !entry.file_type()?.is_file() {
             continue;

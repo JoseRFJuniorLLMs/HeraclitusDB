@@ -34,7 +34,7 @@
 //! Nenhum dos três está. Ficam atrás do benchmark adicional que a §8 exige.
 
 use crate::io_backend::LogIoBackend;
-use std::fs::File;
+use heraclitus_core::mundo::fs::File;
 use std::io;
 
 /// Profundidade da submission queue.

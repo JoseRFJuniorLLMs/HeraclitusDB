@@ -7,6 +7,7 @@
 //! para escrita, não se adquire a trava do directório e nada é criado; por
 //! isso a conferência corre também ao lado de um servidor vivo.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::path::Path;
 
 use heraclitus_core::runtime::DatabaseManifest;
@@ -67,7 +68,7 @@ pub fn auditar_raiz(raiz: &Path) -> V6Result<AuditoriaDaRaiz> {
 /// estado normal de uma base nova, e não um catálogo perdido.
 pub fn sem_segmentos_selados(raiz: &Path) -> V6Result<bool> {
     let segmentos = raiz.join("segments");
-    if !segmentos.is_dir() {
+    if !segmentos.e_pasta() {
         return Ok(false);
     }
     let inventario = discover(&segmentos)?;
@@ -75,12 +76,12 @@ pub fn sem_segmentos_selados(raiz: &Path) -> V6Result<bool> {
     Ok(inventario.raw.is_empty()
         && inventario.packed.is_empty()
         && store.generations()?.is_empty()
-        && !store.current_path().exists())
+        && !store.current_path().existe())
 }
 
 fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRaiz> {
     let segmentos = raiz.join("segments");
-    if !segmentos.is_dir() {
+    if !segmentos.e_pasta() {
         return Err(corrupt(
             CTX,
             format!("{} não contém `segments/`", raiz.display()),

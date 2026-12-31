@@ -4,6 +4,7 @@
 //! dependesse de `serde` teria a mesma fragilidade que a SPEC proíbe para a
 //! identidade lógica — recompilar mudaria os bytes assinados.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -206,14 +207,14 @@ impl PackReceipt {
 /// commit do HRKM. Um crash pode deixar recibo/PACKED órfãos, mas nunca faz o
 /// manifesto afirmar uma transição sem a evidência auditável correspondente.
 pub fn persist_pack_receipt(dir: &Path, receipt: &PackReceipt) -> super::error::V6Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
+    heraclitus_core::ficheiros::criar_pastas(dir)?;
     let path = dir.join(format!(
         "pack-{:020}-g{:04}-g{:04}.hrpr",
         receipt.segment_id, receipt.source_generation, receipt.target_generation
     ));
     let encoded = encode_pack_receipt_file(receipt);
-    if path.exists() {
-        let existing = std::fs::read(&path)?;
+    if path.existe() {
+        let existing = heraclitus_core::mundo::fs::read(&path)?;
         let decoded = decode_pack_receipt_file(&existing)?;
         if decoded != *receipt {
             return Err(super::error::corrupt(
@@ -225,8 +226,8 @@ pub fn persist_pack_receipt(dir: &Path, receipt: &PackReceipt) -> super::error::
     }
 
     let tmp = path.with_extension("hrpr.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let mut file = std::fs::OpenOptions::new()
+    let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
+    let mut file = heraclitus_core::mundo::fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&tmp)?;
@@ -254,14 +255,14 @@ pub fn persist_migration_receipt(
     receipt: &LegacyMigrationReceipt,
 ) -> super::error::V6Result<PathBuf> {
     use super::error::corrupt;
-    std::fs::create_dir_all(dir)?;
+    heraclitus_core::ficheiros::criar_pastas(dir)?;
     let path = dir.join(format!(
         "migrate-{:020}-g{:04}.hrmr",
         receipt.legacy_segment_id, receipt.target_generation
     ));
     let encoded = encode_migration_receipt_file(receipt);
-    if path.exists() {
-        let existing = std::fs::read(&path)?;
+    if path.existe() {
+        let existing = heraclitus_core::mundo::fs::read(&path)?;
         let decoded = decode_migration_receipt_file(&existing)?;
         if decoded != *receipt {
             return Err(corrupt(
@@ -275,7 +276,7 @@ pub fn persist_migration_receipt(
         return Ok(path);
     }
     let tmp = path.with_extension("hrmr.tmp");
-    let mut file = std::fs::File::create(&tmp)?;
+    let mut file = heraclitus_core::mundo::fs::File::create(&tmp)?;
     file.write_all(&encoded)?;
     file.sync_all()?;
     drop(file);
@@ -293,7 +294,7 @@ pub fn persist_migration_receipt(
 }
 
 pub fn read_migration_receipt(path: &Path) -> super::error::V6Result<LegacyMigrationReceipt> {
-    decode_migration_receipt_file(&std::fs::read(path)?)
+    decode_migration_receipt_file(&heraclitus_core::mundo::fs::read(path)?)
 }
 
 fn encode_migration_receipt_file(receipt: &LegacyMigrationReceipt) -> Vec<u8> {
@@ -348,7 +349,7 @@ fn decode_migration_receipt_file(bytes: &[u8]) -> super::error::V6Result<LegacyM
 }
 
 pub fn read_pack_receipt(path: &Path) -> super::error::V6Result<PackReceipt> {
-    decode_pack_receipt_file(&std::fs::read(path)?)
+    decode_pack_receipt_file(&heraclitus_core::mundo::fs::read(path)?)
 }
 
 fn encode_pack_receipt_file(receipt: &PackReceipt) -> Vec<u8> {
@@ -404,7 +405,7 @@ fn decode_pack_receipt_file(bytes: &[u8]) -> super::error::V6Result<PackReceipt>
 
 fn sync_parent_dir(dir: &Path) -> super::error::V6Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    heraclitus_core::mundo::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -515,7 +516,7 @@ pub fn physical_digest(bytes: &[u8]) -> [u8; 32] {
 /// `physical_digest` de um ficheiro, em streaming.
 pub fn physical_digest_of_file(path: &std::path::Path) -> super::error::V6Result<[u8; 32]> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+    let mut f = heraclitus_core::mundo::fs::File::open(path)?;
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
