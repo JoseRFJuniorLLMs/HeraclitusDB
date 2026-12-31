@@ -36,9 +36,21 @@ heraclitus repair /var/lib/heraclitusdb --from /copias/dados/copia-2027-01-15
 
 `--from` aceita uma cópia de segurança ou a pasta de dados de outro servidor do cluster, e pode se repetir. Se
 cada cópia perdeu registros diferentes, juntas podem ter todos. Uma cópia antiga serve para tudo o que já
-existia quando foi feita. As chaves da cifra não são necessárias.
+existia quando foi feita. Para um banco que não é o principal, aponte para a pasta dele, em
+`bancos/<nome>`.
 
 O comando diz, segmento a segmento, o que consertou. Se faltar algum registro, diz qual e termina com erro.
+
+## Com a retenção
+
+Quando a retenção descarta o conteúdo de um registro, fica o resumo dele. Quem mexesse no disco, ou uma cópia
+mal-intencionada, poderia fazer o mesmo sem ordem nenhuma, e o resumo do segmento não mudaria. Por isso o
+reparo só aceita um registro sem conteúdo se o próprio histórico tiver a ordem que o descartou. Sem ela, vai
+buscar o conteúdo a outra cópia.
+
+Em uma base cifrada, essas ordens só são lidas com as chaves, que o comando procura na pasta `keys` da base. Uma
+cópia mais antiga pode trazer de volta conteúdo já descartado; a passagem seguinte da retenção o tira
+outra vez.
 
 ## O que ele não faz
 
