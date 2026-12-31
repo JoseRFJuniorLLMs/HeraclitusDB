@@ -14,7 +14,7 @@ use std::time::Duration;
 /// O que o servidor aceita num lote.
 pub const MAX_LOTE: usize = 1000;
 /// Bytes por lote. O servidor aceita 64 MiB por pedido.
-const MAX_BYTES: usize = 16 << 20;
+pub const MAX_BYTES: usize = 16 << 20;
 
 /// Eventos que entram juntos.
 #[derive(Debug)]
