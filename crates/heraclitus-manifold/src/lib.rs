@@ -237,7 +237,7 @@ impl ProductMetric {
     }
 }
 
-/// Diz, só pelas normas, que um ponto está mais longe do que um limite.
+/// Diz, sem medir a distância, que um ponto está mais longe do que um limite.
 ///
 /// `|u - v|` nunca é menor do que a diferença das normas, e a distância de
 /// Poincaré cresce com ela. A folga deixa passar o que esteja mesmo em cima do
@@ -270,12 +270,18 @@ impl CorteHiperbolico {
         }
     }
 
-    /// `norma` é a do outro ponto, sem recorte.
+    /// `q` é o ponto com que isto se fez, e `norma` a de `v`, sem recorte.
+    /// Pergunta primeiro às normas, que evitam ler `v`.
     #[inline]
     #[must_use]
-    pub fn longe(&self, norma: f64) -> bool {
+    pub fn longe(&self, q: &[f32], v: &[f32], norma: f64) -> bool {
+        // Um ponto recortado fica à borda, e estas contas não são as dele.
+        if norma.is_nan() || norma >= self.max_norm {
+            return false;
+        }
+        let limite = self.limite * (1.0 - self.c * norma * norma);
         let d = self.norma - norma;
-        norma < self.max_norm && d * d > self.limite * (1.0 - self.c * norma * norma)
+        d * d > limite || dist_euc2(q, v) > limite
     }
 }
 

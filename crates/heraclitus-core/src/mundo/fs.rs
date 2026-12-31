@@ -207,6 +207,18 @@ impl From<real::File> for File {
     }
 }
 
+/// Só para quem fala directamente com o sistema. Um ficheiro simulado não tem
+/// descritor, e o que se pedir com este dá erro.
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for File {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match &self.0 {
+            DeFicheiro::Real(f) => f.as_raw_fd(),
+            DeFicheiro::Simulado { .. } => -1,
+        }
+    }
+}
+
 impl File {
     pub fn open(p: impl AsRef<Path>) -> io::Result<Self> {
         OpenOptions::new().read(true).open(p)
