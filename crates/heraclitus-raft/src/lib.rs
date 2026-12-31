@@ -34,6 +34,13 @@ pub mod consensus;
 #[cfg(feature = "replication")]
 pub mod durable;
 
+/// O snapshot que apanha um nó atrasado.
+#[cfg(feature = "replication")]
+pub mod fotografia;
+
+#[cfg(feature = "simulacao")]
+pub mod simulacao;
+
 /// SPEC-015/021 — transporte de rede real (TCP) para o consenso, opt-in.
 #[cfg(feature = "replication")]
 pub mod net;

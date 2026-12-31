@@ -161,7 +161,10 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
 
 /// Factory de rede TCP: descobre o destino pelo `addr` que vem na membership.
 #[derive(Clone, Default)]
-pub struct TcpNetworkFactory;
+pub struct TcpNetworkFactory {
+    /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
+    batimento: std::time::Duration,
+}
 
 impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
     type Network = TcpConnection;
@@ -170,15 +173,18 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
         TcpConnection {
             target,
             addr: node.addr.clone(),
+            batimento: self.batimento,
         }
     }
 }
 
 /// Uma ligação lógica a um nó. Liga por pedido (simples e correto para o modo de
 /// referência); openraft chama estes métodos em série (`&mut self`).
+#[derive(Clone)]
 pub struct TcpConnection {
     target: NodeId,
     addr: String,
+    batimento: std::time::Duration,
 }
 
 impl TcpConnection {
@@ -225,6 +231,20 @@ impl TcpConnection {
 }
 
 impl RaftNetwork<TypeConfig> for TcpConnection {
+    async fn full_snapshot(
+        &mut self,
+        vote: openraft::Vote<NodeId>,
+        snapshot: openraft::storage::Snapshot<TypeConfig>,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<
+        openraft::raft::SnapshotResponse<NodeId>,
+        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
+    > {
+        let batimento = self.batimento;
+        crate::fotografia::enviar(self, vote, snapshot, cancel, option, batimento).await
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -316,7 +336,10 @@ where
 {
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?.to_string();
-    let raft = HeraclitusRaft::new(id, config, TcpNetworkFactory, store, sm).await?;
+    let rede = TcpNetworkFactory {
+        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
+    };
+    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
     let server = serve(listener, raft.clone());
     Ok(TcpNode {
         node: ConsensusNode { id, raft, log },
@@ -379,7 +402,11 @@ mod tests {
             let (_sock, _) = listener.accept().await.unwrap();
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
-        let mut conn = TcpConnection { target: 2, addr };
+        let mut conn = TcpConnection {
+            target: 2,
+            addr,
+            batimento: Duration::from_millis(50),
+        };
         let pedido = VoteRequest::new(openraft::Vote::new(1, 1), None);
         let inicio = std::time::Instant::now();
         let resultado = tokio::time::timeout(

@@ -61,12 +61,17 @@ openraft::declare_raft_types!(
     pub TypeConfig:
         D = Vec<u8>,
         R = u64,
-        // Ficheiro e não `Cursor<Vec<u8>>`: o snapshot é o log inteiro, e em
-        // memória chegava a ter três a quatro cópias dele (auditoria
-        // 2026-10-16, O7). Os transportes enviam-no em pedaços pelo
-        // `InstallSnapshotRequest`, lendo e escrevendo este ficheiro.
-        SnapshotData = tokio::fs::File,
+        // O log inteiro, em ficheiro só quando há quem o receba. Os transportes
+        // enviam-no em pedaços pelo `InstallSnapshotRequest`.
+        SnapshotData = Fotografia,
+        AsyncRuntime = Tempo,
 );
+
+pub use crate::fotografia::Fotografia;
+#[cfg(feature = "simulacao")]
+pub use crate::simulacao::Tempo;
+#[cfg(not(feature = "simulacao"))]
+pub use openraft::TokioRuntime as Tempo;
 
 pub type NodeId = <TypeConfig as openraft::RaftTypeConfig>::NodeId;
 pub type HeraclitusRaft = openraft::Raft<TypeConfig>;
@@ -199,13 +204,10 @@ struct SmState {
     /// no apply seguinte (arranque, `install_snapshot`, `skip_normals`). Não
     /// vai para o `sm_meta`: o log é a verdade, e é igual em todos os nós.
     ultimo_ts: Option<u64>,
-    /// O snapshot corrente: o meta e o ficheiro com os episódios.
-    current_snapshot: Option<(SnapshotMeta<NodeId, BasicNode>, std::path::PathBuf)>,
-    /// O ficheiro aberto pelo último `begin_receiving_snapshot`, que o
-    /// `install_snapshot` adopta como snapshot corrente.
-    recebido: Option<std::path::PathBuf>,
-    /// Contador para nomes únicos dos ficheiros recebidos.
-    recebidos: u64,
+    /// O snapshot corrente: o meta e quantos episódios do log ele cobre.
+    current_snapshot: Option<(SnapshotMeta<NodeId, BasicNode>, u64)>,
+    /// Contador para nomes únicos dos ficheiros de snapshot.
+    ficheiros: u64,
 }
 
 /// Snapshot durável do estado da máquina (para recuperação de restart).
@@ -241,6 +243,11 @@ pub type ConditionHook = Arc<
         + Sync,
 >;
 
+/// Até onde a máquina de estados já está no disco; `None` se ela parou com um
+/// erro. O raft-log segue isto para não se esquecer de nada antes do tempo (ver
+/// [`crate::durable::FileRaftLog::seguindo`]).
+pub type Aplicado = tokio::sync::watch::Receiver<Option<Option<LogId<NodeId>>>>;
+
 /// Resposta de uma entrada que foi comitada mas não gravou nada, porque a
 /// condição dela já não se verificava.
 const RECUSADA: u64 = u64::MAX - 1;
@@ -255,6 +262,7 @@ pub struct EpisodeStateMachine {
     /// Directório temporário dos snapshots da máquina em memória (sem
     /// `sm_dir`), criado no primeiro uso e apagado quando a máquina morre.
     snapshots_tmp: Arc<Mutex<Option<tempfile::TempDir>>>,
+    aplicado: Arc<tokio::sync::watch::Sender<Option<Option<LogId<NodeId>>>>>,
 }
 
 impl EpisodeStateMachine {
@@ -267,6 +275,7 @@ impl EpisodeStateMachine {
             on_apply: None,
             on_condition: None,
             snapshots_tmp: Arc::default(),
+            aplicado: Arc::new(tokio::sync::watch::Sender::new(Some(None))),
         }
     }
 
@@ -290,12 +299,19 @@ impl EpisodeStateMachine {
         sm_dir: impl AsRef<std::path::Path>,
     ) -> Result<Self, StorageError<NodeId>> {
         let sm_dir = sm_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&sm_dir)
+        heraclitus_core::ficheiros::criar_pastas(&sm_dir)
             .map_err(|e| StorageError::from(StorageIOError::read(Self::io_err(e))))?;
-        let (meta, sidecar_existia) = Self::load_sm_meta(&sm_dir)?;
+        let (meta, mut sidecar_existia) = Self::load_sm_meta(&sm_dir)?;
         // Os episódios já em disco além do que o meta registou = aplicados num
         // crash sem meta gravado; o openraft vai re-enviá-los e nós saltamos.
         let head = log.head();
+        if !sidecar_existia && head == 0 {
+            // O sidecar fica no disco antes do primeiro episódio: um nó que
+            // morresse entre os dois ficava com um log não-vazio e sem sidecar,
+            // e nunca mais arrancava (achado pelo simulador).
+            Self::gravar_sm_meta(&sm_dir, &meta)?;
+            sidecar_existia = true;
+        }
         // PRIMEIRO ARRANQUE DURÁVEL SOBRE UM LOG NÃO-VAZIO.
         //
         // Toda esta máquina de estados assume que POSSUI o log a partir do
@@ -339,7 +355,7 @@ impl EpisodeStateMachine {
         let skip_normals = head - meta.normals;
         // O snapshot corrente vive só em memória (o openraft reconstrói-o
         // quando precisa): ficheiros de um processo anterior são lixo.
-        let _ = std::fs::remove_dir_all(sm_dir.join("snapshots"));
+        let _ = heraclitus_core::mundo::fs::remove_dir_all(sm_dir.join("snapshots"));
         Ok(Self {
             log,
             on_apply: None,
@@ -352,11 +368,11 @@ impl EpisodeStateMachine {
                 skip_normals,
                 ultimo_ts: None,
                 current_snapshot: None,
-                recebido: None,
-                recebidos: 0,
+                ficheiros: 0,
             })),
             sm_dir: Some(sm_dir),
             snapshots_tmp: Arc::default(),
+            aplicado: Arc::new(tokio::sync::watch::Sender::new(Some(meta.applied))),
         })
     }
 
@@ -364,7 +380,7 @@ impl EpisodeStateMachine {
     /// durável" (sidecar ausente) de "recuperação de um nó que já foi raft" —
     /// uma distinção que decide se um log não-vazio é legítimo ou corrupção.
     fn load_sm_meta(dir: &std::path::Path) -> Result<(SmMeta, bool), StorageError<NodeId>> {
-        match std::fs::read(dir.join("sm_meta.bin")) {
+        match heraclitus_core::mundo::fs::read(dir.join("sm_meta.bin")) {
             // Escrito atomicamente (tmp+rename) — nunca meio-escrito. Um decode
             // que falhe = corrupção real: FALHAR ALTO em vez de repor um
             // `applied`/membership vazio em silêncio (recuperação incorreta).
@@ -375,7 +391,10 @@ impl EpisodeStateMachine {
                         "sm_meta.bin corrompido (recusa arrancar): {e}"
                     ))))
                 }),
-            Err(_) => Ok((SmMeta::default(), false)), // primeiro arranque durável
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((SmMeta::default(), false)),
+            Err(e) => Err(StorageError::from(StorageIOError::read(Self::io_err(
+                format!("sm_meta.bin existe mas não pôde ser lido: {e}"),
+            )))),
         }
     }
 
@@ -385,7 +404,7 @@ impl EpisodeStateMachine {
         let erro = |e: std::io::Error| StorageError::from(StorageIOError::write(Self::io_err(e)));
         if let Some(dir) = &self.sm_dir {
             let snapshots = dir.join("snapshots");
-            std::fs::create_dir_all(&snapshots).map_err(erro)?;
+            heraclitus_core::ficheiros::criar_pastas(&snapshots).map_err(erro)?;
             return Ok(snapshots);
         }
         let mut tmp = self.snapshots_tmp.lock().unwrap();
@@ -395,24 +414,58 @@ impl EpisodeStateMachine {
         Ok(tmp.as_ref().unwrap().path().to_path_buf())
     }
 
+    fn ficheiro_novo(&self, st: &mut SmState) -> Result<std::path::PathBuf, StorageError<NodeId>> {
+        st.ficheiros += 1;
+        Ok(self
+            .dir_snapshots()?
+            .join(format!("snapshot-{}.bin", st.ficheiros)))
+    }
+
+    fn fotografar(&self, st: &mut SmState, total: u64) -> Result<Fotografia, StorageError<NodeId>> {
+        let caminho = self.ficheiro_novo(st)?;
+        Ok(Fotografia::do_log(self.log.clone(), total, caminho))
+    }
+
     /// Persiste o meta da máquina de forma atómica (tmp+rename+fsync). Chamado
     /// no fim de cada batch de apply, DEPOIS de os episódios estarem em disco.
     fn persist_sm_meta(&self, st: &SmState) -> Result<(), StorageError<NodeId>> {
-        let Some(dir) = &self.sm_dir else {
-            return Ok(());
-        };
-        let meta = SmMeta {
-            applied: st.applied,
-            membership: st.membership.clone(),
-            snapshot_idx: st.snapshot_idx,
-            normals: st.normals,
-        };
-        let bytes = bincode::serde::encode_to_vec(&meta, BINCODE_CFG)
+        // O meta conta episódios: têm de estar no disco antes dele. Com
+        // `GroupCommit` ainda podiam não estar, e um corte de energia deixava o
+        // nó sem arrancar (achado pelo simulador). Se já estão, não custa nada.
+        if let Some(ultimo) = st.normals.checked_sub(1) {
+            match self.log.so_v6() {
+                Ok(l) => l.persistir_ate(ultimo),
+                Err(_) => self.log.flush(),
+            }
+            .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
+        }
+        if let Some(dir) = &self.sm_dir {
+            Self::gravar_sm_meta(
+                dir,
+                &SmMeta {
+                    applied: st.applied,
+                    membership: st.membership.clone(),
+                    snapshot_idx: st.snapshot_idx,
+                    normals: st.normals,
+                },
+            )?;
+        }
+        self.aplicado.send_replace(Some(st.applied));
+        Ok(())
+    }
+
+    /// O que esta máquina já tem no disco. Ver [`Aplicado`].
+    pub fn aplicado(&self) -> Aplicado {
+        self.aplicado.subscribe()
+    }
+
+    fn gravar_sm_meta(dir: &std::path::Path, meta: &SmMeta) -> Result<(), StorageError<NodeId>> {
+        let bytes = bincode::serde::encode_to_vec(meta, BINCODE_CFG)
             .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
         let tmp = dir.join("sm_meta.bin.tmp");
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)
+            let mut f = heraclitus_core::mundo::fs::File::create(&tmp)
                 .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
             f.write_all(&bytes)
                 .and_then(|_| f.sync_all())
@@ -467,14 +520,7 @@ impl EpisodeStateMachine {
         }
         match <[Episode; 1]>::try_from(episodios) {
             // Um só não precisa de nada que os formatos antigos não tenham.
-            Ok([e]) => {
-                self.log
-                    .append_replicated(lsn, e.clone())
-                    .map_err(|e| e.to_string())?;
-                if let Some(hook) = &self.on_apply {
-                    hook(lsn, &e);
-                }
-            }
+            Ok(so) => self.gravar(lsn, Vec::from(so))?,
             Err(episodios) => {
                 let gravados = self
                     .log
@@ -489,6 +535,46 @@ impl EpisodeStateMachine {
         st.normals += n;
         st.ultimo_ts = Some(anterior);
         Ok(lsn)
+    }
+
+    /// Grava episódios seguidos, já carimbados, e avisa o hook. Quem confirma que
+    /// estão no disco é o `persist_sm_meta`, no fim: até lá o raft-log tem-nos.
+    fn gravar(&self, lsn: heraclitus_core::Lsn, episodios: Vec<Episode>) -> Result<(), String> {
+        match self.log.so_v6() {
+            Ok(l) => {
+                let gravados = l
+                    .append_replicados(lsn, episodios)
+                    .map_err(|e| e.to_string())?;
+                if let Some(hook) = &self.on_apply {
+                    gravados.iter().for_each(|(lsn, e)| hook(*lsn, e));
+                }
+            }
+            Err(_) => {
+                for (lsn, e) in (lsn..).zip(episodios) {
+                    self.log
+                        .append_replicated(lsn, e.clone())
+                        .map_err(|e| e.to_string())?;
+                    if let Some(hook) = &self.on_apply {
+                        hook(lsn, &e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A entrada que se vai saltar tem de ser a que já está gravada nesse LSN. Se
+    /// não é, este log não é o do cluster, e continuar escondia-o.
+    fn conferir_saltado(&self, lsn: heraclitus_core::Lsn, bytes: &[u8]) -> Result<(), String> {
+        let (ep, _) = decode_entrada(bytes)?;
+        match self.log.read(lsn) {
+            Ok(Some((_, gravado))) if gravado.id == ep.id => Ok(()),
+            Ok(_) => Err(format!(
+                "o LSN {lsn} deste nó não é o episódio que o cluster lá tem ({})",
+                ep.id
+            )),
+            Err(e) => Err(format!("LSN {lsn} ilegível: {e}")),
+        }
     }
 
     /// O `ts_hlc` do último episódio do log (0 num log vazio): o "anterior"
@@ -528,7 +614,6 @@ impl RaftSnapshotBuilder<TypeConfig> for EpisodeStateMachine {
         // N episódios mas meta a apontar N±1). Nenhum `.await` é retido sob o
         // guard, logo não há await-holding-lock nem deadlock.
         let mut st = self.state.lock().unwrap();
-        let dir = self.dir_snapshots()?;
         st.snapshot_idx += 1;
         let meta = SnapshotMeta {
             last_log_id: st.applied,
@@ -539,23 +624,16 @@ impl RaftSnapshotBuilder<TypeConfig> for EpisodeStateMachine {
                 st.snapshot_idx
             ),
         };
-        let caminho = dir.join(format!("snapshot-{}.bin", meta.snapshot_id));
-        // Auditoria 2026-10-16, O7: o snapshot tinha o log inteiro 3–4× em RAM
-        // (payloads, bytes, clone no `current_snapshot`, clone em cada
-        // `get_current_snapshot`). Agora vai para um ficheiro à medida que se
-        // lê o log, num lote de cada vez, com os MESMOS bytes do formato de
-        // sempre — `bincode(Vec<Vec<u8>>)`: o número de episódios e cada
-        // episódio como `Vec<u8>` — para nós de versões diferentes continuarem
-        // a trocar snapshots.
-        escrever_snapshot(&self.log, &caminho)?;
-        if let Some((_, anterior)) = st.current_snapshot.replace((meta.clone(), caminho.clone())) {
-            if anterior != caminho {
-                let _ = std::fs::remove_file(anterior);
-            }
-        }
+        // Só os episódios que `applied` cobre. Depois de uma queda o log pode ter
+        // mais (`skip_normals`), que ainda vão voltar pelo raft: levá-los aqui
+        // fazia quem instala o snapshot aplicá-los duas vezes, e as réplicas
+        // divergiam para sempre (achado pelo simulador).
+        let total = st.normals;
+        let snapshot = self.fotografar(&mut st, total)?;
+        st.current_snapshot = Some((meta.clone(), total));
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(abrir_snapshot(&caminho)?),
+            snapshot: Box::new(snapshot),
         })
     }
 }
@@ -603,7 +681,11 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
                         // O episódio saltado já tem o seu carimbo em disco; o
                         // anterior do próximo carimbo relê-se da cauda.
                         st.ultimo_ts = None;
-                        st.normals - 1 // o LSN denso que este episódio já tem
+                        let lsn = st.normals - 1; // o LSN denso que este episódio já tem
+                        self.conferir_saltado(lsn, bytes).map_err(|e| {
+                            StorageError::from(StorageIOError::apply(entry.log_id, Self::io_err(e)))
+                        })?;
+                        lsn
                     } else {
                         let falha = |e: String| {
                             StorageError::from(StorageIOError::apply(entry.log_id, Self::io_err(e)))
@@ -618,20 +700,10 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
                         // conta o `ts_hlc` que o episódio trouxer, tipicamente 0.
                         ep.ts_hlc = carimbo_deterministico(anterior, relogio.unwrap_or(ep.ts_hlc));
                         let ts = ep.ts_hlc;
-                        // Só clonamos quando há hook (o host quer indexar). O
-                        // hook corre síncrono com o apply ⇒ read-your-writes,
+                        // O hook corre síncrono com o apply ⇒ read-your-writes,
                         // e recebe o episódio JÁ carimbado (a activation usa
                         // `ts_hlc >> 16` como instante de acesso).
-                        if let Some(hook) = &self.on_apply {
-                            self.log
-                                .append_replicated(lsn, ep.clone())
-                                .map_err(|e| falha(e.to_string()))?;
-                            hook(lsn, &ep);
-                        } else {
-                            self.log
-                                .append_replicated(lsn, ep)
-                                .map_err(|e| falha(e.to_string()))?;
-                        }
+                        self.gravar(lsn, vec![ep]).map_err(falha)?;
                         st.ultimo_ts = Some(ts);
                         lsn
                     }
@@ -640,8 +712,8 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
             st.applied = Some(entry.log_id);
             out.push(resp);
         }
-        // Os episódios já estão em disco (FsyncPolicy::Always); só AGORA gravamos
-        // o meta ⇒ o meta nunca fica à frente dos episódios (o que perderia um
+        // O `persist_sm_meta` espera que os episódios estejam no disco, todos de
+        // uma vez, e só depois grava o meta ⇒ o meta nunca fica à frente dos episódios (o que perderia um
         // episódio no restart). Se um crash acontecer aqui, `skip_normals`
         // recupera no próximo open.
         self.persist_sm_meta(&st)?;
@@ -652,34 +724,50 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<tokio::fs::File>, StorageError<NodeId>> {
-        let dir = self.dir_snapshots()?;
-        let mut st = self.state.lock().unwrap();
-        st.recebidos += 1;
-        let caminho = dir.join(format!("recebido-{}.bin.tmp", st.recebidos));
-        let ficheiro = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&caminho)
-            .map_err(erro_de_snapshot)?;
-        if let Some(anterior) = st.recebido.replace(caminho) {
-            let _ = std::fs::remove_file(anterior);
-        }
-        Ok(Box::new(tokio::fs::File::from_std(ficheiro)))
+    async fn begin_receiving_snapshot(&mut self) -> Result<Box<Fotografia>, StorageError<NodeId>> {
+        let caminho = self.ficheiro_novo(&mut self.state.lock().unwrap())?;
+        let f = Fotografia::por_receber(caminho).map_err(erro_de_snapshot)?;
+        Ok(Box::new(f))
     }
 
     async fn install_snapshot(
         &mut self,
         meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<tokio::fs::File>,
+        mut snapshot: Box<Fotografia>,
+    ) -> Result<(), StorageError<NodeId>> {
+        let feito = match snapshot.em_ficheiro().await {
+            Ok(f) => self.instalar(meta, f),
+            Err(e) => Err(erro_de_snapshot(e)),
+        };
+        if feito.is_err() {
+            // O raft-log pode estar à espera desta máquina.
+            self.aplicado.send_replace(None);
+        }
+        feito
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+        let mut st = self.state.lock().unwrap();
+        let Some((meta, total)) = st.current_snapshot.clone() else {
+            return Ok(None);
+        };
+        Ok(Some(Snapshot {
+            meta,
+            snapshot: Box::new(self.fotografar(&mut st, total)?),
+        }))
+    }
+}
+
+impl EpisodeStateMachine {
+    fn instalar(
+        &self,
+        meta: &SnapshotMeta<NodeId, BasicNode>,
+        mut ficheiro: heraclitus_core::mundo::fs::File,
     ) -> Result<(), StorageError<NodeId>> {
         use std::io::{Seek, SeekFrom};
-        // Lido em streaming: um episódio de cada vez, nunca o snapshot inteiro.
-        let mut ficheiro = snapshot.into_std().await;
+        // Lido em streaming: uns episódios de cada vez, nunca o snapshot inteiro.
         ficheiro
             .seek(SeekFrom::Start(0))
             .map_err(erro_de_snapshot)?;
@@ -692,79 +780,56 @@ impl RaftStateMachine<TypeConfig> for EpisodeStateMachine {
         // apply dele, que é o carimbo que este nó teria calculado: grava-se tal
         // como vem, sem re-carimbar e sem envelope (o snapshot leva episódios
         // do log, não entradas do raft).
+        let mut st = self.state.lock().unwrap();
+        let ja_tinha = self.log.head();
+        let escrita = |e: String| StorageError::from(StorageIOError::write(Self::io_err(e)));
+        // Vários episódios por gravação, e o disco confirma-se no fim.
+        let mut juntos: Vec<Episode> = Vec::new();
+        let mut bytes = 0;
         for lsn in 0..total {
             let ep_bytes: Vec<u8> = bincode::serde::decode_from_std_read(&mut entrada, BINCODE_CFG)
                 .map_err(erro_de_snapshot)?;
-            if lsn < self.log.head() {
+            // O último que este nó já tem confere-se: o log aceita-o só se for igual.
+            if lsn + 1 < ja_tinha {
                 continue;
             }
             let (ep, _): (Episode, usize) =
                 bincode::serde::decode_from_slice(&ep_bytes, BINCODE_CFG)
                     .map_err(|e| StorageError::from(StorageIOError::read(Self::io_err(e))))?;
-            self.log
-                .append_replicated(lsn, ep.clone())
-                .map_err(|e| StorageError::from(StorageIOError::write(Self::io_err(e))))?;
-            // CRÍTICO: um episódio entregue por snapshot também tem de disparar
-            // o hook, senão o nó que apanha via install_snapshot fica com os
-            // episódios no log mas SEM os indexar nas views (queries erradas até
-            // ao próximo boot/rebuild). Só nos recém-acrescentados (lsn >= head),
-            // nunca no prefixo já presente.
-            if let Some(hook) = &self.on_apply {
-                hook(lsn, &ep);
+            if lsn < ja_tinha {
+                self.log
+                    .append_replicated(lsn, ep)
+                    .map_err(|e| escrita(e.to_string()))?;
+                continue;
+            }
+            // Um lote tudo-ou-nada fica sempre inteiro numa gravação. Partido, uma
+            // queda a meio deixava meio lote confirmado no disco, e o arranque
+            // recusava-o como ficheiro mexido (achado pelo simulador).
+            let fecha = heraclitus_log::posicao_no_lote(&ep).is_none_or(|(i, n)| i >= n);
+            bytes += ep_bytes.len();
+            juntos.push(ep);
+            // CRÍTICO: um episódio entregue por snapshot também dispara o hook,
+            // senão o nó que apanha via install_snapshot fica com os episódios no
+            // log mas SEM os indexar nas views (queries erradas até ao próximo
+            // boot/rebuild). Só os recém-acrescentados (lsn >= head), nunca o
+            // prefixo já presente.
+            if lsn + 1 == total || fecha && (juntos.len() >= 512 || bytes >= 1 << 20) {
+                bytes = 0;
+                let juntos = std::mem::take(&mut juntos);
+                self.gravar(lsn + 1 - juntos.len() as u64, juntos)
+                    .map_err(escrita)?;
             }
         }
-        // O ficheiro instalado passa a ser o snapshot corrente (é o que este
-        // nó servirá a outros). Copia-se o que foi dado em vez de renomear o
-        // último `recebido`: uma receção abortada antes deixaria o nome
-        // errado.
-        let dir = self.dir_snapshots()?;
-        let caminho = dir.join(format!("snapshot-{}.bin", meta.snapshot_id));
-        let mut ficheiro = entrada.into_inner();
-        ficheiro
-            .seek(SeekFrom::Start(0))
-            .map_err(erro_de_snapshot)?;
-        let tmp = caminho.with_extension("bin.tmp");
-        {
-            let mut destino = std::fs::File::create(&tmp).map_err(erro_de_snapshot)?;
-            std::io::copy(&mut ficheiro, &mut destino).map_err(erro_de_snapshot)?;
-        }
-        drop(ficheiro);
-        heraclitus_core::ficheiros::substituir(&tmp, &caminho).map_err(erro_de_snapshot)?;
-
-        let mut st = self.state.lock().unwrap();
         st.applied = meta.last_log_id;
         st.membership = meta.last_membership.clone();
-        // Todos os episódios do log vêm de entradas Normal ⇒ `normals` = head; e
-        // um snapshot recém-instalado não deixa nada por saltar.
-        st.normals = self.log.head();
-        st.skip_normals = 0;
+        // `normals` é o que `applied` cobre, e isso é o que o snapshot traz. Se o
+        // log já tinha mais, de antes de uma queda, esses voltam pelo raft.
+        st.normals = total;
+        st.skip_normals = self.log.head() - total;
         // A cauda mudou por fora do apply: o anterior do próximo carimbo relê-se.
         st.ultimo_ts = None;
-        if let Some((_, anterior)) = st.current_snapshot.replace((meta.clone(), caminho.clone())) {
-            if anterior != caminho {
-                let _ = std::fs::remove_file(anterior);
-            }
-        }
-        if let Some(recebido) = st.recebido.take() {
-            let _ = std::fs::remove_file(recebido);
-        }
-        self.persist_sm_meta(&st)?;
-        Ok(())
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        let st = self.state.lock().unwrap();
-        st.current_snapshot
-            .as_ref()
-            .map(|(meta, caminho)| {
-                Ok(Snapshot {
-                    meta: meta.clone(),
-                    snapshot: Box::new(abrir_snapshot(caminho)?),
-                })
-            })
-            .transpose()
+        st.current_snapshot = Some((meta.clone(), total));
+        self.persist_sm_meta(&st)
     }
 }
 
@@ -772,58 +837,6 @@ fn erro_de_snapshot(e: impl std::fmt::Display) -> StorageError<NodeId> {
     StorageError::from(StorageIOError::read(openraft::AnyError::error(
         e.to_string(),
     )))
-}
-
-/// Escreve os episódios `[0, head)` do log em `caminho`, no formato do
-/// snapshot — `bincode(Vec<Vec<u8>>)` —, um lote de cada vez: o número de
-/// episódios e, para cada um, o seu bincode como `Vec<u8>`. A memória é a de um
-/// lote, não a do log. Escreve num `.tmp` e renomeia no fim.
-fn escrever_snapshot(log: &AnyLog, caminho: &std::path::Path) -> Result<(), StorageError<NodeId>> {
-    use std::io::Write;
-    let tmp = caminho.with_extension("bin.tmp");
-    let ficheiro = std::fs::File::create(&tmp).map_err(erro_de_snapshot)?;
-    let mut saida = std::io::BufWriter::new(ficheiro);
-    let head = log.head();
-    bincode::serde::encode_into_std_write(head, &mut saida, BINCODE_CFG)
-        .map_err(erro_de_snapshot)?;
-    let mut esperado = 0u64;
-    let mut episodio = Vec::new();
-    while esperado < head {
-        let lote = log
-            .scan_capped(esperado, head, 4096)
-            .map_err(erro_de_snapshot)?;
-        if lote.is_empty() {
-            return Err(erro_de_snapshot(format!(
-                "snapshot: o log acabou no LSN {esperado}, antes do head {head}"
-            )));
-        }
-        for (lsn, ep) in lote {
-            // O `install_snapshot` atribui o LSN pela posição: um buraco
-            // desalinhava todos os seguintes.
-            if lsn != esperado {
-                return Err(erro_de_snapshot(format!(
-                    "snapshot: o log saltou do LSN {esperado} para {lsn}"
-                )));
-            }
-            episodio.clear();
-            bincode::serde::encode_into_std_write(&ep, &mut episodio, BINCODE_CFG)
-                .map_err(erro_de_snapshot)?;
-            bincode::serde::encode_into_std_write(&episodio, &mut saida, BINCODE_CFG)
-                .map_err(erro_de_snapshot)?;
-            esperado += 1;
-        }
-    }
-    saida.flush().map_err(erro_de_snapshot)?;
-    drop(saida);
-    heraclitus_core::ficheiros::substituir(&tmp, caminho).map_err(erro_de_snapshot)
-}
-
-/// Um handle novo, com o seu próprio cursor: o líder pode estar a enviar o
-/// mesmo snapshot a vários seguidores ao mesmo tempo.
-fn abrir_snapshot(caminho: &std::path::Path) -> Result<tokio::fs::File, StorageError<NodeId>> {
-    std::fs::File::open(caminho)
-        .map(tokio::fs::File::from_std)
-        .map_err(erro_de_snapshot)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -913,6 +926,7 @@ impl RaftNetworkFactory<TypeConfig> for RouterNode {
     }
 }
 
+#[derive(Clone)]
 pub struct RouterConnection {
     from: NodeId,
     target: NodeId,
@@ -920,6 +934,27 @@ pub struct RouterConnection {
 }
 
 impl RaftNetwork<TypeConfig> for RouterConnection {
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote<NodeId>,
+        snapshot: Snapshot<TypeConfig>,
+        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<
+        openraft::raft::SnapshotResponse<NodeId>,
+        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
+    > {
+        crate::fotografia::enviar(
+            self,
+            vote,
+            snapshot,
+            cancel,
+            option,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+    }
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -1029,8 +1064,8 @@ pub async fn spawn_node_durable(
     raft_dir: impl AsRef<std::path::Path>,
     sm_dir: impl AsRef<std::path::Path>,
 ) -> Result<ConsensusNode, Box<dyn std::error::Error>> {
-    let store = crate::durable::FileRaftLog::open(raft_dir)?;
     let sm = EpisodeStateMachine::open_durable(log.clone(), sm_dir)?;
+    let store = crate::durable::FileRaftLog::open(raft_dir)?.seguindo(&sm);
     spawn_node_with(id, log, router, config, store, sm).await
 }
 
@@ -1065,7 +1100,7 @@ const ENVELOPE_HEADER: usize = 13;
 
 /// O relógio físico deste nó no layout do HLC (`ms << 16`, contador a 0).
 fn relogio_fisico_hlc() -> u64 {
-    std::time::SystemTime::now()
+    heraclitus_core::mundo::relogio::agora()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_millis() as u64) << 16)
         .unwrap_or(0)
@@ -1185,6 +1220,11 @@ pub fn production_config() -> Arc<openraft::Config> {
             heartbeat_interval: 250,
             election_timeout_min: 750,
             election_timeout_max: 1500,
+            // A omissão são 200 ms, e no último pedaço contam também com a
+            // instalação do snapshot inteiro: com um log grande o líder desistia
+            // sempre antes do fim e recomeçava do princípio.
+            install_snapshot_timeout: 600_000,
+            snapshot_max_chunk_size: 1 << 20,
             ..Default::default()
         }
         .validate()
@@ -1198,7 +1238,8 @@ pub enum SubmitOutcome {
     Applied(heraclitus_core::Lsn),
     /// Comitado, e a condição não se verificava: nada foi gravado.
     Refused,
-    /// Este nó não é o líder — escrever no líder indicado (se conhecido).
+    /// Este nó não é o líder — escrever no líder indicado (se conhecido). A
+    /// escrita não entrou nem vai entrar: pode repetir-se noutro nó.
     NotLeader(Option<NodeId>),
 }
 
@@ -1209,10 +1250,28 @@ pub async fn submit_episode(
     bytes: Vec<u8>,
 ) -> Result<SubmitOutcome, String> {
     use openraft::error::ClientWriteError;
+    // O openraft responde `ForwardToLeader` em dois casos opostos: recusou a
+    // escrita à entrada, ou aceitou-a e perdeu a liderança antes de a comitar. No
+    // segundo a entrada pode estar noutro nó e vir a ser comitada, e quem
+    // repetisse gravava duas vezes (achado pelo simulador). Só é recusa certa se
+    // este nó não foi líder em momento nenhum entre a pergunta e a resposta, e
+    // para o ter sido o voto dele tinha de mudar.
+    let papel = || {
+        let m = raft.metrics().borrow().clone();
+        (m.state.is_leader(), m.vote)
+    };
+    let antes = papel();
     match raft.client_write(bytes).await {
         Ok(resp) if resp.data == RECUSADA => Ok(SubmitOutcome::Refused),
         Ok(resp) => Ok(SubmitOutcome::Applied(resp.data)),
         Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => {
+            if antes.0 || papel() != antes {
+                return Err(
+                    "este nó perdeu a liderança durante a gravação: ela pode ter \
+                     entrado ou não; confira antes de repetir"
+                        .into(),
+                );
+            }
             Ok(SubmitOutcome::NotLeader(f.leader_id))
         }
         Err(e) => Err(e.to_string()),
