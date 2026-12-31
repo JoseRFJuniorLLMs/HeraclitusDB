@@ -168,6 +168,7 @@ impl Bancos {
             config.rest_cors_origins.clone(),
             config.rest_allow_erasure,
             Some(autenticador.clone()),
+            Arc::downgrade(self),
         );
         let rotas = if config.panel {
             rotas.merge(painel::rotas(config.fuso()?.0))
@@ -420,10 +421,7 @@ impl Bancos {
                     Err(Sem::Existe(m)) => (StatusCode::NOT_FOUND, m),
                     Err(Sem::Pronto(m)) => (StatusCode::SERVICE_UNAVAILABLE, m),
                 };
-                axum::response::IntoResponse::into_response((
-                    codigo,
-                    axum::Json(serde_json::json!({ "error": texto })),
-                ))
+                rest::recusado(codigo, &texto)
             }
         })
     }

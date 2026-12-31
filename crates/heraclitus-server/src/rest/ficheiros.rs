@@ -28,7 +28,7 @@ struct Dono {
 }
 
 async fn parte(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     Path((upload_id, number)): Path<(String, u32)>,
     Query(Dono { agent_id }): Query<Dono>,
@@ -44,7 +44,7 @@ async fn parte(
         number,
         data,
     };
-    match Grpc::new(engine).put_part(pedido(principal, r)).await {
+    match servico.put_part(pedido(principal, r)).await {
         Ok(r) => {
             let r = r.into_inner();
             Json(serde_json::json!({
@@ -57,12 +57,12 @@ async fn parte(
 }
 
 async fn partes(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     Path(upload_id): Path<String>,
 ) -> Response {
     let r = pb::ListPartsRequest { upload_id };
-    match Grpc::new(engine).list_parts(pedido(principal, r)).await {
+    match servico.list_parts(pedido(principal, r)).await {
         Ok(r) => Json(serde_json::json!({ "parts": r.into_inner().numbers })).into_response(),
         Err(s) => erro(s),
     }
@@ -89,7 +89,7 @@ struct DoFicheiro {
 }
 
 async fn concluir(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     Path(upload_id): Path<String>,
     corpo: Result<Json<Conclusao>, JsonRejection>,
@@ -112,7 +112,7 @@ async fn concluir(
         name: file.name,
         media_type: file.media_type,
     };
-    match Grpc::new(engine).complete_file(pedido(principal, r)).await {
+    match servico.complete_file(pedido(principal, r)).await {
         Ok(r) => {
             let r = r.into_inner();
             let codigo = if r.deduplicated {
@@ -156,12 +156,11 @@ fn anexo(nome: &str) -> String {
 }
 
 async fn conteudo(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     Path(lsn): Path<u64>,
     cabecalhos: axum::http::HeaderMap,
 ) -> Response {
-    let servico = Grpc::new(engine);
     let f = match servico.abrir_ficheiro(principal, lsn).await {
         Ok(f) => f,
         Err(s) => return erro(s),

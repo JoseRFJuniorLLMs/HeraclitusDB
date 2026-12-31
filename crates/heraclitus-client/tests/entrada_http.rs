@@ -173,3 +173,60 @@ async fn recusa_o_que_o_grpc_recusa() {
     assert_eq!(c, 400);
     s.parar().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn administra_e_segue_o_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.access_credentials[3].databases = Some(vec!["*".into()]);
+    let s = Servidor::em(dir.path(), cfg).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let op = |op: &str, arg: Value| json!({"op": op, "arg": arg});
+    let (c, _) = como("autor")
+        .post("/v1/admin", op("users", json!(null)))
+        .await;
+    assert_eq!(c, 403);
+    let chefe = como("chefe");
+    let (c, r) = chefe
+        .post("/v1/admin", op("database-create", json!("saude")))
+        .await;
+    assert_eq!((c, &r["ok"]), (200, &json!(true)), "{r}");
+    let novo = json!({"principal": "ana", "roles": ["writer"], "databases": ["saude"]});
+    let (_, r) = chefe.post("/v1/admin", op("user-create", novo)).await;
+    assert!(
+        r["message"]["token"].as_str().is_some_and(|t| t.len() > 20),
+        "{r}"
+    );
+
+    for i in 0..3 {
+        let e = json!({"agent_id": "a", "kind": "Nota", "content": format!("nota {i}")});
+        assert_eq!(como("autor").post("/v1/events", e).await.0, 201);
+    }
+    let mut l = tokio::net::TcpStream::connect(&s.rest).await.unwrap();
+    let pedido = format!(
+        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n",
+        token("leitor")
+    );
+    l.write_all(pedido.as_bytes()).await.unwrap();
+    let mut visto = String::new();
+    let mut b = [0; 4096];
+    let mut depois = false;
+    while !visto.contains("nota viva") {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(20), l.read(&mut b));
+        let n = n.await.expect("o log não chega").unwrap();
+        assert!(n > 0, "acabou antes do tempo: {visto}");
+        visto += &String::from_utf8_lossy(&b[..n]);
+        if visto.contains("nota 2") && !depois {
+            depois = true;
+            let e = json!({"agent_id": "a", "content": "nota viva"});
+            assert_eq!(como("autor").post("/v1/events", e).await.0, 201);
+        }
+    }
+    assert!(
+        visto.contains("application/x-ndjson") && visto.contains("\"lsn\":"),
+        "{visto}"
+    );
+}

@@ -995,6 +995,7 @@ mod aprovacao_tests {
             Vec::new(),
             false,
             None,
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
