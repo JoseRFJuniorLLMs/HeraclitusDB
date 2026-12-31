@@ -107,7 +107,7 @@ heraclitus-author approve pedido.txt --key registro.key --id 1f2e3d4c \
     --server http://127.0.0.1:7474
 
 # A Maria envia
-heraclitus-author send despacho.json --key maria.key --database @chave-da-base.txt \
+heraclitus-author send despacho.json --key maria.key --database-key @chave-da-base.txt \
     --server http://127.0.0.1:7474
 
 # Mais tarde
@@ -130,7 +130,11 @@ Uma data de validade em um evento assinado tem de trazer o fuso (`2026-03-10T00:
 decidia a data era o servidor, e não quem assinou.
 
 Em um cluster, cada servidor tem a sua chave e o seu nome. Dê à base um nome comum em `[authors] database`, igual
-em todos, e use-o em `--database`. Quem confere junta `--author-database` com esse nome.
+em todos, e use-o em `--database-key`. Quem confere junta `--author-database` com esse nome.
+
+Se o servidor tiver vários bancos, uma assinatura feita para um não serve em outro. Cada banco tem o nome que
+está na chave pública dele. Com `[authors] database`, o dos outros bancos leva também o nome do banco:
+`orgao/base/saude`.
 
 ## Conferir
 

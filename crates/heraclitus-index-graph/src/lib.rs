@@ -5,6 +5,7 @@
 //! for ANN filter push-down.
 
 use dashmap::DashMap;
+use heraclitus_core::retencao::Intervalos;
 use heraclitus_core::{Episode, EventId, Lsn};
 use heraclitus_views::View;
 use roaring::RoaringBitmap;
@@ -344,6 +345,65 @@ impl View for GraphIndex {
         *self = GraphIndex::default();
     }
 
+    /// Os filhos de um registo que saiu continuam a apontar para ele: é a mesma
+    /// resposta que dá um pai que nunca se gravou.
+    fn esquecer(&mut self, saem: &Intervalos) -> bool {
+        let mut fora = std::collections::HashSet::new();
+        self.lsn_of.retain(|id, lsn| {
+            let sai = saem.contem(*lsn);
+            if sai {
+                fora.insert(*id);
+            }
+            !sai
+        });
+        if fora.is_empty() {
+            return true;
+        }
+        for id in &fora {
+            let Some((_, pais)) = self.inn.remove(id) else {
+                continue;
+            };
+            for pai in pais {
+                if let Some(mut filhos) = self.out.get_mut(&pai) {
+                    filhos.retain(|f| f != id);
+                }
+                self.out.remove_if(&pai, |_, filhos| filhos.is_empty());
+            }
+        }
+        // Os números internos são a ordem de chegada, sem buracos.
+        let mut novos = Vec::with_capacity(self.dense.len());
+        let ficam: Vec<EventId> = self
+            .dense
+            .events()
+            .iter()
+            .filter(|id| {
+                let fica = !fora.contains(*id);
+                novos.push(fica.then_some(()));
+                fica
+            })
+            .copied()
+            .collect();
+        let mut n = 0u32;
+        let novos: Vec<Option<u32>> = novos
+            .into_iter()
+            .map(|fica| {
+                fica.map(|()| {
+                    n += 1;
+                    n - 1
+                })
+            })
+            .collect();
+        self.attr_idx.retain(|_, b| {
+            *b = b
+                .iter()
+                .filter_map(|i| novos.get(i as usize).copied().flatten())
+                .collect();
+            !b.is_empty()
+        });
+        self.dense = dense_map::DenseEntityMap::from_events(ficam);
+        true
+    }
+
     fn state_hash(&self) -> Option<[u8; 32]> {
         Some(GraphIndex::state_hash(self))
     }
@@ -353,6 +413,41 @@ impl View for GraphIndex {
 mod tests {
     use super::*;
     use heraclitus_core::EventKind;
+
+    /// Esquecer dá o mesmo que nunca ter visto.
+    #[test]
+    fn esquecer_e_como_nunca_ter_aplicado() {
+        let mut eps: Vec<Episode> = Vec::new();
+        for n in 0..40u64 {
+            let mut e = Episode::new("a", EventKind::Observation, vec![n as u8]);
+            e.attrs.insert("n".into(), (n % 7).to_string());
+            e.attrs.insert("so".into(), n.to_string());
+            for p in [n / 2, n / 3] {
+                if p < n {
+                    e.parents.push(eps[p as usize].id);
+                }
+            }
+            eps.push(e);
+        }
+        let saem = Intervalos::try_from(vec![(2, 9), (20, 21), (38, 40)]).unwrap();
+        let (mut a, mut b) = (GraphIndex::new(), GraphIndex::new());
+        for (lsn, e) in eps.iter().enumerate() {
+            a.apply(lsn as u64, e);
+            if !saem.contem(lsn as u64) {
+                b.apply(lsn as u64, e);
+            }
+        }
+        assert_ne!(a.state_hash(), b.state_hash());
+        assert!(a.esquecer(&saem));
+        assert_eq!(a.state_hash(), b.state_hash());
+        assert_eq!(a.lsn_of(&eps[5].id), None);
+        for e in &eps {
+            let (mut x, mut y) = (a.children(&e.id), b.children(&e.id));
+            x.sort();
+            y.sort();
+            assert_eq!((x, a.parents(&e.id)), (y, b.parents(&e.id)));
+        }
+    }
 
     #[test]
     fn state_hash_detects_property_index_changes() {

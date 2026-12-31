@@ -19,8 +19,10 @@ const REPARAR_NA_HORA: u64 = 500_000;
 #[derive(Debug, Clone)]
 pub struct RegistoPersistido {
     pub lsn: Lsn,
-    /// Os bytes que o hash canónico cobre.
+    /// Os bytes que o hash canónico cobre. Vazio se o conteúdo foi descartado.
     pub canonico: Vec<u8>,
+    /// O hash canónico que o registo tinha, se o conteúdo foi descartado.
+    pub descartado: Option<Hash>,
     /// O que abre o compromisso, se o registo está cifrado e a chave existe.
     pub abertura: Option<Abertura>,
 }
@@ -92,6 +94,7 @@ pub struct Passagem {
     proximo: Lsn,
     picos: crate::v6::arvore::Picos,
     trocados: Vec<Lsn>,
+    cascas: Vec<Lsn>,
     /// Sem saltos nem registos trocados, a raiz do que se leu é a da árvore.
     inteira: bool,
     nos_estragados: bool,
@@ -103,6 +106,7 @@ impl Passagem {
             proximo: base,
             picos: Default::default(),
             trocados: Vec::new(),
+            cascas: Vec::new(),
             inteira: true,
             nos_estragados: false,
         }
@@ -121,6 +125,12 @@ impl Passagem {
     /// Os registos que não conferiam, desde a última vez que se perguntou.
     pub fn trocados(&mut self) -> Vec<Lsn> {
         std::mem::take(&mut self.trocados)
+    }
+
+    /// Os registos sem conteúdo, desde a última vez que se perguntou. Conferem com a
+    /// árvore; se alguém os mandou descartar, só quem conhece as ordens o sabe.
+    pub fn cascas(&mut self) -> Vec<Lsn> {
+        std::mem::take(&mut self.cascas)
     }
 
     /// A raiz refeita a partir do que se leu, se se leu tudo.
@@ -290,7 +300,9 @@ impl V6Log {
                 let indice = lsn.checked_sub(estado.base).ok_or_else(|| {
                     HeraclitusError::Query(format!("o LSN {lsn} é anterior à árvore"))
                 })?;
-                let hash = hash_canonico(&registo.canonico);
+                let hash = registo
+                    .descartado
+                    .unwrap_or_else(|| hash_canonico(&registo.canonico));
                 // Se a folha está certa e o registo não é o dela, mudou o registo.
                 let caminho = self.com_a_arvore(|a| {
                     let caminho = a.inclusao(indice, estado.tamanho)?;
@@ -316,10 +328,16 @@ impl V6Log {
     ) -> Result<usize, HeraclitusError> {
         let ate = self.arvore()?.proximo_lsn();
         let (hashes, _) = self.varrer(p.proximo, ate, max, |lsn, hlc, p| {
-            persisted_hasher(lsn, hlc, p)
+            Ok((
+                persisted_hasher(lsn, hlc, p)?,
+                crate::casca::Casca::ler(p).is_some(),
+            ))
         })?;
         let arvore = self.arvore()?;
-        for (lsn, hash) in &hashes {
+        for (lsn, (hash, casca)) in &hashes {
+            if *casca {
+                p.cascas.push(*lsn);
+            }
             let folha = arvore.confere(*lsn, hash)?;
             if !folha {
                 p.trocados.push(*lsn);
@@ -350,11 +368,20 @@ impl V6Log {
         lsn: Lsn,
     ) -> Result<Option<RegistoPersistido>, HeraclitusError> {
         let (mut v, _) = self.varrer(lsn, lsn.saturating_add(1), 1, |lsn, hlc, payload| {
+            if let Some(casca) = crate::casca::Casca::ler(payload) {
+                return Ok(RegistoPersistido {
+                    lsn,
+                    canonico: Vec::new(),
+                    descartado: Some(casca.folha),
+                    abertura: None,
+                });
+            }
             let d =
                 crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, payload)?;
             Ok(RegistoPersistido {
                 lsn,
                 canonico: bytes_canonicos(lsn, hlc, d.opaque_meta, &d.episode),
+                descartado: None,
                 abertura: crate::abrir_compromisso(&d.episode, self.keystore.as_deref())?,
             })
         })?;

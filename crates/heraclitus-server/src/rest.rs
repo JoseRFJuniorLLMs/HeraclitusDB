@@ -11,6 +11,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use heraclitus_core::config::TODOS_OS_BANCOS;
 use heraclitus_core::AccessRole;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -305,6 +306,24 @@ fn basic_partes(cabecalho: &str) -> Option<(String, String)> {
     Some((utilizador.to_owned(), segredo.to_owned()))
 }
 
+/// O segredo que um pedido traz, em `Bearer` ou em `Basic`.
+pub(crate) fn segredo(cabecalhos: &axum::http::HeaderMap) -> Option<String> {
+    let v = cabecalhos.get(header::AUTHORIZATION)?.to_str().ok()?;
+    match v.strip_prefix("Bearer ") {
+        Some(t) => Some(t.trim().to_owned()),
+        None => basic_partes(v).map(|(_, s)| s),
+    }
+}
+
+pub(crate) fn sem_credencial() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")],
+        "unauthorized",
+    )
+        .into_response()
+}
+
 /// Como o REST decide QUEM esta a chamar.
 ///
 /// Junta as duas fontes de credenciais que o servidor conhece, por ordem de
@@ -345,6 +364,7 @@ impl PoliticaRest {
                     roles: Arc::new(vec![AccessRole::Admin]),
                     credencial: None,
                     scopes: Default::default(),
+                    databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
                 });
             }
         }
@@ -381,6 +401,7 @@ impl PoliticaRest {
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
             scopes: Default::default(),
+            databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
         })
     }
 }
@@ -505,7 +526,7 @@ fn aplicar_meta_auditoria(routes: Router, engine: Arc<Engine>) -> Router {
     }))
 }
 
-fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::Recusa {
+pub(crate) fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::Recusa {
     crate::recusas::Recusa {
         superficie: "REST",
         operacao: texto_de_auditoria(req.method(), req.uri()),
@@ -630,15 +651,12 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                     roles: Arc::new(Vec::new()),
                     credencial: None,
                     scopes: Default::default(),
+                    databases: Default::default(),
                 }),
                 (Some(_), None) => {
                     let r = recusa_rest(&req, None);
                     crate::recusas::registar(&engine, r).await;
-                    return Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")
-                        .body("unauthorized".into())
-                        .unwrap();
+                    return sem_credencial();
                 }
                 // Das rotas do REST só as `/v1` filtram por alcance.
                 (Some(_), Some(principal))
@@ -780,7 +798,7 @@ fn aplicar_cors(routes: Router, origens: Vec<String>) -> Router {
                         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
                         .header(
                             header::ACCESS_CONTROL_ALLOW_HEADERS,
-                            "authorization, content-type",
+                            "authorization, content-type, x-heraclitus-database",
                         )
                         // SEM `Allow-Credentials`, deliberadamente. O painel
                         // envia `Authorization` explicitamente, portanto não
@@ -2426,6 +2444,7 @@ mod rbac_tests {
             token_blake3: blake3::hash(segredo.as_bytes()).to_hex().to_string(),
             roles: papeis,
             scopes: None,
+            databases: None,
         };
         vec![
             cred("leitor", "s-leitor", vec![AccessRole::Reader]),
@@ -2701,12 +2720,14 @@ mod meta_auditoria_tests {
                     token_blake3: blake3::hash(b"s-auditora").to_hex().to_string(),
                     roles: vec![AccessRole::Auditor],
                     scopes: None,
+                    databases: None,
                 },
                 AccessCredential {
                     principal: "chefe".into(),
                     token_blake3: blake3::hash(b"s-chefe").to_hex().to_string(),
                     roles: vec![AccessRole::Admin],
                     scopes: None,
+                    databases: None,
                 },
             ],
             ..crate::modulos::configuracao_com_tudo()

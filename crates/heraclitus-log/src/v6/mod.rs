@@ -126,9 +126,9 @@ pub use compress::{CompressionCodec, PackingProfile};
 pub use doctor::{doctor_storage, DoctorFinding, DoctorSeverity, StorageDoctorReport};
 pub(crate) use engine::bytes_canonicos;
 pub use engine::{
-    persisted_record_hash, reparar_parado, Abertura, Fontes, GcRunOptions, HrkiBuildOutcome,
-    LakehousePending, PackedGenerationSource, Passagem, Provado, RegistoBruto, RegistoPersistido,
-    Reparo, Tentativa, Trazer, V6Log, V6MetricsSnapshot,
+    persisted_record_hash, reparar_parado, Abertura, Descartado, Fontes, GcRunOptions,
+    HrkiBuildOutcome, LakehousePending, PackedGenerationSource, Passagem, Provado, RegistoBruto,
+    RegistoPersistido, Reparo, Tentativa, Trazer, V6Log, V6MetricsSnapshot,
 };
 pub use error::V6Result;
 pub use footer::FooterV6;

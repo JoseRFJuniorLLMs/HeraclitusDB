@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use heraclitus_cli::servidor;
 use heraclitus_crypto::assinatura::Guarda;
 use std::path::PathBuf;
 
@@ -87,6 +88,30 @@ enum Cmd {
         /// repeated. Without it, only what needs no other copy is repaired.
         #[arg(long)]
         from: Vec<PathBuf>,
+    },
+    /// The isolated databases of a running server.
+    Database {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Bancos,
+    },
+    /// Who may enter a running server.
+    User {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Utilizadores,
+    },
+    /// How long a running server keeps content.
+    Retention {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        /// The database, when it is not the one of the credential.
+        #[arg(long)]
+        database: Option<String>,
+        #[command(subcommand)]
+        command: servidor::Retencao,
     },
     /// Copy, check and restore a data directory, with the server running or not.
     /// Encryption and signing keys never go in the copy: see `backup keys`.
@@ -691,6 +716,13 @@ fn main() {
         Cmd::Repair { data_dir, from } => {
             heraclitus_cli::reparar(&data_dir, &from).map_err(|e| e.to_string())
         }
+        Cmd::Database { ligacao, command } => servidor::bancos(&ligacao, command),
+        Cmd::User { ligacao, command } => servidor::utilizadores(&ligacao, command),
+        Cmd::Retention {
+            ligacao,
+            database,
+            command,
+        } => servidor::retencao(&ligacao, database.as_deref(), command),
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,

@@ -9,6 +9,7 @@
 //! planned optimization; correctness never depends on them, because the
 //! recovery story is *always* "rebuild from LSN 0".
 
+use heraclitus_core::retencao::{descartado, posteriores, Intervalos, Ordem};
 use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_log::EpisodeLog;
 use std::collections::HashMap;
@@ -315,6 +316,18 @@ pub trait View: Send + Sync {
     }
     /// Reset internal state ahead of a rebuild from `lsn`.
     fn reset(&mut self);
+    /// Fica como se os registos `_saem`, que a retenção descartou, nunca tivessem
+    /// passado por cá. `false` (o normal) se a view não o sabe fazer: o registry
+    /// refaz-a a partir do log, sem eles.
+    fn esquecer(&mut self, _saem: &Intervalos) -> bool {
+        false
+    }
+}
+
+/// O que nunca entra nas views: o diário do H-VM, a evidência dos agentes, que tem
+/// índices seus, e o que a retenção já descartou.
+fn fora_das_views(e: &Episode) -> bool {
+    heraclitus_log::vm_bridge::is_hvm(e) || is_agent_evidence(e) || descartado(e)
 }
 
 /// Owns the registered views, their watermarks and the replay loop.
@@ -330,6 +343,13 @@ pub struct ViewRegistry {
     nao_materializado: bool,
     checkpoint_watermarks: Vec<Option<Lsn>>,
     dirty: Vec<bool>,
+    /// O que a retenção já mandou descartar. Pode ainda estar no log: uma view não o
+    /// aplica.
+    fora: Intervalos,
+    /// As passagens da retenção que já estavam no log ao arrancar.
+    ordens: Vec<(Lsn, Intervalos)>,
+    /// Views que ainda têm o que saiu, à espera de [`Self::refazer_as_marcadas`].
+    por_refazer: Vec<bool>,
 }
 
 impl ViewRegistry {
@@ -368,6 +388,9 @@ impl ViewRegistry {
             nao_materializado: false,
             checkpoint_watermarks: Vec::new(),
             dirty: Vec::new(),
+            fora: Intervalos::default(),
+            ordens: Vec::new(),
+            por_refazer: Vec::new(),
         })
     }
 
@@ -379,6 +402,34 @@ impl ViewRegistry {
         self.views.push(view);
         self.checkpoint_watermarks.push(None);
         self.dirty.push(true);
+        self.por_refazer.push(false);
+    }
+
+    /// Diz às views o que a retenção já descartou. É para chamar antes de
+    /// [`Self::catch_up`]: o arranque não aplica o que já saiu, e um snapshot
+    /// gravado antes de uma destas passagens tem de esquecer o que ela levou.
+    pub fn descartes(&mut self, ordens: Vec<(Lsn, Intervalos)>) {
+        self.fora = posteriores(&ordens, 0);
+        self.ordens = ordens;
+    }
+
+    /// `true` se há views que ainda têm conteúdo descartado.
+    pub fn por_refazer(&self) -> bool {
+        self.por_refazer.contains(&true)
+    }
+
+    /// Refaz a partir do log as views que não souberam esquecer o que saiu.
+    pub fn refazer_as_marcadas<L: EpisodeLog + ?Sized>(
+        &mut self,
+        log: &L,
+    ) -> Result<(), HeraclitusError> {
+        for i in 0..self.views.len() {
+            if self.por_refazer[i] {
+                let nome = self.names[i].clone();
+                self.rebuild(log, Some(&nome))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn view_names(&self) -> Vec<String> {
@@ -394,8 +445,16 @@ impl ViewRegistry {
 
     /// Apply one live tail event to every view sem alocações no hot path.
     pub fn apply(&mut self, lsn: Lsn, event: &Episode) {
-        if heraclitus_log::vm_bridge::is_hvm(event) || is_agent_evidence(event) {
+        if fora_das_views(event) {
             return;
+        }
+        if let Some(o) = Ordem::ler(lsn, event) {
+            self.fora.unir(&o.saem);
+            for (i, v) in self.views.iter_mut().enumerate() {
+                // Um snapshot que ainda tem o que saiu não volta a gravar-se.
+                self.por_refazer[i] |= !v.esquecer(&o.saem);
+                self.checkpoint_watermarks[i] = None;
+            }
         }
         for (i, v) in self.views.iter_mut().enumerate() {
             v.apply(lsn, event);
@@ -545,6 +604,16 @@ impl ViewRegistry {
                 self.dirty[i] = true;
                 continue;
             }
+            let saiu = posteriores(&self.ordens, do_snapshot + 1);
+            let mexido = saiu.toca(0, do_snapshot + 1);
+            if mexido && !v.esquecer(&saiu) {
+                v.reset();
+                self.watermarks_vec[i] = 0;
+                self.watermarks.remove(&self.names[i]);
+                self.checkpoint_watermarks[i] = None;
+                self.dirty[i] = true;
+                continue;
+            }
             let do_json = self.watermarks.get(&self.names[i]).copied().unwrap_or(0);
             if do_json != do_snapshot {
                 tracing::warn!(
@@ -556,7 +625,7 @@ impl ViewRegistry {
             }
             self.watermarks_vec[i] = do_snapshot;
             self.checkpoint_watermarks[i] = Some(do_snapshot);
-            self.dirty[i] = false;
+            self.dirty[i] = mexido;
         }
         if ckpt::ha_checkpoint_em_claro(&dir) {
             self.dirty.fill(true);
@@ -609,12 +678,15 @@ impl ViewRegistry {
             }
             let last = batch.last().unwrap().0;
             for (lsn, ep) in &batch {
+                if self.fora.contem(*lsn) {
+                    continue;
+                }
                 if let Some((indice, desde)) = extra.as_mut() {
                     if *lsn >= *desde && !heraclitus_log::vm_bridge::is_hvm(ep) {
                         indice.apply(*lsn, ep);
                     }
                 }
-                if heraclitus_log::vm_bridge::is_hvm(ep) || is_agent_evidence(ep) {
+                if fora_das_views(ep) {
                     continue;
                 }
                 for (i, v) in self.views.iter_mut().enumerate() {
@@ -683,6 +755,7 @@ impl ViewRegistry {
                 self.checkpoint_watermarks.fill(None);
                 self.watermarks_vec[i] = 0;
                 self.watermarks.remove(&self.names[i]);
+                self.por_refazer[i] = false;
             }
         }
         let head = log.head();
@@ -693,7 +766,7 @@ impl ViewRegistry {
                 break;
             };
             for (lsn, ep) in &batch {
-                if heraclitus_log::vm_bridge::is_hvm(ep) || is_agent_evidence(ep) {
+                if fora_das_views(ep) || self.fora.contem(*lsn) {
                     continue;
                 }
                 for (i, v) in self.views.iter_mut().enumerate() {
@@ -757,7 +830,7 @@ impl ViewRegistry {
     /// elas. No-op silencioso enquanto as views não estiverem materializadas
     /// (o aviso sai em [`finish_checkpoint`](Self::finish_checkpoint)).
     pub fn checkpoint_view(&mut self, i: usize) -> Result<bool, HeraclitusError> {
-        if self.nao_materializado {
+        if self.nao_materializado || self.por_refazer[i] {
             return Ok(false);
         }
         let v = &self.views[i];

@@ -36,8 +36,13 @@ thread_local! {
     static ACTUAL: RefCell<Vec<Arc<No>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Já se ligou algum nó inventado neste processo. Com a feature e sem nenhum, como nos
+/// testes com todas as features, o consenso corre como em produção.
+static HA_NOS: AtomicBool = AtomicBool::new(false);
+
 impl No {
     pub fn ligar(maquina: Maquina, disco: Disco, origem: Instant) -> Arc<Self> {
+        HA_NOS.store(true, Ordering::SeqCst);
         Arc::new(Self {
             maquina,
             disco,
@@ -223,7 +228,10 @@ impl rand::RngCore for Sorte {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        assert!(mundo::acaso::encher(dest), "sorteio fora de um nó");
+        if !mundo::acaso::encher(dest) {
+            assert!(!HA_NOS.load(Ordering::SeqCst), "sorteio fora de um nó");
+            rand::thread_rng().fill_bytes(dest);
+        }
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {

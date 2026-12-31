@@ -246,7 +246,7 @@ fn recusada(cabecalhos: &http::HeaderMap) -> bool {
     )
 }
 
-fn origem(ext: &http::Extensions) -> Option<String> {
+pub(crate) fn origem(ext: &http::Extensions) -> Option<String> {
     ext.get::<TlsConnectInfo<TcpConnectInfo>>()
         .map(TlsConnectInfo::get_ref)
         .or_else(|| ext.get::<TcpConnectInfo>())

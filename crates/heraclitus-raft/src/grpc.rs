@@ -16,6 +16,7 @@
 use crate::consensus::{
     ConsensusNode, EpisodeStateMachine, HeraclitusRaft, MemRaftLog, NodeId, TypeConfig,
 };
+use crate::net::Grupos;
 use heraclitus_core::{HeraclitusError, Lsn};
 use heraclitus_log::v6::RegistoBruto;
 use heraclitus_log::AnyLog;
@@ -54,9 +55,39 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, std::io::Er
 
 /// Serviço tonic que despacha os RPCs de raft para o `Raft` local.
 pub struct RaftTransportSvc {
-    raft: HeraclitusRaft,
-    log: Arc<AnyLog>,
+    grupos: Grupos,
     cifrado: bool,
+}
+
+impl RaftTransportSvc {
+    /// O grupo a que o pedido se destina, e o corpo dele.
+    fn abrir(&self, e: RaftEnvelope) -> Result<(HeraclitusRaft, Vec<u8>), Status> {
+        let raft = self
+            .grupos
+            .de(&e.group)
+            .ok_or_else(|| sem_grupo(&e.group))?;
+        Ok((raft, corpo(e)))
+    }
+}
+
+fn sem_grupo(nome: &str) -> Status {
+    Status::unavailable(format!("este nó não tem o grupo '{nome}' aberto"))
+}
+
+fn corpo(e: RaftEnvelope) -> Vec<u8> {
+    if e.group.is_empty() {
+        e.payload
+    } else {
+        e.group_payload
+    }
+}
+
+fn resposta<T: serde::Serialize>(r: &T) -> Result<Response<RaftEnvelope>, Status> {
+    let payload = encode(r).map_err(|e| Status::internal(e.to_string()))?;
+    Ok(Response::new(RaftEnvelope {
+        payload,
+        ..Default::default()
+    }))
 }
 
 #[tonic::async_trait]
@@ -65,30 +96,27 @@ impl RaftTransport for RaftTransportSvc {
         &self,
         request: Request<RaftEnvelope>,
     ) -> Result<Response<RaftEnvelope>, Status> {
-        let req: AppendEntriesRequest<TypeConfig> = decode(&request.into_inner().payload)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let resp = self.raft.append_entries(req).await; // Result<_, RaftError>
-        let payload = encode(&resp).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftEnvelope { payload }))
+        let (raft, corpo) = self.abrir(request.into_inner())?;
+        let req: AppendEntriesRequest<TypeConfig> =
+            decode(&corpo).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        resposta(&raft.append_entries(req).await)
     }
 
     async fn vote(&self, request: Request<RaftEnvelope>) -> Result<Response<RaftEnvelope>, Status> {
-        let req: VoteRequest<NodeId> = decode(&request.into_inner().payload)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let resp = self.raft.vote(req).await;
-        let payload = encode(&resp).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftEnvelope { payload }))
+        let (raft, corpo) = self.abrir(request.into_inner())?;
+        let req: VoteRequest<NodeId> =
+            decode(&corpo).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        resposta(&raft.vote(req).await)
     }
 
     async fn install_snapshot(
         &self,
         request: Request<RaftEnvelope>,
     ) -> Result<Response<RaftEnvelope>, Status> {
-        let req: InstallSnapshotRequest<TypeConfig> = decode(&request.into_inner().payload)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let resp = self.raft.install_snapshot(req).await;
-        let payload = encode(&resp).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftEnvelope { payload }))
+        let (raft, corpo) = self.abrir(request.into_inner())?;
+        let req: InstallSnapshotRequest<TypeConfig> =
+            decode(&corpo).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        resposta(&raft.install_snapshot(req).await)
     }
 
     async fn records(
@@ -103,27 +131,45 @@ impl RaftTransport for RaftTransportSvc {
                 "os registos só se dão a outro nó com mTLS",
             ));
         }
-        let (de, ate): (Lsn, Lsn) = decode(&request.into_inner().payload)
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let log = self.log.clone();
+        let e = request.into_inner();
+        let log = self
+            .grupos
+            .log_de(&e.group)
+            .ok_or_else(|| sem_grupo(&e.group))?;
+        let (de, ate): (Lsn, Lsn) =
+            decode(&corpo(e)).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let registos = tokio::task::spawn_blocking(move || log.registos_brutos(de, ate))
             .await
             .map_err(|e| Status::internal(e.to_string()))?
             .map_err(|e| Status::data_loss(e.to_string()))?;
-        let payload = encode(&registos).map_err(|e| Status::internal(e.to_string()))?;
-        Ok(Response::new(RaftEnvelope { payload }))
+        resposta(&registos)
     }
 }
 
-/// Os outros nós do cluster, para lhes pedir registos.
+/// Os outros nós do cluster, para lhes pedir registos de um banco.
 #[derive(Clone)]
 pub struct OutrosNos {
     raft: HeraclitusRaft,
     id: NodeId,
+    grupo: String,
     tls: Option<GrpcTlsConfig>,
 }
 
 impl OutrosNos {
+    pub fn do_grupo(
+        grupo: &str,
+        raft: HeraclitusRaft,
+        id: NodeId,
+        tls: Option<GrpcTlsConfig>,
+    ) -> Self {
+        Self {
+            raft,
+            id,
+            grupo: grupo.into(),
+            tls,
+        }
+    }
+
     /// Os endereços deles, segundo o consenso.
     pub fn enderecos(&self) -> Vec<String> {
         let m = self.raft.metrics().borrow().membership_config.clone();
@@ -144,13 +190,14 @@ impl OutrosNos {
             batimento: prazo,
             target: self.id,
             addr: addr.into(),
+            grupo: self.grupo.as_str().into(),
             tls: self.tls.clone(),
             canal: None,
         };
-        let payload = encode(&(de, ate))?;
+        let pedido = c.envelope(encode(&(de, ate))?);
         let resposta = c
             .rpc(prazo, |mut c| async move {
-                c.records(Request::new(RaftEnvelope { payload })).await
+                c.records(Request::new(pedido)).await
             })
             .await
             .map_err(|e| HeraclitusError::Query(format!("{addr}: {e}")))?;
@@ -187,6 +234,7 @@ impl GrpcTlsConfig {
 
 #[derive(Clone)]
 pub struct GrpcNetworkFactory {
+    grupo: Arc<str>,
     tls: Option<GrpcTlsConfig>,
     /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
     batimento: std::time::Duration,
@@ -199,6 +247,7 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
         GrpcConnection {
             target,
             addr: node.addr.clone(),
+            grupo: self.grupo.clone(),
             tls: self.tls.clone(),
             canal: None,
             batimento: self.batimento,
@@ -218,6 +267,7 @@ pub struct GrpcConnection {
     batimento: std::time::Duration,
     target: NodeId,
     addr: String,
+    grupo: Arc<str>,
     tls: Option<GrpcTlsConfig>,
     canal: Option<RaftTransportClient<tonic::transport::Channel>>,
 }
@@ -228,6 +278,20 @@ pub struct GrpcConnection {
 const MAX_RAFT_MSG: usize = 256 * 1024 * 1024;
 
 impl GrpcConnection {
+    fn envelope(&self, corpo: Vec<u8>) -> RaftEnvelope {
+        let group = self.grupo.to_string();
+        let (payload, group_payload) = if group.is_empty() {
+            (corpo, Vec::new())
+        } else {
+            (Vec::new(), corpo)
+        };
+        RaftEnvelope {
+            payload,
+            group,
+            group_payload,
+        }
+    }
+
     async fn client(
         &mut self,
     ) -> Result<RaftTransportClient<tonic::transport::Channel>, Unreachable> {
@@ -319,11 +383,11 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let payload = encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+        let env =
+            self.envelope(encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?);
         let env = self
             .rpc(option.hard_ttl(), move |mut c| async move {
-                c.append_entries(Request::new(RaftEnvelope { payload }))
-                    .await
+                c.append_entries(Request::new(env)).await
             })
             .await
             .map_err(RPCError::Unreachable)?;
@@ -337,10 +401,11 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
         rpc: VoteRequest<NodeId>,
         option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let payload = encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+        let env =
+            self.envelope(encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?);
         let env = self
             .rpc(option.hard_ttl(), move |mut c| async move {
-                c.vote(Request::new(RaftEnvelope { payload })).await
+                c.vote(Request::new(env)).await
             })
             .await
             .map_err(RPCError::Unreachable)?;
@@ -357,11 +422,11 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
         InstallSnapshotResponse<NodeId>,
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
-        let payload = encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+        let env =
+            self.envelope(encode(&rpc).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?);
         let env = self
             .rpc(option.hard_ttl(), move |mut c| async move {
-                c.install_snapshot(Request::new(RaftEnvelope { payload }))
-                    .await
+                c.install_snapshot(Request::new(env)).await
             })
             .await
             .map_err(RPCError::Unreachable)?;
@@ -377,9 +442,35 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
 /// da task servidora (aborta-se no shutdown).
 pub struct GrpcNode {
     pub node: ConsensusNode,
-    pub outros: OutrosNos,
     pub addr: String,
     pub server: tokio::task::JoinHandle<()>,
+    /// Para outros grupos entrarem na mesma porta, com [`entrar_no_grupo_grpc`].
+    pub grupos: Grupos,
+}
+
+/// Junta ao nó mais um grupo de consenso, com o seu log e a sua máquina de estados.
+#[allow(clippy::too_many_arguments)]
+pub async fn entrar_no_grupo_grpc<LS>(
+    grupos: &Grupos,
+    nome: &str,
+    id: NodeId,
+    log: Arc<AnyLog>,
+    config: Arc<openraft::Config>,
+    store: LS,
+    sm: EpisodeStateMachine,
+    tls: Option<GrpcTlsConfig>,
+) -> Result<ConsensusNode, Box<dyn std::error::Error>>
+where
+    LS: openraft::storage::RaftLogStorage<TypeConfig>,
+{
+    let rede = GrpcNetworkFactory {
+        grupo: nome.into(),
+        tls,
+        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
+    };
+    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
+    grupos.por(nome, raft.clone(), log.clone());
+    Ok(ConsensusNode { id, raft, log })
 }
 
 /// Cria um nó com transporte gRPC real. O listener é ligado ANTES de devolver
@@ -415,20 +506,11 @@ where
 {
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?.to_string();
-    let rede = GrpcNetworkFactory {
-        tls: tls.clone(),
-        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
-    };
-    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
+    let grupos = Grupos::default();
+    let node = entrar_no_grupo_grpc(&grupos, "", id, log, config, store, sm, tls.clone()).await?;
     let svc = RaftTransportSvc {
-        raft: raft.clone(),
-        log: log.clone(),
+        grupos: grupos.clone(),
         cifrado: tls.is_some(),
-    };
-    let outros = OutrosNos {
-        raft: raft.clone(),
-        id,
-        tls: tls.clone(),
     };
     // Um erro de `accept()` (ex.: EMFILE por exaustão de FDs sob carga) NÃO deve
     // terminar o serve — senão o nó cairia do cluster até restart, sem sinal. O
@@ -457,10 +539,10 @@ where
             .await;
     });
     Ok(GrpcNode {
-        node: ConsensusNode { id, raft, log },
-        outros,
+        node,
         addr,
         server,
+        grupos,
     })
 }
 
@@ -635,7 +717,7 @@ mod tests {
         let no = spawn_node_grpc(0, log, cfg(), "0.0.0.0:0").await.unwrap();
         let porto = no.addr.rsplit_once(':').unwrap().1.to_string();
         let pedir = |ip: String| {
-            let outros = no.outros.clone();
+            let outros = OutrosNos::do_grupo("", no.node.raft.clone(), 0, None);
             let addr = format!("{ip}:{porto}");
             async move { outros.registos(&addr, 0, 1, Duration::from_secs(5)).await }
         };

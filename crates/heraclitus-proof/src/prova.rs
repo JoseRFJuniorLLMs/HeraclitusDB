@@ -24,13 +24,27 @@ pub struct Evidencia {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProvaDeRegisto {
-    /// Os bytes canónicos do registo tal como está no log, em base64.
-    pub record: String,
+    /// Os bytes canónicos do registo tal como está no log, em base64. Falta quando
+    /// o conteúdo foi descartado pela retenção.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<String>,
+    /// O que ficou de um registo descartado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded: Option<Descartado>,
     /// Os nós do caminho até à raiz, em hexadecimal.
     pub path: Vec<String>,
     /// Só em registos cifrados: o que abre o compromisso.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening: Option<Abertura>,
+}
+
+/// Prova-se que naquele LSN esteve um registo com este resumo. Quem tenha uma cópia
+/// do registo calcula-lhe o resumo e vê se é o mesmo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Descartado {
+    pub lsn: u64,
+    pub record_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +76,8 @@ pub enum Conteudo {
     Aberto(Box<Registo>),
     /// Cifrado e sem abertura: prova-se que existe, não o que diz.
     Fechado,
+    /// O servidor já não tem o conteúdo: de `registo` só o LSN é certo.
+    Descartado,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +93,7 @@ impl Conferido {
         match &self.conteudo {
             Conteudo::EmClaro => Some(&self.registo),
             Conteudo::Aberto(r) => Some(r),
-            Conteudo::Fechado => None,
+            Conteudo::Fechado | Conteudo::Descartado => None,
         }
     }
 }
@@ -131,9 +147,22 @@ pub fn conferir(pacote: &str, chave: &ChavePublica) -> Result<(Estado, Vec<Confe
 }
 
 fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Erro> {
-    let canonico = b64(&p.record)?;
-    let registo = registo::ler(&canonico)?;
-    let resumo = registo::resumo(&canonico);
+    let (registo, resumo) = match (&p.record, &p.discarded) {
+        (Some(r), None) => {
+            let canonico = b64(r)?;
+            (registo::ler(&canonico)?, registo::resumo(&canonico))
+        }
+        (None, Some(d)) => {
+            let resumo = unhex(&d.record_hash)
+                .ok_or_else(|| Erro::Formato("resumo do registo inválido".into()))?;
+            (Registo::so_o_lsn(d.lsn), resumo)
+        }
+        _ => {
+            return Err(Erro::Formato(
+                "um registo traz o conteúdo ou diz que foi descartado, e só uma das coisas".into(),
+            ))
+        }
+    };
     // A posição sai do próprio registo: o LSN faz parte do que se prova.
     let indice = registo
         .lsn
@@ -150,6 +179,16 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
             "o LSN {} não está no estado assinado com este conteúdo",
             registo.lsn
         )));
+    }
+    if p.discarded.is_some() {
+        if p.opening.is_some() {
+            return Err(Erro::Falso("abertura num registo descartado".into()));
+        }
+        return Ok(Conferido {
+            registo,
+            resumo,
+            conteudo: Conteudo::Descartado,
+        });
     }
     let cifrado = registo.atributos.contains_key(ATRIBUTO_CIFRADO);
     let conteudo = match (&p.opening, cifrado) {

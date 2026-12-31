@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dependencies]
 heraclitus-agent = { workspace = true, optional = true }
+heraclitus-client = { workspace = true }
 heraclitus-core = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
@@ -27,7 +28,7 @@ heraclitus-index-vector = { workspace = true, optional = true }
 # `object_store`, Parquet, Iceberg e Delta vivem. O CLI so o conduz.
 heraclitus-tier = { workspace = true, optional = true }
 tokio = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
@@ -52,4 +53,5 @@ hsm = ["dep:heraclitus-hsm"]
 bench = ["dep:heraclitus-index-vector", "dep:heraclitus-manifold"]
 
 [dev-dependencies]
+heraclitus-server = { path = "../heraclitus-server" }
 tempfile = { workspace = true }

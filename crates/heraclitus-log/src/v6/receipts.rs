@@ -203,14 +203,19 @@ impl PackReceipt {
     }
 }
 
+pub(crate) fn pack_receipt_name(segment_id: SegmentId, source: u32, target: u32) -> String {
+    format!("pack-{segment_id:020}-g{source:04}-g{target:04}.hrpr")
+}
+
 /// Persiste um `PackReceipt` como objeto imutável e sincronizado antes do
 /// commit do HRKM. Um crash pode deixar recibo/PACKED órfãos, mas nunca faz o
 /// manifesto afirmar uma transição sem a evidência auditável correspondente.
 pub fn persist_pack_receipt(dir: &Path, receipt: &PackReceipt) -> super::error::V6Result<PathBuf> {
     heraclitus_core::ficheiros::criar_pastas(dir)?;
-    let path = dir.join(format!(
-        "pack-{:020}-g{:04}-g{:04}.hrpr",
-        receipt.segment_id, receipt.source_generation, receipt.target_generation
+    let path = dir.join(pack_receipt_name(
+        receipt.segment_id,
+        receipt.source_generation,
+        receipt.target_generation,
     ));
     let encoded = encode_pack_receipt_file(receipt);
     if path.existe() {

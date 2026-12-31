@@ -15,6 +15,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// demorar; ajustável com [`Client::with_request_timeout`].
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// O que chega numa subscrição.
+pub use heraclitus_proto::v1::EventMessage;
 /// Re-exporta o `tonic` com que este cliente foi construído.
 ///
 /// Toda a API pública devolve `Result<_, tonic::Status>`, portanto qualquer
@@ -24,8 +26,6 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// evita que cada consumidor declare a sua própria dependência e arrisque
 /// divergir de versão.
 pub use tonic;
-/// O que chega numa subscrição.
-pub use heraclitus_proto::v1::EventMessage;
 
 /// `Clone` é barato e é o que torna a ingestão concorrente possível: o
 /// `Channel` do tonic já é um handle partilhado (multiplexa HTTP/2 sobre a
@@ -42,6 +42,7 @@ pub struct Client {
     /// de vida longa e legitimamente silencioso entre eventos.
     request_timeout: Duration,
     authorization: Option<MetadataValue<Ascii>>,
+    database: Option<MetadataValue<Ascii>>,
 }
 
 /// Os argumentos com que um programa de linha de comando diz a que servidor se liga.
@@ -60,6 +61,9 @@ pub struct Servidor {
     /// O nome no certificado, se não for o do endereço.
     #[arg(long)]
     pub tls_name: Option<String>,
+    /// O banco do servidor, se não for o da credencial.
+    #[arg(long)]
+    pub database: Option<String>,
 }
 
 #[cfg(feature = "clap")]
@@ -74,13 +78,17 @@ impl Servidor {
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
         let ca = self.ca.as_ref().map(ler).transpose()?;
-        Client::open(
+        let c = Client::open(
             &self.server,
             ca.map(String::into_bytes),
             self.tls_name.as_deref(),
             token.as_deref(),
         )
-        .await
+        .await?;
+        match &self.database {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
     }
 }
 
@@ -220,6 +228,7 @@ impl Client {
             inner,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         })
     }
 
@@ -258,6 +267,13 @@ impl Client {
         Ok(self)
     }
 
+    /// Em que banco do servidor trabalhar. Sem isto é o da credencial, se ela só entra
+    /// num, ou o principal.
+    pub fn with_database(mut self, name: &str) -> Result<Self, InvalidMetadataValue> {
+        self.database = Some(name.parse()?);
+        Ok(self)
+    }
+
     /// Ajusta o teto por chamada unária (não afeta o `subscribe`).
     pub fn with_request_timeout(mut self, t: Duration) -> Self {
         self.request_timeout = t;
@@ -277,6 +293,11 @@ impl Client {
             request
                 .metadata_mut()
                 .insert("authorization", value.clone());
+        }
+        if let Some(value) = &self.database {
+            request
+                .metadata_mut()
+                .insert("heraclitus-database", value.clone());
         }
     }
 
@@ -485,6 +506,7 @@ mod tests {
             inner: Grpc::new(channel),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         }
         .with_bearer_token("secret-token")
         .unwrap();

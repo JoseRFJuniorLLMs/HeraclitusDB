@@ -144,6 +144,6 @@ windows-service = { workspace = true }
 tracing-appender = { workspace = true }
 
 [dev-dependencies]
-futures = "0.3"
 heraclitus-proof = { workspace = true }
+futures = "0.3"
 tempfile = { workspace = true }

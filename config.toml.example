@@ -91,6 +91,8 @@ scrub_interval_secs = 86400
 scrub_records_per_sec = 20000
 # E refaz o que estiver estragado, se outra cópia o tiver.   HERACLITUS_SCRUB_REPAIR
 scrub_repair = true
+# De quanto em quanto tempo se aplicam as regras de retenção. Sem regras nada sai.
+retention_interval_secs = 3600                     # HERACLITUS_RETENTION_INTERVAL
 # Guarda o estado dos índices, para arrancar sem reler o log todo.
 #                                                 HERACLITUS_CHECKPOINT_INTERVAL
 checkpoint_interval_secs = 300

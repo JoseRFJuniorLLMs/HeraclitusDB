@@ -4,13 +4,18 @@
 //! dele. Um segmento refeito só entra se der essa raiz, venham os registos de onde
 //! vierem: a outra cópia não precisa de ser de confiança. O ficheiro estragado não se
 //! apaga, fica de quarentena.
+//!
+//! A raiz não distingue um registo da casca dele (ver [`crate::casca`]). Por isso uma
+//! casca só se aceita se houver no log uma ordem da retenção que a explique.
 
 use super::*;
+use crate::casca::{Casca, Intervalos};
 use crate::v6::block::decode_block_records;
 use crate::v6::header::FILE_HEADER_LEN;
 use crate::v6::merkle::MerkleAccumulatorV1;
 use crate::v6::raw::{decode_raw_record, encode_raw_record_into, RawDecoded, RegistoNovo};
 use crate::v6::receipts::PackReceipt;
+use heraclitus_core::retencao::{Ordem, ORDEM_AGENTE};
 use heraclitus_core::runtime::{GenerationState, PhysicalGeneration};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -74,21 +79,52 @@ pub struct Reparo {
 
 type Registos = BTreeMap<Lsn, (u64, Vec<u8>)>;
 
-/// Está inteira e diz o mesmo que o catálogo?
-fn boa(root: &Path, desc: &SegmentDescriptorV2, g: &PhysicalGeneration, ns: [u8; 16]) -> bool {
-    let conferir = || -> V6Result<bool> {
-        let path = resolve_location(root, &g.location)?;
-        if heraclitus_core::mundo::fs::metadata(&path)?.len() != g.physical_size {
-            return Ok(false);
-        }
-        check_header_identity(&read_v6_header(&path)?, desc.segment_id, ns, g.layout)?;
-        let hasher: crate::v6::packer::CanonicalHasher<'_> = &persisted_hasher;
-        let nivel = IntegrityLevel::Logical;
-        let r = verify_segment_file(&path, nivel, HARD_MAX_BLOCK_BYTES, Some(hasher))?;
-        Ok(r.is_ok() && r.recomputed_root == Some(desc.logical_root))
-    };
-    conferir().unwrap_or(false)
+/// O que a retenção fez nos registos de um segmento.
+#[derive(Default)]
+struct Exame {
+    cascas: Vec<Lsn>,
+    /// O que mandam sair as ordens que estão no próprio segmento.
+    ordens: Intervalos,
 }
+
+impl Exame {
+    fn ver(&mut self, lsn: Lsn, payload: &[u8], chaves: Option<&KeyStore>) {
+        if Casca::ler(payload).is_some() {
+            self.cascas.push(lsn);
+            return;
+        }
+        let agente = ORDEM_AGENTE.as_bytes();
+        if !payload.windows(agente.len()).any(|w| w == agente) {
+            return;
+        }
+        let ler = || {
+            let versao = crate::format::FORMAT_VERSION;
+            let mut e = crate::decode_episode_payload_with_meta(versao, payload)?.episode;
+            crate::decrypt_storage_episode_in_place(&mut e, chaves)?;
+            Ok::<_, HeraclitusError>(Ordem::ler(lsn, &e))
+        };
+        if let Ok(Some(o)) = ler() {
+            self.ordens.unir(&o.saem);
+        }
+    }
+
+    fn de(registos: &Registos, chaves: Option<&KeyStore>) -> Self {
+        let mut e = Self::default();
+        for (lsn, (_, payload)) in registos {
+            e.ver(*lsn, payload, chaves);
+        }
+        e
+    }
+
+    /// Os registos sem conteúdo que nenhuma ordem explica.
+    fn sem_ordem<'a>(&'a self, fora: &'a Intervalos) -> impl Iterator<Item = Lsn> + 'a {
+        let explicada = |l: &Lsn| fora.contem(*l) || self.ordens.contem(*l);
+        self.cascas.iter().copied().filter(move |l| !explicada(l))
+    }
+}
+
+/// Recebe o LSN, o HLC, o payload e a posição no ficheiro, que só conta num segmento RAW.
+type Achar<'a> = dyn FnMut(Lsn, u64, &[u8], usize) + 'a;
 
 /// O que ainda se consegue ler de um ficheiro com os registos `lsns`. Cada registo ou
 /// bloco tem a sua soma, por isso o que vem depois de um estrago continua a servir.
@@ -96,7 +132,7 @@ fn ler_o_que_resta(
     path: &Path,
     layout: PhysicalLayout,
     lsns: RangeInclusive<Lsn>,
-    para: &mut Registos,
+    achar: &mut Achar<'_>,
 ) -> V6Result<()> {
     if layout == PhysicalLayout::Packed {
         let r = open_packed(path, HARD_MAX_BLOCK_BYTES)?;
@@ -105,7 +141,7 @@ fn ler_o_que_resta(
                 continue;
             };
             for r in decode_block_records(&header, &corpo).unwrap_or_default() {
-                para.insert(r.lsn, (r.hlc, r.payload.to_vec()));
+                achar(r.lsn, r.hlc, r.payload, 0);
             }
         }
         return Ok(());
@@ -120,7 +156,7 @@ fn ler_o_que_resta(
                 payload,
                 total,
             } => {
-                para.insert(lsn, (hlc, payload.to_vec()));
+                achar(lsn, hlc, payload, pos);
                 (pos, proximo) = (pos + total, lsn + 1);
             }
             RawDecoded::Footer(_) => break,
@@ -142,15 +178,31 @@ fn ler_o_que_resta(
     Ok(())
 }
 
-/// O que se lê de todas as gerações de um segmento.
-fn salvar(root: &Path, desc: &SegmentDescriptorV2) -> Registos {
+/// O que se lê de todas as gerações de um segmento. Se uma tem o registo e outra a casca
+/// dele, fica a casca se está em `fora`, e o registo se não.
+fn salvar(root: &Path, desc: &SegmentDescriptorV2, fora: &Intervalos) -> Registos {
     let mut r = Registos::new();
+    let lsns = desc.first_lsn..=desc.last_lsn;
     for g in &desc.generations {
-        if let Ok(path) = resolve_location(root, &g.location) {
-            let _ = ler_o_que_resta(&path, g.layout, desc.first_lsn..=desc.last_lsn, &mut r);
-        }
+        let Ok(path) = resolve_location(root, &g.location) else {
+            continue;
+        };
+        let _ = ler_o_que_resta(
+            &path,
+            g.layout,
+            lsns.clone(),
+            &mut |lsn, hlc, payload, _| {
+                let nova = Casca::ler(payload).is_some();
+                let melhor = r.get(&lsn).is_none_or(|(_, p)| {
+                    let velha = Casca::ler(p).is_some();
+                    velha != nova && nova == fora.contem(lsn)
+                });
+                if melhor && lsns.contains(&lsn) {
+                    r.insert(lsn, (hlc, payload.to_vec()));
+                }
+            },
+        );
     }
-    r.retain(|lsn, _| (desc.first_lsn..=desc.last_lsn).contains(lsn));
     r
 }
 
@@ -198,14 +250,34 @@ fn completar(
     Ok(trazidos)
 }
 
+/// Onde está, num segmento aberto, cada registo que ainda se lê.
+type Posicoes = BTreeMap<Lsn, usize>;
+
 /// Repõe os bytes estragados de um segmento aberto, que tem de ser este cabeçalho e
 /// estes registos. O que já se escreveu num segmento nunca muda, por isso não é preciso
 /// parar quem lhe está a acrescentar. Devolve quantos bytes eram outros.
-fn remendar(path: &Path, cabecalho: &FileHeaderV6, registos: &Registos) -> V6Result<usize> {
+///
+/// Um registo e a casca dele têm a mesma folha e tamanhos diferentes: antes de escrever
+/// confere-se que os que ainda se lêem não saem do sítio, nem o fim, se `fim` o disser.
+fn remendar(
+    path: &Path,
+    cabecalho: &FileHeaderV6,
+    registos: &Registos,
+    onde: &Posicoes,
+    fim: Option<u64>,
+) -> V6Result<usize> {
     use std::io::{Seek, SeekFrom, Write};
     let mut certo = cabecalho.encode().to_vec();
+    let mut no_sitio = true;
     for (lsn, (hlc, payload)) in registos {
+        no_sitio &= onde.get(lsn).is_none_or(|p| *p == certo.len());
         encode_raw_record_into(&mut certo, *lsn, *hlc, payload);
+    }
+    if !no_sitio || fim.is_some_and(|f| f != certo.len() as u64) {
+        return Err(corrupt(
+            CTX,
+            "a outra cópia já descartou o conteúdo de um dos registos que aqui faltam",
+        ));
     }
     let no_disco = heraclitus_core::mundo::fs::read(path)?;
     let mut f = heraclitus_core::mundo::fs::OpenOptions::new()
@@ -242,20 +314,55 @@ struct Obra<'a> {
     namespace: [u8; 16],
     profile: PackingProfile,
     desc: &'a SegmentDescriptorV2,
+    /// O que a retenção mandou sair.
+    fora: &'a Intervalos,
+    chaves: Option<&'a KeyStore>,
 }
 
 /// O que há a mudar no catálogo.
+#[derive(Default)]
 struct Feito {
-    /// Gerações que não servem.
+    /// Gerações que não servem. Se não há nenhuma, o segmento está bom.
     mas: Vec<u32>,
     nova: Option<(PackReceipt, String)>,
     trazidos: u64,
+    exame: Exame,
 }
 
 impl Obra<'_> {
+    /// Diz o mesmo que o catálogo, e nenhum registo perdeu o conteúdo sem uma ordem?
+    fn examinar(&self, g: &PhysicalGeneration) -> V6Result<Exame> {
+        let mal = || corrupt(CTX, "a geração não diz o mesmo que o catálogo");
+        let path = resolve_location(self.root, &g.location)?;
+        if heraclitus_core::mundo::fs::metadata(&path)?.len() != g.physical_size {
+            return Err(mal());
+        }
+        let h = read_v6_header(&path)?;
+        check_header_identity(&h, self.desc.segment_id, self.namespace, g.layout)?;
+        let exame = std::cell::RefCell::new(Exame::default());
+        let hasher = |lsn: Lsn, hlc: u64, payload: &[u8]| {
+            exame.borrow_mut().ver(lsn, payload, self.chaves);
+            persisted_hasher(lsn, hlc, payload)
+        };
+        let nivel = IntegrityLevel::Logical;
+        let r = verify_segment_file(&path, nivel, HARD_MAX_BLOCK_BYTES, Some(&hasher))?;
+        let exame = exame.into_inner();
+        let certa = r.is_ok() && r.recomputed_root == Some(self.desc.logical_root);
+        if certa && exame.sem_ordem(self.fora).next().is_none() {
+            Ok(exame)
+        } else {
+            Err(mal())
+        }
+    }
+
     /// Escreve o segmento de novo, e só o deixa ficar se a raiz for a do catálogo.
-    fn escrever(&self, registos: &Registos, origem: u32) -> V6Result<(PackReceipt, String)> {
+    fn escrever(
+        &self,
+        registos: &Registos,
+        origem: u32,
+    ) -> V6Result<((PackReceipt, String), Exame)> {
         let d = self.desc;
+        let exame = Exame::de(registos, self.chaves);
         let tmp = self
             .segments_dir
             .join(format!("{:020}.repair.tmp", d.segment_id));
@@ -284,7 +391,16 @@ impl Obra<'_> {
             if w.seal()?.logical_root != d.logical_root {
                 return Err(corrupt(CTX, "os registos não são os que foram gravados"));
             }
-            let geracao = next_physical_generation(self.segments_dir, d)?;
+            if let Some(lsn) = exame.sem_ordem(self.fora).next() {
+                return Err(corrupt(
+                    CTX,
+                    format!(
+                        "o registo {lsn} perdeu o conteúdo sem uma ordem da retenção que se \
+                         consiga ler, e não há quem o dê inteiro"
+                    ),
+                ));
+            }
+            let geracao = next_physical_generation(self.root, self.segments_dir, d)?;
             let alvo = packed_path(self.segments_dir, d.segment_id, geracao);
             let options = PackOptions {
                 profile: self.profile,
@@ -295,36 +411,42 @@ impl Obra<'_> {
             Ok((o.receipt, packed_location(d.segment_id, geracao)))
         })();
         let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
-        feito
+        Ok((feito?, exame))
     }
 
-    /// `None`: o segmento está bom.
-    fn reparar(&self, trazer: &mut Trazer<'_>) -> V6Result<Option<Feito>> {
-        let (boas, mas): (Vec<_>, Vec<_>) = self
-            .desc
-            .generations
-            .iter()
-            .filter(|g| g.state != GenerationState::Quarantined)
-            .partition(|g| boa(self.root, self.desc, g, self.namespace));
-        let mas: Vec<u32> = mas.iter().map(|g| g.generation).collect();
-        let Some(&origem) = mas.first() else {
-            return Ok(None);
-        };
-        if boas.iter().any(|g| g.is_canonical_authority()) {
-            return Ok(Some(Feito {
-                mas,
-                nova: None,
-                trazidos: 0,
-            }));
+    fn reparar(&self, trazer: &mut Trazer<'_>) -> V6Result<Feito> {
+        let mut mas = Vec::new();
+        let mut boa = None;
+        for g in &self.desc.generations {
+            if g.state == GenerationState::Quarantined {
+                continue;
+            }
+            match self.examinar(g) {
+                Err(_) => mas.push(g.generation),
+                Ok(e) if g.is_canonical_authority() => boa = Some(e),
+                Ok(_) => {}
+            }
         }
-        let mut registos = salvar(self.root, self.desc);
+        if boa.is_some() || mas.is_empty() {
+            return Ok(Feito {
+                mas,
+                exame: boa.unwrap_or_default(),
+                ..Feito::default()
+            });
+        }
+        let origem = mas[0];
+        let mut registos = salvar(self.root, self.desc, self.fora);
+        // Uma casca que nada explica é um registo que falta.
+        for lsn in Exame::de(&registos, self.chaves).sem_ordem(self.fora) {
+            registos.remove(&lsn);
+        }
         let salvos = registos.len();
         let mut trazidos = completar(
             self.desc.first_lsn..=self.desc.last_lsn,
             &mut registos,
             trazer,
         )?;
-        let nova = match self.escrever(&registos, origem) {
+        let (nova, exame) = match self.escrever(&registos, origem) {
             // Algum dos que cá se liam mentia: vêm todos de fora.
             Err(_) if salvos > 0 && trazidos > 0 => {
                 registos.clear();
@@ -337,11 +459,12 @@ impl Obra<'_> {
             }
             r => r?,
         };
-        Ok(Some(Feito {
+        Ok(Feito {
             mas,
             nova: Some(nova),
             trazidos,
-        }))
+            exame,
+        })
     }
 }
 
@@ -352,6 +475,13 @@ impl Feito {
         }
         for g in self.mas {
             quarantine_manifest_generation(m, id, g, agora)?;
+        }
+        if !self.exame.cascas.is_empty() {
+            // O ficheiro estragado pode ainda ter o conteúdo que saiu: a passagem
+            // seguinte da retenção leva-o sem esperar o prazo de sempre.
+            if let Some(d) = m.segment_mut(id) {
+                d.retention.gc_grace_seconds = 0;
+            }
         }
         let d = m
             .segment(id)
@@ -387,11 +517,14 @@ impl V6Log {
     }
 
     /// Repara o segmento onde está `lsn`, sem parar as leituras nem a escrita dos
-    /// outros. `None`: o segmento está bom.
+    /// outros. `fora` é o que a retenção mandou sair. `None`: o segmento está bom.
     ///
+    /// Uma cópia que ainda não descartou pode trazer de volta o que já saiu; a
+    /// passagem seguinte da retenção volta a tirá-lo.
     pub fn reparar_segmento(
         &self,
         lsn: Lsn,
+        fora: &Intervalos,
         fontes: &mut Fontes<'_>,
     ) -> Result<Option<Reparo>, HeraclitusError> {
         let _obras = self
@@ -413,10 +546,13 @@ impl V6Log {
             namespace: manifesto.storage_namespace_id,
             profile: PackingProfile::Balanced,
             desc: &desc,
+            fora,
+            chaves: self.keystore.as_deref(),
         };
-        let Some(feito) = com_cada(fontes, |trazer| obra.reparar(trazer))? else {
+        let feito = com_cada(fontes, |trazer| obra.reparar(trazer))?;
+        if feito.mas.is_empty() {
             return Ok(None);
-        };
+        }
         let mut state = self.lock_state()?;
         let antes = state.manifest.clone();
         let r = feito
@@ -438,29 +574,30 @@ impl V6Log {
         lsn: Lsn,
         trazer: &mut Trazer<'_>,
     ) -> Result<Option<Reparo>, HeraclitusError> {
-        let (segmento, path, cabecalho, ate, raiz) = {
+        let (segmento, path, cabecalho, ate, raiz, fim) = {
             let state = self.lock_state()?;
             let a = state.active.as_ref();
             let a = a.filter(|a| lsn >= a.writer.header().first_lsn && lsn < state.next_lsn);
             let a = a.ok_or_else(|| HeraclitusError::Query(format!("o LSN {lsn} não existe")))?;
             let w = &a.writer;
-            (a.id, a.path.clone(), *w.header(), state.next_lsn, w.raiz())
+            let fim = w.bytes_written();
+            let (id, path) = (a.id, a.path.clone());
+            (id, path, *w.header(), state.next_lsn, w.raiz(), fim)
         };
         let de = cabecalho.first_lsn;
         let lsns = de..=ate - 1;
-        let mut registos = Registos::new();
-        ler_o_que_resta(&path, PhysicalLayout::Raw, lsns.clone(), &mut registos)?;
-        registos.retain(|l, _| lsns.contains(l));
+        let (mut registos, mut onde) = ler_aberto(&path, lsns.clone())?;
         let salvos = registos.len();
         let mut trazidos = completar(lsns.clone(), &mut registos, trazer)?;
         if raiz_de(&registos)? != raiz && salvos > 0 && trazidos > 0 {
             registos.clear();
+            onde.clear();
             trazidos = completar(lsns, &mut registos, trazer)?;
         }
         if raiz_de(&registos)? != raiz {
             return Err(corrupt(CTX, "os registos não são os que foram gravados"));
         }
-        let trocados = remendar(&path, &cabecalho, &registos)?;
+        let trocados = remendar(&path, &cabecalho, &registos, &onde, Some(fim))?;
         Ok((trocados > 0).then_some(Reparo {
             segmento,
             de,
@@ -469,6 +606,23 @@ impl V6Log {
             geracao: RAW_GENERATION,
         }))
     }
+}
+
+/// Os registos de um segmento aberto que ainda se lêem, e onde estão.
+fn ler_aberto(path: &Path, lsns: RangeInclusive<Lsn>) -> V6Result<(Registos, Posicoes)> {
+    let (mut r, mut onde) = (Registos::new(), Posicoes::new());
+    ler_o_que_resta(
+        path,
+        PhysicalLayout::Raw,
+        lsns.clone(),
+        &mut |lsn, hlc, payload, pos| {
+            if lsns.contains(&lsn) {
+                r.insert(lsn, (hlc, payload.to_vec()));
+                onde.insert(lsn, pos);
+            }
+        },
+    )?;
+    Ok((r, onde))
 }
 
 /// Outra cópia do mesmo histórico, em ficheiros: uma cópia de segurança, ou a pasta de
@@ -517,7 +671,8 @@ impl Fonte {
                 continue;
             }
             if self.lido.as_ref().is_none_or(|(id, _)| *id != s.segment_id) {
-                self.lido = Some((s.segment_id, salvar(&self.root, s)));
+                // Se cá está o registo e a casca dele, dá-se o registo.
+                self.lido = Some((s.segment_id, salvar(&self.root, s, &Intervalos::default())));
             }
             if let Some((_, r)) = &self.lido {
                 juntar(r);
@@ -525,10 +680,8 @@ impl Fonte {
         }
         if v.is_empty() {
             for p in &self.soltos {
-                let mut r = Registos::new();
                 // O último registo de um segmento aberto não vem escrito em lado nenhum.
-                let lsns = de.saturating_sub(1)..=ate;
-                if ler_o_que_resta(p, PhysicalLayout::Raw, lsns, &mut r).is_ok() {
+                if let Ok((r, _)) = ler_aberto(p, de.saturating_sub(1)..=ate) {
                     v.extend(r.range(de..ate).map(|(lsn, (hlc, payload))| RegistoBruto {
                         lsn: *lsn,
                         hlc: *hlc,
@@ -553,8 +706,14 @@ pub struct Tentativa {
 
 /// Repara os segmentos do log em `root`, com o servidor parado. Serve
 /// também quando ele já não arranca por lhe faltar um ficheiro. `copias` são raízes de
-/// log de onde se podem trazer registos, por ordem de preferência.
-pub fn reparar_parado(root: &Path, copias: &[PathBuf]) -> Result<Vec<Tentativa>, HeraclitusError> {
+/// log de onde se podem trazer registos, por ordem de preferência. Só com as `chaves` da
+/// cifra é que se lêem as ordens da retenção de uma base cifrada; sem elas, um segmento
+/// de onde a retenção tenha tirado conteúdo não se repara.
+pub fn reparar_parado(
+    root: &Path,
+    copias: &[PathBuf],
+    chaves: Option<&KeyStore>,
+) -> Result<Vec<Tentativa>, HeraclitusError> {
     let _trava = crate::trava::TravaDoLog::adquirir(root)?;
     let segments_dir = root.join(SEGMENTS_DIR);
     let store = ManifestStore::open(root.join(MANIFESTS_DIR))?;
@@ -567,14 +726,24 @@ pub fn reparar_parado(root: &Path, copias: &[PathBuf]) -> Result<Vec<Tentativa>,
         .iter()
         .map(|c| Fonte::abrir(c))
         .collect::<V6Result<Vec<_>>>()?;
+    // Do fim para o princípio: uma ordem está sempre depois do que manda sair. As mais
+    // novas podem estar no segmento aberto.
     let mut tentativas = Vec::new();
-    for desc in manifesto.segments_v2.clone() {
+    let mut fora = Intervalos::default();
+    tentativas.extend(reparar_o_aberto_parado(root, &mut fontes)?);
+    for (_, path) in discover(&segments_dir)?.active {
+        let (registos, _) = ler_aberto(&path, 0..=Lsn::MAX)?;
+        fora.unir(&Exame::de(&registos, chaves).ordens);
+    }
+    for desc in manifesto.segments_v2.clone().into_iter().rev() {
         let obra = Obra {
             root,
             segments_dir: &segments_dir,
             namespace: manifesto.storage_namespace_id,
             profile: PackingProfile::Balanced,
             desc: &desc,
+            fora: &fora,
+            chaves,
         };
         let mut de_ficheiros: Fontes<'_> = fontes
             .iter_mut()
@@ -582,8 +751,12 @@ pub fn reparar_parado(root: &Path, copias: &[PathBuf]) -> Result<Vec<Tentativa>,
             .collect();
         let resultado = com_cada(&mut de_ficheiros, |trazer| obra.reparar(trazer));
         let resultado = match resultado {
-            Ok(None) => continue,
-            Ok(Some(feito)) => {
+            Ok(feito) if feito.mas.is_empty() => {
+                fora.unir(&feito.exame.ordens);
+                continue;
+            }
+            Ok(feito) => {
+                fora.unir(&feito.exame.ordens);
                 let mut novo = manifesto.clone();
                 // Sem relógio de servidor: a hora só serve para o prazo da limpeza.
                 let agora = novo.segments_v2.iter().map(|s| s.max_hlc).max();
@@ -604,7 +777,7 @@ pub fn reparar_parado(root: &Path, copias: &[PathBuf]) -> Result<Vec<Tentativa>,
             resultado,
         });
     }
-    tentativas.extend(reparar_o_aberto_parado(root, &mut fontes)?);
+    tentativas.reverse();
     Ok(tentativas)
 }
 
@@ -617,8 +790,7 @@ fn reparar_o_aberto_parado(root: &Path, fontes: &mut [Fonte]) -> V6Result<Option
     };
     let cabecalho = read_v6_header(path)?;
     let de = cabecalho.first_lsn;
-    let mut registos = Registos::new();
-    ler_o_que_resta(path, PhysicalLayout::Raw, de..=Lsn::MAX, &mut registos)?;
+    let (mut registos, onde) = ler_aberto(path, de..=Lsn::MAX)?;
     let mut trazidos = 0;
     let mut trazer = |lsn: Lsn| -> V6Result<Option<(u64, Vec<u8>)>> {
         let Some(folha) = crate::v6::arvore::folha_no_disco(root, lsn)? else {
@@ -660,8 +832,13 @@ fn reparar_o_aberto_parado(root: &Path, fontes: &mut [Fonte]) -> V6Result<Option
             format!("não há quem dê o registo {lsn} do segmento aberto"),
         )));
     }
-    if trazidos == 0 || remendar(path, &cabecalho, &registos)? == 0 {
+    if trazidos == 0 {
         return Ok(None);
+    }
+    match remendar(path, &cabecalho, &registos, &onde, None) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(e) => return tentativa(Err(e)),
     }
     tentativa(Ok(Reparo {
         segmento: *segmento,
@@ -679,6 +856,10 @@ mod tests {
 
     fn abrir(dir: &Path) -> V6Log {
         V6Log::open(dir, 4096, FsyncPolicy::Always).unwrap()
+    }
+
+    fn nada() -> Intervalos {
+        Intervalos::default()
     }
 
     fn encher(log: &V6Log, n: usize) {
@@ -733,7 +914,7 @@ mod tests {
             if empacotado {
                 a.pack_pending(PackingProfile::Balanced).unwrap();
             }
-            assert_eq!(a.reparar_segmento(0, &mut vec![]).unwrap(), None);
+            assert_eq!(a.reparar_segmento(0, &nada(), &mut vec![]).unwrap(), None);
             let segmentos = a.manifest().segments_v2;
             assert!(segmentos.len() > 3);
             for (i, s) in segmentos.iter().enumerate() {
@@ -742,7 +923,7 @@ mod tests {
                 }
                 // Sem outra cópia diz-se o que falta, e nada muda.
                 let antes = a.manifest();
-                let e = a.reparar_segmento(s.first_lsn, &mut vec![]);
+                let e = a.reparar_segmento(s.first_lsn, &nada(), &mut vec![]);
                 assert!(e.unwrap_err().to_string().contains("não há quem dê"));
                 // Com uma que mente também não.
                 let mente = |de, ate| {
@@ -753,16 +934,21 @@ mod tests {
                     Ok(v)
                 };
                 let mut fontes: Fontes<'_> = vec![Box::new(mente)];
-                assert!(a.reparar_segmento(s.first_lsn, &mut fontes).is_err());
+                assert!(a
+                    .reparar_segmento(s.first_lsn, &nada(), &mut fontes)
+                    .is_err());
                 assert_eq!(a.manifest(), antes);
 
                 // Mas a que vem a seguir já serve.
                 fontes.extend(de(&b));
-                let r = a.reparar_segmento(s.last_lsn, &mut fontes);
+                let r = a.reparar_segmento(s.last_lsn, &nada(), &mut fontes);
                 let r = r.unwrap().unwrap();
                 assert_eq!((r.de, r.ate), (s.first_lsn, s.last_lsn + 1));
                 assert!(r.trazidos >= 1 && r.trazidos <= s.record_count);
-                assert_eq!(a.reparar_segmento(r.de, &mut vec![]).unwrap(), None);
+                assert_eq!(
+                    a.reparar_segmento(r.de, &nada(), &mut vec![]).unwrap(),
+                    None
+                );
             }
             assert_eq!(tudo(&a), certo);
             a.verify_sealed(IntegrityLevel::Logical).unwrap();
@@ -791,7 +977,7 @@ mod tests {
         for (raiz, onde) in [(&da, 0.2), (&db, 0.7)] {
             ficheiros(raiz, &s).iter().for_each(|f| estragar(f, onde));
         }
-        let r = reparar_parado(&da, &[db]).unwrap();
+        let r = reparar_parado(&da, &[db], None).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].resultado.as_ref().unwrap().trazidos, 1);
         assert_eq!(tudo(&abrir(&da)), certo);
@@ -809,10 +995,10 @@ mod tests {
         let f = std::fs::read_dir(da.join("segments")).unwrap().next();
         estragar(&f.unwrap().unwrap().path(), 0.5);
         assert!(a.scan(0, 10).map_or(true, |v| v.len() < 10));
-        let r = a.reparar_segmento(9, &mut de(&b));
+        let r = a.reparar_segmento(9, &nada(), &mut de(&b));
         assert_eq!(r.unwrap().unwrap().trazidos, 1);
         assert_eq!(tudo(&a), certo);
-        assert_eq!(a.reparar_segmento(9, &mut vec![]).unwrap(), None);
+        assert_eq!(a.reparar_segmento(9, &nada(), &mut vec![]).unwrap(), None);
         encher(&a, 5);
         drop(a);
         // Parado: a árvore de histórico diz se o registo é o que foi gravado.
@@ -829,10 +1015,10 @@ mod tests {
             std::fs::write(&f, &inteiro).unwrap();
             estragar(&f, onde);
             assert!(V6Log::open(&da, 4096, FsyncPolicy::Always).is_err());
-            let r = reparar_parado(&da, std::slice::from_ref(&c)).unwrap();
+            let r = reparar_parado(&da, std::slice::from_ref(&c), None).unwrap();
             assert_eq!(r[0].resultado.as_ref().unwrap().trazidos, 1);
             assert_eq!(std::fs::read(&f).unwrap(), inteiro);
-            assert!(reparar_parado(&da, std::slice::from_ref(&c))
+            assert!(reparar_parado(&da, std::slice::from_ref(&c), None)
                 .unwrap()
                 .is_empty());
             assert_eq!(tudo(&abrir(&da)), certo);
@@ -841,7 +1027,7 @@ mod tests {
         let d = t.path().join("d");
         encher(&abrir(&d), 15);
         estragar(&f, 0.3);
-        let r = reparar_parado(&da, &[d]).unwrap();
+        let r = reparar_parado(&da, &[d], None).unwrap();
         assert!(r[0].resultado.is_err());
     }
 
@@ -869,18 +1055,18 @@ mod tests {
         assert!(r.is_err());
 
         // Sem cópia repara-se o que não perdeu registos: só o rodapé e o cabeçalho.
-        let r = reparar_parado(&da, &[]).unwrap();
+        let r = reparar_parado(&da, &[], None).unwrap();
         let bons =
             |r: &[Tentativa]| -> Vec<bool> { r.iter().map(|t| t.resultado.is_ok()).collect() };
         assert_eq!(bons(&r), [false, true, true], "{r:?}");
-        let r = reparar_parado(&da, &[copia]).unwrap();
+        let r = reparar_parado(&da, &[copia], None).unwrap();
         assert_eq!(bons(&r), [true]);
-        assert!(reparar_parado(&da, &[]).unwrap().is_empty());
+        assert!(reparar_parado(&da, &[], None).unwrap().is_empty());
         let a = abrir();
         assert_eq!(tudo(&a), certo);
         a.verify_sealed(IntegrityLevel::Logical).unwrap();
         // Com a base aberta não se mexe.
-        assert!(reparar_parado(&da, &[]).is_err());
+        assert!(reparar_parado(&da, &[], None).is_err());
     }
 
     /// Estragos ao acaso nas duas cópias: ou volta tudo tal e qual, ou diz-se que não.
@@ -921,7 +1107,7 @@ mod tests {
                     std::fs::write(f, b).unwrap();
                 }
             }
-            let r = reparar_parado(&va, std::slice::from_ref(&vb)).unwrap_or_default();
+            let r = reparar_parado(&va, std::slice::from_ref(&vb), None).unwrap_or_default();
             let Ok(a) = V6Log::open(&va, 4096, FsyncPolicy::Always) else {
                 perdidos += 1;
                 continue;
@@ -942,5 +1128,167 @@ mod tests {
             }
         }
         assert!(inteiros > 20 && perdidos > 0, "{inteiros} {perdidos}");
+    }
+
+    /// Manda sair `quais` nos dois, e só o segundo é que já os tirou do disco.
+    fn mandar_sair(logs: [&V6Log; 2], quais: std::ops::Range<Lsn>) -> Intervalos {
+        let ordem = Ordem {
+            regra: "teste".into(),
+            antes_de_ms: 1,
+            saem: vec![(quais.start, quais.end)].try_into().unwrap(),
+        };
+        let lsn = logs[0].append(ordem.episodio()).unwrap();
+        let (_, e) = logs[0].read(lsn).unwrap().unwrap();
+        logs[1].append_replicated(lsn, e).unwrap();
+        logs[1].descartar(&ordem.saem).unwrap();
+        ordem.saem
+    }
+
+    fn cascas(log: &V6Log) -> Vec<Lsn> {
+        let v = tudo(log).into_iter();
+        v.filter(|r| Casca::ler(&r.payload).is_some())
+            .map(|r| r.lsn)
+            .collect()
+    }
+
+    /// Uma casca dá a mesma raiz que o registo: só entra se a retenção a mandou fazer.
+    #[test]
+    fn uma_copia_nao_tira_conteudo_sem_uma_ordem() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, db, dc) = (t.path().join("a"), t.path().join("b"), t.path().join("c"));
+        let a = abrir(&da);
+        encher(&a, 200);
+        let certo = tudo(&a);
+        let b = outro_servidor(&db, &a);
+        let c = outro_servidor(&dc, &a);
+        let s = a.manifest().segments_v2[1].clone();
+        // b perdeu o conteúdo sem nada no log que o mande.
+        let saem: Intervalos = vec![(s.first_lsn + 2, s.first_lsn + 6)].try_into().unwrap();
+        b.descartar(&saem).unwrap();
+        estragar(&ficheiros(&da, &s)[0], 0.2);
+        estragar(&ficheiros(&da, &s)[0], 0.4);
+        let antes = a.manifest();
+        // Pede-se o segmento todo a b, como quem já não lê nada do seu.
+        std::fs::write(&ficheiros(&da, &s)[0], b"nada").unwrap();
+        let e = a.reparar_segmento(s.first_lsn, &nada(), &mut de(&b));
+        assert!(e.unwrap_err().to_string().contains("sem uma ordem"));
+        assert_eq!(a.manifest(), antes);
+        let mut fontes = de(&b);
+        fontes.extend(de(&c));
+        a.reparar_segmento(s.first_lsn, &nada(), &mut fontes)
+            .unwrap();
+        assert_eq!(tudo(&a), certo);
+
+        // E uma casca posta no próprio disco volta a ser o registo.
+        a.descartar(&saem).unwrap();
+        assert_eq!(cascas(&a).len(), 4);
+        assert!(a
+            .reparar_segmento(s.first_lsn, &nada(), &mut vec![])
+            .is_err());
+        a.reparar_segmento(s.first_lsn, &nada(), &mut de(&c))
+            .unwrap();
+        assert_eq!(tudo(&a), certo);
+    }
+
+    /// O que a retenção mandou sair pode vir sem conteúdo, e o que cá ficou dele no
+    /// ficheiro estragado sai com a passagem seguinte.
+    #[test]
+    fn o_que_a_retencao_mandou_sair() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, db) = (t.path().join("a"), t.path().join("b"));
+        let a = abrir(&da);
+        encher(&a, 200);
+        let b = outro_servidor(&db, &a);
+        let s = a.manifest().segments_v2[1].clone();
+        let (de_, ate) = (s.first_lsn, s.first_lsn + 5);
+        let fora = mandar_sair([&a, &b], de_..ate);
+        let alvo = ficheiros(&da, &s)[0].clone();
+        estragar(&alvo, 0.1);
+        let r = a.reparar_segmento(s.first_lsn, &fora, &mut de(&b)).unwrap();
+        let r = r.unwrap();
+        assert!(r.trazidos > 0);
+        assert_eq!(tudo(&a).len() as u64, a.head());
+        // Os que cá se liam ainda têm conteúdo; a retenção acaba o trabalho.
+        assert!(alvo.exists());
+        a.descartar(&fora).unwrap();
+        assert_eq!(cascas(&a), (de_..ate).collect::<Vec<_>>());
+        assert!(!alvo.exists());
+        assert_eq!(a.reparar_segmento(de_, &fora, &mut vec![]).unwrap(), None);
+        drop(a);
+
+        // Parado: as ordens lêem-se do próprio log.
+        let e = &V6Log::open(&da, 4096, FsyncPolicy::Always).unwrap();
+        let s = e.manifest().segments_v2[1].clone();
+        for f in ficheiros(&da, &s) {
+            if f.exists() {
+                std::fs::write(f, b"nada").unwrap();
+            }
+        }
+        let certo = tudo(&b);
+        drop(b);
+        let r = {
+            // A trava é de quem tem o log aberto.
+            let dd = t.path().join("d");
+            super::super::super::copia::copiar(&da, &dd, None).unwrap();
+            reparar_parado(&dd, &[db], None).unwrap();
+            abrir(&dd)
+        };
+        assert_eq!(tudo(&r), certo);
+    }
+
+    /// No segmento aberto, uma casca no lugar de um registo empurrava os seguintes.
+    #[test]
+    fn no_segmento_aberto_nao_se_troca_um_registo_pela_casca() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, db) = (t.path().join("a"), t.path().join("b"));
+        let a = V6Log::open(&da, 1 << 20, FsyncPolicy::Always).unwrap();
+        encher(&a, 30);
+        let b = outro_servidor(&db, &a);
+        let fora = mandar_sair([&a, &b], 3..25);
+        let aberto = discover(&da.join(SEGMENTS_DIR)).unwrap().active[0]
+            .1
+            .clone();
+        estragar(&aberto, 0.5);
+        let estragado = std::fs::read(&aberto).unwrap();
+        let e = a.reparar_segmento(15, &fora, &mut de(&b)).unwrap_err();
+        assert!(e.to_string().contains("já descartou"), "{e}");
+        assert_eq!(std::fs::read(&aberto).unwrap(), estragado);
+    }
+
+    /// Numa base cifrada as ordens só se lêem com as chaves.
+    #[test]
+    fn ordens_de_uma_base_cifrada() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, db) = (t.path().join("a"), t.path().join("b"));
+        let ks = KeyStore::open(t.path().join("keys")).unwrap();
+        let abrir = |d: &Path| {
+            V6Log::open_with_keystore(d, 4096, FsyncPolicy::Always, Some(ks.clone())).unwrap()
+        };
+        let a = abrir(&da);
+        encher(&a, 120);
+        super::super::super::copia::copiar(&da, &db, None).unwrap();
+        let b = abrir(&db);
+        let ordem = Ordem {
+            regra: "teste".into(),
+            antes_de_ms: 1,
+            saem: vec![(2, 9)].try_into().unwrap(),
+        };
+        for l in [&a, &b] {
+            l.append(ordem.episodio()).unwrap();
+            l.descartar(&ordem.saem).unwrap();
+            encher(l, 60);
+        }
+        let s = a.manifest().segments_v2[0].clone();
+        let certo = cascas(&a);
+        drop((a, b));
+        for f in ficheiros(&da, &s).iter().filter(|f| f.exists()) {
+            std::fs::write(f, b"nada").unwrap();
+        }
+        let r = reparar_parado(&da, std::slice::from_ref(&db), None).unwrap();
+        let sem_chaves = r[0].resultado.as_ref().unwrap_err().to_string();
+        assert!(sem_chaves.contains("se consiga ler"), "{sem_chaves}");
+        let r = reparar_parado(&da, &[db], Some(&ks)).unwrap();
+        assert!(r.iter().all(|t| t.resultado.is_ok()), "{r:?}");
+        assert_eq!(cascas(&abrir(&da)), certo);
     }
 }

@@ -448,9 +448,17 @@ impl Engine {
             .into_iter()
             .map(|Provado { registo, caminho }| {
                 let mut r = serde_json::json!({
-                    "record": b64(&registo.canonico),
                     "path": caminho.iter().map(|h| hex(h)).collect::<Vec<_>>(),
                 });
+                match registo.descartado {
+                    Some(folha) => {
+                        r["discarded"] = serde_json::json!({
+                            "lsn": registo.lsn,
+                            "record_hash": hex(&folha),
+                        });
+                    }
+                    None => r["record"] = b64(&registo.canonico).into(),
+                }
                 if let Some(a) = registo.abertura {
                     r["opening"] = serde_json::json!({
                         "salt": hex(&a.sal),
@@ -548,6 +556,12 @@ pub(super) mod tests {
         }
         fn status(&self) -> serde_json::Value {
             serde_json::Value::Null
+        }
+        fn lidera(&self) -> bool {
+            true
+        }
+        fn pronto_a_descartar(&self, _: Lsn) -> Result<bool, HeraclitusError> {
+            Ok(true)
         }
     }
 

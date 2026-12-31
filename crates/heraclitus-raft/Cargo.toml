@@ -36,6 +36,7 @@ replication = [
 simulacao = ["replication", "heraclitus-core/simulacao", "dep:rand"]
 
 [dependencies]
+tracing = { workspace = true }
 heraclitus-core = { workspace = true }
 heraclitus-log = { workspace = true }
 heraclitus-proto = { workspace = true, optional = true }

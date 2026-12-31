@@ -381,7 +381,7 @@ cada pessoa ou sistema assina o que envia com uma chave que só ele tem, e o ser
 gravar. O `heraclitus-verify` mostra quem assinou e recusa uma assinatura que não confira.
 
 ```bash
-heraclitus-author send --key maria.chave --database @chave.txt --server http://127.0.0.1:7474 \
+heraclitus-author send --key maria.chave --database-key @chave.txt --server http://127.0.0.1:7474 \
   --token-file writer.token evento.json
 ```
 
