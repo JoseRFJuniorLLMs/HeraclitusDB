@@ -213,23 +213,22 @@ impl Ligada<'_> {
 
 type Pronto<P> = (Grupo<P>, Vec<AppendRequest>);
 
-/// Junta grupos soltos em lotes; um grupo atómico vai sozinho.
-fn lotes<P>(grupos: Vec<Pronto<P>>) -> Vec<(Vec<Pronto<P>>, bool)> {
-    let mut v: Vec<(Vec<Pronto<P>>, bool)> = Vec::new();
+/// Junta grupos seguidos em lotes, por ordem.
+fn lotes<P>(grupos: Vec<Pronto<P>>) -> Vec<Vec<Pronto<P>>> {
+    let mut v: Vec<Vec<Pronto<P>>> = Vec::new();
     let (mut n, mut bytes) = (0, 0);
     for g in grupos {
         let peso = g.1.iter().map(|r| r.content.len() + 1024).sum::<usize>();
         let cabe = n + g.1.len() <= MAX_LOTE && bytes + peso <= MAX_BYTES;
         match v.last_mut() {
-            Some((ultimo, false)) if cabe && !g.0.atomico => {
+            Some(ultimo) if cabe => {
                 n += g.1.len();
                 bytes += peso;
                 ultimo.push(g);
             }
             _ => {
                 (n, bytes) = (g.1.len(), peso);
-                let atomico = g.0.atomico;
-                v.push((vec![g], atomico));
+                v.push(vec![g]);
             }
         }
     }
@@ -277,21 +276,22 @@ async fn enviar_todos<O: Origem>(
     ligada: &mut Ligada<'_>,
     prontos: Vec<Pronto<O::Marca>>,
 ) -> Result<(), Falha> {
-    for (grupos, atomico) in lotes(prontos) {
-        enviar_lote(origem, ligada, grupos, atomico).await?;
+    for grupos in lotes(prontos) {
+        enviar_lote(origem, ligada, grupos).await?;
     }
     Ok(())
 }
 
+/// Vários grupos vão num pedido tudo-ou-nada: cada um continua a entrar inteiro, e a
+/// base espera pelo disco uma vez por pedido, e não uma vez por registo.
 async fn enviar_lote<O: Origem>(
     origem: &mut O,
     ligada: &mut Ligada<'_>,
     grupos: Vec<Pronto<O::Marca>>,
-    atomic: bool,
 ) -> Result<(), Falha> {
     let lote = AppendBatchRequest {
         items: grupos.iter().flat_map(|g| g.1.iter().cloned()).collect(),
-        atomic,
+        atomic: grupos.len() > 1 || grupos.iter().any(|g| g.0.atomico),
         receipt: false,
     };
     let n = lote.items.len();
@@ -310,13 +310,11 @@ async fn enviar_lote<O: Origem>(
             }
             Ok(())
         }
-        // Um deles é o culpado: um de cada vez. Os que já entraram respondem o
-        // mesmo LSN.
+        // Um deles é o culpado, ou parte deles já entrou antes de uma queda: um de
+        // cada vez. Os que já entraram respondem o mesmo LSN.
         Err(_) => {
-            for (g, pedidos) in grupos {
-                let atomico = g.eventos.len() > 1;
-                let so_um = vec![(g, pedidos)];
-                Box::pin(enviar_lote(origem, ligada, so_um, atomico)).await?;
+            for g in grupos {
+                Box::pin(enviar_lote(origem, ligada, vec![g])).await?;
             }
             Ok(())
         }
@@ -328,7 +326,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn junta_os_soltos_e_deixa_os_atomicos_sozinhos() {
+    fn junta_grupos_seguidos_sem_partir_nenhum() {
         let g = |n: usize, atomico| {
             let g = Grupo {
                 marca: (),
@@ -339,16 +337,15 @@ mod tests {
         };
         let v = lotes(vec![
             g(1, false),
-            g(2, false),
             g(3, true),
+            g(996, true),
             g(1, false),
-            g(999, false),
-            g(1, false),
+            g(1000, true),
         ]);
-        let formas: Vec<_> = v
+        let formas: Vec<Vec<_>> = v
             .iter()
-            .map(|(g, a)| (g.iter().map(|g| g.1.len()).sum::<usize>(), *a))
+            .map(|g| g.iter().map(|g| g.1.len()).collect())
             .collect();
-        assert_eq!(formas, [(3, false), (3, true), (1000, false), (1, false)]);
+        assert_eq!(formas, [vec![1, 3, 996], vec![1], vec![1000]]);
     }
 }

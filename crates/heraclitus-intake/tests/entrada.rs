@@ -402,14 +402,15 @@ async fn captura_do_postgresql() {
         (&json!("UPDATE"), &json!("dono"))
     );
     assert_eq!(c["old"]["id"], 1);
-    // As duas da mesma transação entraram num lote só.
+    // As duas da mesma transação entraram num lote só, e dizem qual foi.
+    assert_eq!(v[0]["attrs"]["pg_tx"], v[1]["attrs"]["pg_tx"]);
+    assert_ne!(v[0]["attrs"]["pg_tx"], v[2]["attrs"]["pg_tx"]);
     let lote = |e: &Value| {
         let l = e["attrs"]["__heraclitus_batch"].as_str()?;
         Some(l.split('/').next()?.to_string())
     };
     assert!(lote(&v[0]).is_some(), "{v:?}");
     assert_eq!(lote(&v[0]), lote(&v[1]));
-    assert_eq!(lote(&v[2]), None);
 
     // Escrita sem parar, com a base e o programa a cair à vez.
     let escrever = tokio::spawn({
