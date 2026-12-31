@@ -1,0 +1,12 @@
+# Exemplo mínimo. O token é o de uma credencial com o papel auditor e databases ["*"].
+global:
+  scrape_interval: 15s
+rule_files:
+  - alertas.yml
+scrape_configs:
+  - job_name: heraclitusdb
+    metrics_path: /metrics
+    authorization:
+      credentials_file: /etc/prometheus/heraclitusdb.token
+    static_configs:
+      - targets: ["127.0.0.1:7475"]

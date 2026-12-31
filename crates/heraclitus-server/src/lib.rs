@@ -19,6 +19,7 @@ mod grpc_servidor;
 #[cfg(feature = "soc")]
 mod grpc_soc;
 pub mod limites; // o que cada cliente pode ocupar
+mod medidas; // o que o Prometheus lê
 pub mod modulos; // o que é opcional, e o que está ligado
 pub mod painel; // uma página para ver a base; desligada por omissão
 #[cfg(feature = "agent")]

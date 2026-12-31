@@ -324,6 +324,15 @@ pub struct AccessCredential {
 
 /// O banco que está na raiz de `data_dir`: o único até à versão 4.
 pub const BANCO_PRINCIPAL: &str = "principal";
+
+/// Ver [`HeraclitusConfig::log_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
 /// Numa credencial, quer dizer todos os bancos.
 pub const TODOS_OS_BANCOS: &str = "*";
 
@@ -688,6 +697,9 @@ pub struct HeraclitusConfig {
     /// Com `false`, o endpoint responde 403 e devolve o comando gRPC
     /// equivalente, que passa pelo RBAC. Ligue-se so onde isso for aceitavel.
     pub rest_allow_erasure: bool,
+    /// Como se escreve o log do servidor: uma linha por acontecimento, para ler ou em
+    /// JSON, para o Loki, o Elasticsearch e afins.
+    pub log_format: LogFormat,
     /// Serve o painel em `http://<rest_addr>/painel`: a situação da base, o
     /// histórico de um documento e as provas, numa página. Só lê.
     pub panel: bool,
@@ -1028,6 +1040,7 @@ impl Default for HeraclitusConfig {
             rest_basic_auth: None,
             rest_cors_origins: Vec::new(),
             rest_allow_erasure: false,
+            log_format: LogFormat::Text,
             panel: false,
             checkpoint_interval_secs: 300,
             audit_queries: false,
@@ -1494,6 +1507,18 @@ impl HeraclitusConfig {
             &mut self.rest_allow_erasure,
         )?;
         env_bool("HERACLITUS_PANEL", &mut self.panel)?;
+        if let Ok(v) = std::env::var("HERACLITUS_LOG_FORMAT") {
+            self.log_format = match v.trim() {
+                "" => self.log_format,
+                "text" => LogFormat::Text,
+                "json" => LogFormat::Json,
+                _ => {
+                    return Err(HeraclitusError::Config(format!(
+                        "HERACLITUS_LOG_FORMAT deve ser text ou json; recebido {v:?}"
+                    )))
+                }
+            };
+        }
         env_num("HERACLITUS_SEGMENT_MAX_BYTES", &mut self.segment_max_bytes)?;
         env_num(
             "HERACLITUS_CHECKPOINT_INTERVAL",
