@@ -17,15 +17,22 @@ data_dir/bancos/<nome>/    cada um dos outros, com a mesma disposição
 
 * **Quem tem uma base da 3 ou da 4 não muda nada**: ela é o banco principal.
 * **Escolher o banco**: `heraclitus-database: <nome>` nos metadados gRPC,
-  `X-Heraclitus-Database` no HTTP, `--banco` na linha de comando, `database` nos
+  `X-Heraclitus-Database` no HTTP, `--database` na linha de comando, `database` nos
   clientes. Sem isso é o principal, ou o único banco da credencial, se ela só tiver
-  um.
+  um. Pedir um banco em que a credencial não entra dá a mesma resposta, exista ele ou
+  não.
 * **Quem entra onde**: a credencial diz os bancos (`databases`). Uma credencial
-  antiga, sem esse campo, continua a ver só o principal. `"*"` é para quem
-  administra o servidor.
+  antiga, sem esse campo, continua a ver só o principal. `"*"` com o papel `admin` é
+  quem administra o servidor: só essa cria e suspende bancos. Quem é `admin` de um
+  banco gere os utilizadores que só entram nele.
 * **Criar, suspender e reactivar** faz-se com o servidor ligado. A lista de bancos e
   a de utilizadores são registos do banco principal: ficam no histórico, com quem
   mandou, e num cluster chegam a todos os nós pelo mesmo consenso.
+* **Bloquear um utilizador** vale no pedido seguinte, e fecha as subscrições que ele
+  tenha abertas. O token só existe na resposta a quem o criou; o registo guarda o
+  hash. A última credencial que administra o servidor não se bloqueia.
+* **A cópia de segurança** de um servidor leva todos os bancos, cada um na sua pasta e
+  com as suas chaves à parte; a de um só restaura-se sozinha.
 * **Apagar um banco** não existe. Suspende-se; quem quiser os ficheiros fora do
   disco tira-os à mão, depois de o suspender. Uma função que apaga provas de uma
   vez não é uma função deste programa.
@@ -49,9 +56,10 @@ tem de dar a mesma, senão a troca é recusada. A geração antiga é apagada do
 
 * **Quem manda é uma regra do banco**: tipo de registo ou atributo, e dias. Sem
   regras nada sai. O que uma regra não cobre fica.
-* **O que nunca sai**: o que está sob suspensão legal, o rasto da auditoria, os
-  registos que descrevem bancos, utilizadores e retenção, e o que ainda está no
-  segmento aberto. Um lote tudo-ou-nada sai inteiro ou não sai.
+* **O que nunca sai**: o que está sob suspensão legal, o que uma obrigação activa
+  manda guardar, o rasto da auditoria, os registos que descrevem bancos, utilizadores e
+  retenção, e o que ainda está no segmento aberto. Um lote tudo-ou-nada só o é ao
+  gravar: a retenção vê cada registo por si.
 * **Cada passagem é um registo**: antes de tocar no disco grava-se
   `RetentionApplied`, com a regra, o intervalo, quantos registos e o hash da lista
   deles. Num cluster é esse registo que faz cada nó descartar o mesmo.
@@ -65,3 +73,22 @@ tem de dar a mesma, senão a troca é recusada. A geração antiga é apagada do
 
 O que isto não promete: que os bytes não se recuperam do disco com ferramentas
 forenses. Para isso existe a cifra por titular com destruição da chave.
+
+## 3. Comandos
+
+```
+heraclitus database list | create <nome> | suspend <nome> | resume <nome>
+heraclitus user list
+heraclitus user create <nome> --role writer --in saude --token-to ana.token
+heraclitus user block | unblock | remove <nome>
+heraclitus user token <nome> --token-to novo.token
+heraclitus retention list | preview | run
+heraclitus retention set <nome> --days 3650 [--kind Tipo] [--only atributo=valor]
+heraclitus retention remove <nome>
+```
+
+Todos aceitam `--server`, `--token-file` (ou `HERACLITUS_TOKEN`), `--ca` e
+`--tls-name`; `retention` aceita também `--database`. Por baixo são operações do RPC
+`Admin`, com os mesmos nomes (`database-create`, `user-block`, `retention-set`), para
+quem as quiser chamar de um programa. As regras de retenção aplicam-se sozinhas de
+hora a hora (`retention_interval_secs`).

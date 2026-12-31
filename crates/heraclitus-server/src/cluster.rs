@@ -525,6 +525,139 @@ mod tests {
         panic!("nenhum líder aceitou a escrita H-VM");
     }
 
+    use crate::bancos::Bancos;
+
+    /// Três servidores, cada um com os seus bancos, tal como `serve` os põe a andar.
+    async fn servidores(transport: RaftTransport, dirs: &[tempfile::TempDir]) -> Vec<Servidor> {
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let peers: BTreeMap<u64, String> = (0..3).map(|i| (i as u64, addrs[i].clone())).collect();
+        let mut todos = Vec::new();
+        for (id, dir) in dirs.iter().enumerate() {
+            let cfg = HeraclitusConfig {
+                data_dir: dir.path().to_path_buf(),
+                replication: Some(ReplicationConfig {
+                    node_id: id as u64,
+                    raft_addr: addrs[id].clone(),
+                    peers: peers.clone(),
+                    bootstrap: id == 0,
+                    transport,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let engine = Arc::new(Engine::open(&cfg).unwrap());
+            let (handle, tasks) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+                .await
+                .unwrap();
+            engine.set_replication(handle);
+            let auth = Arc::new(crate::auth::Authenticator::from_config(&cfg).unwrap());
+            let bancos = Bancos::novos(&cfg, engine, auth, None, Some(tasks.no())).unwrap();
+            let registo = bancos.seguir_o_registo();
+            todos.push(Servidor {
+                bancos,
+                tasks,
+                registo,
+            });
+        }
+        todos
+    }
+
+    struct Servidor {
+        bancos: Arc<Bancos>,
+        tasks: ClusterTasks,
+        registo: tokio::task::JoinHandle<()>,
+    }
+
+    async fn ate(o_que: &str, mut pronto: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if pronto() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("não aconteceu: {o_que}");
+    }
+
+    fn do_banco(todos: &[Servidor], nome: &str) -> Vec<Arc<Engine>> {
+        let abertos = todos.iter().filter_map(|s| s.bancos.aberto(nome));
+        abertos.map(|b| b.engine.clone()).collect()
+    }
+
+    async fn no_lider(
+        todos: &[Servidor],
+        mandar: impl Fn(&Engine) -> Result<Lsn, HeraclitusError> + Clone + Send + 'static,
+    ) {
+        for _ in 0..80 {
+            for s in todos {
+                let (e, mandar) = (s.bancos.principal().clone(), mandar.clone());
+                let r = tokio::task::spawn_blocking(move || mandar(&e)).await;
+                if r.unwrap().is_ok() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("nenhum líder aceitou a ordem");
+    }
+
+    async fn os_bancos_replicam_cada_um_por_si(transport: RaftTransport) {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let todos = servidores(transport, &dirs).await;
+        for nome in ["saude", "obras"] {
+            no_lider(&todos, move |e| e.criar_banco("jose", nome)).await;
+            ate("o banco abrir nos três", || {
+                do_banco(&todos, nome).len() == 3
+            })
+            .await;
+        }
+        for (nome, n) in [("saude", 5u64), ("obras", 3)] {
+            let motores = do_banco(&todos, nome);
+            for i in 0..n {
+                write_via_cluster(&motores, obs(nome, &format!("{nome} {i}"))).await;
+            }
+        }
+        for (nome, n) in [("saude", 5u64), ("obras", 3)] {
+            let motores = do_banco(&todos, nome);
+            ate("todos com o mesmo", || {
+                motores.iter().all(|e| e.log.head() == n)
+            })
+            .await;
+            for e in motores {
+                for (_, ep) in e.log.scan(0, u64::MAX).unwrap() {
+                    assert_eq!(ep.agent_id, nome);
+                }
+            }
+        }
+
+        // Suspender larga o banco em todos; reactivar volta a pô-lo a aceitar escritas.
+        no_lider(&todos, |e| e.suspender_banco("jose", "saude", true)).await;
+        ate("fechar nos três", || do_banco(&todos, "saude").is_empty()).await;
+        no_lider(&todos, |e| e.suspender_banco("jose", "saude", false)).await;
+        ate("voltar nos três", || do_banco(&todos, "saude").len() == 3).await;
+        let motores = do_banco(&todos, "saude");
+        write_via_cluster(&motores, obs("saude", "depois")).await;
+        ate("a escrita chegar aos três", || {
+            motores.iter().all(|e| e.log.head() == 6)
+        })
+        .await;
+
+        for s in todos {
+            s.registo.abort();
+            s.bancos.fechar_todos().await;
+            s.tasks.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn os_bancos_replicam_cada_um_por_si_em_tcp() {
+        os_bancos_replicam_cada_um_por_si(RaftTransport::Tcp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn os_bancos_replicam_cada_um_por_si_em_grpc() {
+        os_bancos_replicam_cada_um_por_si(RaftTransport::Grpc).await;
+    }
+
     /// Follow-on do routing do H-VM pelo consenso: as escritas H-VM passam agora
     /// pelo `Engine::append` do líder e **replicam** — o `hvm_state` fica idêntico
     /// nos 3 nós (ledger soberano replicado). E os frames `hvm_isa`, excluídos dos

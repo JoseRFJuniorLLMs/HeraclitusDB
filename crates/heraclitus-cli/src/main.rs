@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use heraclitus_cli::servidor;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -77,6 +78,30 @@ enum Cmd {
         /// record from the reported LSN on is lost and its LSNs are reused.
         #[arg(long)]
         accept_loss: bool,
+    },
+    /// The isolated databases of a running server.
+    Database {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Bancos,
+    },
+    /// Who may enter a running server.
+    User {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Utilizadores,
+    },
+    /// How long a running server keeps content.
+    Retention {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        /// The database, when it is not the one of the credential.
+        #[arg(long)]
+        database: Option<String>,
+        #[command(subcommand)]
+        command: servidor::Retencao,
     },
     /// Copy, check and restore a data directory, with the server running or not.
     /// Encryption and signing keys never go in the copy: see `backup keys`.
@@ -636,6 +661,13 @@ fn main() {
                 signing_dir,
             } => heraclitus_cli::trocar_chave_de_estado(&data_dir, signing_dir.as_deref()),
         },
+        Cmd::Database { ligacao, command } => servidor::bancos(&ligacao, command),
+        Cmd::User { ligacao, command } => servidor::utilizadores(&ligacao, command),
+        Cmd::Retention {
+            ligacao,
+            database,
+            command,
+        } => servidor::retencao(&ligacao, database.as_deref(), command),
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,

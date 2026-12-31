@@ -3,6 +3,7 @@ pub mod agent;
 pub mod backup;
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod servidor;
 pub mod top;
 
 use heraclitus_core::runtime::DatabaseManifest;
@@ -84,7 +85,8 @@ pub fn init_credentials(
         {
             "principal": "admin",
             "token_blake3": blake3::hash(admin.as_bytes()).to_hex().to_string(),
-            "roles": ["admin", "auditor"]
+            "roles": ["admin", "auditor"],
+            "databases": ["*"]
         }
     ]);
     let credentials_path = output.join("credentials.json");
@@ -415,7 +417,17 @@ pub fn verify_target_with_level(
                     .into(),
             ));
         }
-        return verify(target);
+        let mut texto = verify(target)?;
+        // Os outros bancos do servidor, se isto for o directório de dados dele.
+        if let Ok(bancos) = std::fs::read_dir(target.join("bancos")) {
+            let mut bancos: Vec<_> = bancos.filter_map(|b| Some(b.ok()?.path())).collect();
+            bancos.sort();
+            for b in bancos.iter().filter(|b| b.join("log").is_dir()) {
+                let nome = b.file_name().unwrap_or_default().to_string_lossy();
+                texto += &format!("\n\nbanco '{nome}'\n{}", verify(b)?);
+            }
+        }
+        return Ok(texto);
     }
     if target.is_file() {
         return verify_v6(target, logical);

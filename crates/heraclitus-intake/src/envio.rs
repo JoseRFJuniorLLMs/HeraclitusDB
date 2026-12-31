@@ -95,6 +95,9 @@ pub struct Base {
     /// O nome no certificado, se não for o do endereço.
     #[arg(long)]
     pub tls_name: Option<String>,
+    /// O banco, se não for o da credencial.
+    #[arg(long)]
+    pub database: Option<String>,
     /// Ficheiro com um segredo de 32 ou mais caracteres. O `agent_id` passa a ser um
     /// pseudónimo feito com ele. É a etiqueta da chave de cada titular e fica legível
     /// no disco: sem isto, nunca ponha lá um CPF. Guarde o segredo com as chaves.
@@ -146,13 +149,17 @@ impl Base {
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
         let ca = self.ca.as_ref().map(ler).transpose()?;
-        Client::open(
+        let c = Client::open(
             &self.server,
             ca.map(String::into_bytes),
             self.tls_name.as_deref(),
             token.as_deref(),
         )
-        .await
+        .await?;
+        match &self.database {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
     }
 }
 
