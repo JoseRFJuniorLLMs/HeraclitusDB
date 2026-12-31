@@ -694,6 +694,7 @@ async fn serve_inner(
     let ritmo = (config.scrub_interval_secs > 0).then(|| vigia::Ritmo {
         intervalo: std::time::Duration::from_secs(config.scrub_interval_secs),
         por_segundo: config.scrub_records_per_sec,
+        reparar: config.scrub_repair,
     });
     let ronda = vigia::lancar(&engine, ritmo);
     if ritmo.is_some() && ronda.is_some() {

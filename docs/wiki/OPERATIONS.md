@@ -33,7 +33,7 @@ O `/metrics` serve o Prometheus. Três valores merecem alerta:
 
 | métrica | alerta |
 |---|---|
-| `heraclitus_scrub_failures` | acima de zero: o disco devolveu um byte diferente do que foi gravado |
+| `heraclitus_scrub_failures` | acima de zero: o disco devolveu um byte diferente do que foi gravado. `heraclitus_scrub_repairs_total` diz quantos segmentos o vigia [refez](../md/REPARO.md) |
 | `heraclitus_scrub_last_pass_timestamp_seconds` | parado há mais de dois intervalos: o vigia não termina a volta |
 | `heraclitus_requests_limited_total` | a crescer: algum cliente passa do limite |
 

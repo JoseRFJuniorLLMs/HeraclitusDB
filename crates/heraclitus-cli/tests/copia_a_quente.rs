@@ -320,3 +320,51 @@ fn a_copia_tem_de_conter_o_estado_que_alguem_guardou() {
     assert!(t.contains("os 5 registos dele são estes"), "{t}");
     assert!(r("r2", "depois").unwrap_err().contains("é anterior a ele"));
 }
+
+/// Um segmento que o disco estragou volta a partir de uma cópia de segurança, mesmo com
+/// a cifra ligada e a cópia feita antes de se gravar mais.
+#[test]
+fn reparar_com_uma_copia_de_seguranca() {
+    let base = tempfile::tempdir().unwrap();
+    let (dados, destino) = (base.path().join("dados"), base.path().join("copias"));
+    let ks = KeyStore::open(dados.join("keys")).unwrap();
+    let abrir = || {
+        V6Log::open_with_keystore(
+            dados.join("log"),
+            16 << 10,
+            FsyncPolicy::Always,
+            Some(ks.clone()),
+        )
+    };
+    let log = abrir().unwrap();
+    for i in 0..200 {
+        log.append(ev("a", i)).unwrap();
+    }
+    log.pack_pending(PackingProfile::Balanced).unwrap();
+    criar(&dados, &destino, false).unwrap();
+    for i in 200..260 {
+        log.append(ev("a", i)).unwrap();
+    }
+    let certo = log.registos_brutos(0, 260).unwrap();
+    let segmento = log.manifest().segments_v2[1].clone();
+    drop(log);
+    for g in &segmento.generations {
+        let f = dados.join("log").join(&g.location);
+        let mut b = std::fs::read(&f).unwrap();
+        let fim = b.len() - 1;
+        b[fim] ^= 1;
+        b[fim / 2] ^= 1;
+        std::fs::write(&f, b).unwrap();
+    }
+    assert!(abrir().is_err());
+    let e = heraclitus_cli::reparar(&dados, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("POR REPARAR"), "{e}");
+    let copia = copias(&destino);
+    let r = heraclitus_cli::reparar(&dados, &copia).unwrap();
+    assert!(r.contains("reparado"), "{r}");
+    let r = heraclitus_cli::reparar(&dados, &copia).unwrap();
+    assert!(r.contains("nenhum"), "{r}");
+    assert_eq!(abrir().unwrap().registos_brutos(0, 260).unwrap(), certo);
+}

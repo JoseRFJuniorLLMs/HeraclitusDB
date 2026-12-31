@@ -79,6 +79,15 @@ enum Cmd {
         #[arg(long)]
         accept_loss: bool,
     },
+    /// Rebuild damaged segments of a stopped database from another copy of the same
+    /// history. A rebuilt segment is only accepted if it is exactly what was written.
+    Repair {
+        data_dir: PathBuf,
+        /// A backup, or the data directory of another server of the cluster. Can be
+        /// repeated. Without it, only what needs no other copy is repaired.
+        #[arg(long)]
+        from: Vec<PathBuf>,
+    },
     /// Copy, check and restore a data directory, with the server running or not.
     /// Encryption and signing keys never go in the copy: see `backup keys`.
     Backup {
@@ -679,6 +688,9 @@ fn main() {
                 })
             }
         },
+        Cmd::Repair { data_dir, from } => {
+            heraclitus_cli::reparar(&data_dir, &from).map_err(|e| e.to_string())
+        }
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,
