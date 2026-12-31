@@ -7,7 +7,7 @@
 <p align="center"><strong>O banco de dados que guarda o que aconteceu, e prova.</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-4.0.0-1351B4" alt="versão 4.0.0" />
+  <img src="https://img.shields.io/badge/vers%C3%A3o-6.0.0-1351B4" alt="versão 6.0.0" />
   <img src="https://img.shields.io/badge/n%C3%BAcleo-Rust-071D41" alt="Rust" />
   <img src="https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--only-168821" alt="GPL-2.0-only" />
   <img src="https://img.shields.io/badge/provas-RFC%209162%20%2B%20Ed25519-0C326F" alt="RFC 9162 e Ed25519" />
@@ -88,7 +88,7 @@ As opções vão no fim do comando. No Linux, depois de `sudo sh -s --`; no Wind
 |---|---|---|
 | `--painel` | `-Painel` | liga o [painel](#o-painel) |
 | `--completa` | `-Completa` | a edição com os [módulos opcionais](#edição-completa) |
-| `--versao v4.0.0` | `-Versao v4.0.0` | uma versão específica |
+| `--versao v6.0.0` | `-Versao v6.0.0` | uma versão específica |
 | `--arquivo pacote.tar.gz` | `-Arquivo pacote.zip` | instala sem internet, de um pacote já baixado |
 | `--pasta DIR` | | instala tudo em uma pasta, sem root e sem serviço |
 | `--remover` | `-Remover` | tira os programas; os dados ficam |
@@ -804,7 +804,7 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 | [Glossário](docs/md/GLOSSARIO.md) | os termos técnicos, explicados para quem não é da área |
 | [Especificações](docs/md/SPEC-new/STATUS.md) | o estado de cada uma |
 | [O que falta para produção regulada](docs/BLOQUEIOS-PRODUCAO.md) | e de quem depende |
-| [Notas da versão 4.0.0](docs/md/RELEASE_NOTES_v4.0.0.md) | |
+| [Notas da versão 6.0.0](docs/md/RELEASE_NOTES_v6.0.0.md) | |
 
 ## Segurança
 

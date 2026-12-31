@@ -1,5 +1,5 @@
 ﻿# Monta o .zip de uma release a partir de programas já compilados.
-#   montar-pacote.ps1 -Programas target\release -Versao 4.0.0 -Saida dist [-Completa]
+#   montar-pacote.ps1 -Programas target\release -Versao 6.0.0 -Saida dist [-Completa]
 param(
     [Parameter(Mandatory)][string]$Programas,
     [Parameter(Mandatory)][string]$Versao,

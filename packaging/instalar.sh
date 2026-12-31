@@ -9,7 +9,7 @@
 #
 #   --completa          a edição com os módulos opcionais (desligados até a configuração os ligar)
 #   --painel            liga o painel em http://127.0.0.1:7475/painel
-#   --versao v4.0.0     em vez da mais recente
+#   --versao v6.0.0     em vez da mais recente
 #   --arquivo ARQ       usa um .tar.gz já baixado, sem rede (o .sha256 ao lado é conferido)
 #   --pasta DIR         instala tudo numa pasta, sem root e sem serviço
 #   --remover           tira o serviço e os programas; os dados e as credenciais ficam

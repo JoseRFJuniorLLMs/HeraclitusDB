@@ -6,7 +6,7 @@ Num PowerShell aberto como Administrador:
 irm https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.ps1 -OutFile "$env:TEMP\instalar.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\instalar.ps1"
 ```
 
-As opções escrevem-se no fim: `-Painel`, `-Completa`, `-Versao v4.0.0`,
+As opções escrevem-se no fim: `-Painel`, `-Completa`, `-Versao v6.0.0`,
 `-Arquivo pacote.zip`, `-Remover`. `Get-Help .\instalar.ps1 -Full` explica cada uma.
 
 O que fica, e onde:
