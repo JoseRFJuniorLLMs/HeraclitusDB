@@ -1,0 +1,25 @@
+[package]
+name = "heraclitus-author"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A chave de quem envia registos ao HeraclitusDB: criar, inscrever, trocar, cancelar e assinar"
+
+[dependencies]
+heraclitus-client = { workspace = true }
+heraclitus-core = { workspace = true }
+heraclitus-crypto = { workspace = true }
+heraclitus-proto = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+heraclitus-log = { workspace = true }
+heraclitus-proof = { workspace = true }
+heraclitus-server = { path = "../heraclitus-server" }
+blake3 = { workspace = true }
+tempfile = { workspace = true }

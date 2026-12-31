@@ -3382,6 +3382,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-author"
+version = "4.0.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-crypto",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-proto",
+ "heraclitus-server",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "heraclitus-btree"
 version = "4.0.0"
 dependencies = [
@@ -3892,6 +3911,7 @@ dependencies = [
  "heraclitus-manifold",
  "heraclitus-memtable",
  "heraclitus-platform",
+ "heraclitus-proof",
  "heraclitus-proto",
  "heraclitus-query",
  "heraclitus-raft",

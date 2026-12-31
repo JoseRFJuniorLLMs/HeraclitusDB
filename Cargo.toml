@@ -29,6 +29,7 @@ members = [
     "crates/heraclitus-intake",
     "crates/heraclitus-http",
     "crates/heraclitus-witness",
+    "crates/heraclitus-author",
     "crates/heraclitus-hsm",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
@@ -88,6 +89,7 @@ heraclitus-tier = { path = "crates/heraclitus-tier" }
 heraclitus-query = { path = "crates/heraclitus-query" }
 heraclitus-proto = { path = "crates/heraclitus-proto" }
 heraclitus-client = { path = "crates/heraclitus-client" }
+heraclitus-author = { path = "crates/heraclitus-author" }
 heraclitus-http = { path = "crates/heraclitus-http" }
 heraclitus-hsm = { path = "crates/heraclitus-hsm" }
 heraclitus-analytics = { path = "crates/heraclitus-analytics" }
