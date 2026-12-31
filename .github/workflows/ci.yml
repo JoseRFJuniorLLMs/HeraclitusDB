@@ -57,6 +57,8 @@ jobs:
         run: >-
           cargo clippy --workspace --all-targets --all-features --locked --
           -D warnings -D clippy::debug_assert_with_mut_call
+      - name: HSM em programa, para os testes do heraclitus-hsm
+        run: sudo apt-get update && sudo apt-get install -y softhsm2 opensc
       - name: tests — workspace e todas as features
         run: cargo test --workspace --all-features --locked
       # A edição que se distribui por omissão não tem features nenhumas. Com

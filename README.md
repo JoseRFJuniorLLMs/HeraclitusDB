@@ -376,7 +376,7 @@ Os passos completos estão em [Testemunhas](docs/md/TESTEMUNHAS.md).
 
 ### Assinatura de quem envia
 
-Por padrão, quem gravou fica escrito, mas é o servidor que o diz. Com `[authorship]` na configuração,
+Por padrão, quem gravou fica escrito, mas é o servidor que o diz. Com `[authors]` na configuração,
 cada pessoa ou sistema assina o que envia com uma chave que só ele tem, e o servidor confere antes de
 gravar. O `heraclitus-verify` mostra quem assinou e recusa uma assinatura que não confira.
 
@@ -767,6 +767,9 @@ cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof
 cargo build --release -p heraclitus-server --features full      # a edição completa
 cargo test --workspace --all-features
 ```
+
+Com todas as features, os testes do HSM precisam dos pacotes `softhsm2` e `opensc`. Os do PostgreSQL só
+rodam se ele estiver instalado.
 
 A CI roda, a cada mudança, os testes nas duas edições e nos dois modos de compilação, o Clippy sem
 avisos, testes de queda no meio de uma gravação, a instalação de verdade em Linux e em Windows, a

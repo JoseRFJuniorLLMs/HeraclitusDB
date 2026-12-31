@@ -130,6 +130,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
 
+      - name: Software HSM for the heraclitus-hsm tests
+        run: sudo apt-get update && sudo apt-get install -y softhsm2 opensc
+
       - name: The named regression test must pass
         if: inputs.regression_test != ''
         run: cargo test --workspace --all-features --locked -- --exact --nocapture "${{ inputs.regression_test }}"
