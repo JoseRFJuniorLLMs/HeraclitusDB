@@ -5,7 +5,7 @@ HeraclitusDB, com o detalhe que chega para escrever um conferidor noutra linguag
 sem ler o código do banco. O `heraclitus-verify` foi escrito assim: não partilha uma
 linha com o servidor.
 
-Em `crates/heraclitus-proof/vetores` há provas boas e 28 estragadas, com o resultado
+Em `crates/heraclitus-proof/vetores` há provas boas e 34 estragadas, com o resultado
 que cada uma tem de dar.
 
 ## O que fica provado
@@ -22,7 +22,8 @@ Não fica provado:
 - a data. A hora é a do relógio do servidor; quem precisa dela de outra fonte usa o
   carimbo do tempo;
 - que todos veem o mesmo histórico. Um servidor desonesto pode mostrar um a cada um,
-  até dois auditores compararem os seus estados (`heraclitus-auditor compare`);
+  até dois auditores compararem os seus estados (`heraclitus-auditor compare`). Com
+  testemunhas (secção 6) deixa de o conseguir sozinho;
 - que nada foi omitido **antes** do primeiro estado que alguém guardou.
 
 ## 1. O registo canónico
@@ -199,6 +200,54 @@ nova precisa dela, e chega lá por um estado.
 
 Se a chave antiga foi roubada, uma troca assinada por ela não vale nada: a chave nova
 tem de chegar aos auditores por outro canal.
+
+## 6. As testemunhas
+
+Uma testemunha é outra instituição que confere que o histórico só cresceu, e junta a sua
+assinatura ao estado. Ficam por baixo da assinatura da base, na mesma nota:
+
+```text
+heraclitusdb/9b20357324a2402410dcd2b847e7be1d
+3
+<raiz, em base64>
+base-lsn 0
+time 2026-12-31T07:12:12.053Z
+
+— heraclitusdb/9b20357324a2402410dcd2b847e7be1d <base64>
+— orgao-a.exemplo/testemunha <base64>
+```
+
+É uma cossinatura Ed25519 de [`tlog-cosignature`](https://c2sp.org/tlog-cosignature). O
+base64 são 4 bytes de identificação da chave, 8 bytes com a hora em segundos desde 1970
+(big-endian) e 64 da assinatura. O que se assina é
+
+```text
+cosignature/v1
+time <a mesma hora, em decimal>
+<o texto do estado, até ao último \n antes da linha vazia>
+```
+
+A chave pública escreve-se como a de uma base, com `0x04` em vez de `0x01` nos dois
+sítios. Uma não serve no lugar da outra.
+
+Quem confere traz as chaves das testemunhas em que confia e quantas bastam. Para cada
+chave procura a linha com o mesmo nome e a mesma identificação; se lá está e a assinatura
+não confere, a prova não presta. O texto assinado não diz o nome da testemunha: duas
+chaves iguais com nomes diferentes contam como uma.
+
+Com testemunhas que bastem fica também provado que **elas viram este estado, à hora que
+dizem, e que ele continua todos os que já tinham visto desta base**. Se as testemunhas não
+estiverem todas combinadas com o servidor, ninguém mais recebeu outro histórico com as
+assinaturas delas.
+
+Um pacote normal prova-se contra o estado de agora, que as testemunhas ainda não viram.
+Pedido com `"witnessed": true` em `POST /v1/prove`, em `GET /v1/state?witnessed=true` ou
+por gRPC, prova-se contra o último que elas assinaram. O formato é o mesmo, e um conferidor
+que não saiba de testemunhas lê-o como leu sempre.
+
+O protocolo entre a base e a testemunha é o
+[`tlog-witness`](https://c2sp.org/tlog-witness), com um acrescento: `POST
+heraclitusdb/add-rotation`, com a nota de uma troca de chave da secção 5.
 
 ## Versões
 

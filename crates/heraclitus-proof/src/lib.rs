@@ -9,7 +9,7 @@ pub mod nota;
 pub mod prova;
 pub mod registo;
 
-pub use nota::{ChavePublica, Estado};
+pub use nota::{ChaveDeTestemunha, ChavePublica, Estado, Testemunhas, Testemunho};
 pub use prova::{avancar, conferir, Conferido, Confiado, Consistencia, Conteudo, Evidencia};
 
 /// Porque é que algo não foi aceite.

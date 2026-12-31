@@ -1,7 +1,11 @@
 //! `heraclitus-verify`: confere um pacote de evidência sem a base e sem rede.
 
+use heraclitus_proof::nota::ler_testemunhas;
+use heraclitus_proof::prova::Evidencia;
 use heraclitus_proof::registo::{data_do_hlc, data_ms, ulid, Registo};
-use heraclitus_proof::{avancar, conferir, ChavePublica, Conteudo, Erro, Estado};
+use heraclitus_proof::{
+    avancar, conferir, ChavePublica, Conteudo, Erro, Estado, Testemunhas, Testemunho,
+};
 use std::process::ExitCode;
 
 const USO: &str = "\
@@ -16,6 +20,10 @@ USO
 OPÇÕES
   --key <chave>   A chave pública da base, ou @ficheiro com ela. Obtenha-a por um
                   canal que não seja o próprio servidor.
+  --witness <chave>
+                  Exige que esta testemunha tenha assinado o estado. Pode repetir-se,
+                  ou ser @ficheiro com uma por linha.
+  --need <n>      Quantas das testemunhas bastam. Sem isto, todas.
   --json          Resultado em JSON.
 
 CÓDIGO DE SAÍDA
@@ -46,10 +54,27 @@ fn ler(caminho: &str) -> Result<String, Erro> {
 fn correr() -> Result<String, Erro> {
     let uso = || Erro::Formato(format!("argumentos inválidos\n\n{USO}"));
     let (mut livres, mut chave, mut json) = (Vec::new(), None, false);
+    let (mut testemunhas, mut minimo) = (Vec::new(), None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--key" => chave = Some(args.next().ok_or_else(uso)?),
+            "--witness" => {
+                let a = args.next().ok_or_else(uso)?;
+                let texto = match a.strip_prefix('@') {
+                    Some(f) => ler(f)?,
+                    None => a,
+                };
+                let lista = ler_testemunhas(&texto)?;
+                if lista.is_empty() {
+                    return Err(Erro::Formato("a lista de testemunhas está vazia".into()));
+                }
+                testemunhas.extend(lista.into_iter().map(|(_, k)| k));
+            }
+            "--need" => {
+                let n = args.next().and_then(|n| n.parse().ok());
+                minimo = Some(n.ok_or_else(uso)?);
+            }
             "--json" => json = true,
             "-h" | "--help" => return Ok(USO.into()),
             "-V" | "--version" => {
@@ -67,6 +92,16 @@ fn correr() -> Result<String, Erro> {
         Some(f) => ler(f)?,
         None => chave,
     })?;
+    if testemunhas.is_empty() && minimo.is_some() {
+        return Err(uso());
+    }
+    let exigidas = (!testemunhas.is_empty())
+        .then(|| Testemunhas::novas(testemunhas, minimo))
+        .transpose()?;
+    let quem_viu = |nota: &str| match &exigidas {
+        Some(t) => t.conferir(nota),
+        None => Ok(Vec::new()),
+    };
     match livres.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["continues", antigo, novo] => {
             let nota = ler(antigo)?;
@@ -76,23 +111,35 @@ fn correr() -> Result<String, Erro> {
                 nota,
             };
             let agora = avancar(&chave, Some(&anterior), &ler(novo)?)?;
+            let viram = quem_viu(&agora.nota)?;
             Ok(if json {
                 serde_json::json!({
                     "ok": true,
                     "from_size": anterior.estado.tamanho,
                     "size": agora.estado.tamanho,
                     "key": agora.chave.texto(),
+                    "witnesses": em_json_testemunhos(&viram),
                 })
                 .to_string()
             } else {
                 format!(
-                    "CONFERE\nOs {} registos do estado antigo continuam iguais; agora são {}.",
-                    anterior.estado.tamanho, agora.estado.tamanho
+                    "CONFERE\nOs {} registos do estado antigo continuam iguais; agora são {}.\n{}",
+                    anterior.estado.tamanho,
+                    agora.estado.tamanho,
+                    em_texto_testemunhos(&viram)
                 )
+                .trim_end()
+                .into()
             })
         }
         [pacote] => {
-            let (estado, registos) = conferir(&ler(pacote)?, &chave)?;
+            let pacote = ler(pacote)?;
+            let (estado, registos) = conferir(&pacote, &chave)?;
+            // Já se leu uma vez: aqui só pode correr bem.
+            let nota = serde_json::from_str::<Evidencia>(&pacote)
+                .map_err(|e| Erro::Formato(e.to_string()))?
+                .state;
+            let viram = quem_viu(&nota)?;
             if json {
                 let r: Vec<_> = registos
                     .iter()
@@ -115,6 +162,7 @@ fn correr() -> Result<String, Erro> {
                     "database": estado.origem,
                     "size": estado.tamanho,
                     "signed_at": estado.hora,
+                    "witnesses": em_json_testemunhos(&viram),
                     "records": r,
                 })
                 .to_string());
@@ -123,6 +171,7 @@ fn correr() -> Result<String, Erro> {
                 "CONFERE\nBase {}\nEstado assinado em {} com {} registos\n",
                 estado.origem, estado.hora, estado.tamanho
             );
+            s.push_str(&em_texto_testemunhos(&viram));
             for c in &registos {
                 s.push_str(&format!(
                     "\nRegisto {} ({})\n  gravado em   {}\n",
@@ -141,6 +190,27 @@ fn correr() -> Result<String, Erro> {
         }
         _ => Err(uso()),
     }
+}
+
+fn em_texto_testemunhos(v: &[Testemunho]) -> String {
+    v.iter()
+        .map(|t| {
+            format!(
+                "Visto por {} em {}\n",
+                t.nome,
+                data_ms(t.hora.saturating_mul(1000))
+            )
+        })
+        .collect()
+}
+
+fn em_json_testemunhos(v: &[Testemunho]) -> serde_json::Value {
+    v.iter()
+        .map(|t| {
+            let hora = data_ms(t.hora.saturating_mul(1000));
+            serde_json::json!({"name": t.nome, "seen_at": hora})
+        })
+        .collect()
 }
 
 /// Um registo vem de fora: nada nele pode mexer no terminal de quem confere.

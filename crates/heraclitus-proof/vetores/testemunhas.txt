@@ -1,0 +1,3 @@
+# Uma testemunha por linha. O endereço, se vier antes da chave, só serve para recolher.
+https://testemunha.orgao-a.exemplo orgao-a.exemplo/testemunha+7aa56797+BC1y92aJgJ5nTyXfDGTXMAcJr3G9c0WRXWg69B9LaBpz
+orgao-b.exemplo/testemunha+9fe33312+BI8k8kMkAGLPUMDZySUoF9SqniJ/hQemec6dRENYDt/g
