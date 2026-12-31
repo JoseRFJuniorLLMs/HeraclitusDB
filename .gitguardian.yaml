@@ -1,0 +1,11 @@
+# Configuracao do ggshield (GitGuardian CLI).
+#
+# config.toml.example contem apenas valores de exemplo comentados, sem
+# nenhuma credencial real. O GitGuardian sinalizou um valor de exemplo
+# antigo de auth_token nesse arquivo como segredo generico (PR #48);
+# o valor ja foi trocado por um marcador. Ignorar este arquivo de
+# exemplo evita repetir o falso positivo em scans locais/CI.
+version: 2
+secret:
+  ignored_paths:
+    - 'config.toml.example'
