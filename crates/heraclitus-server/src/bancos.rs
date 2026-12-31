@@ -173,9 +173,11 @@ impl Bancos {
             Some(autenticador.clone()),
             Arc::downgrade(self),
         );
-        let rotas = rotas.merge(painel::documentacao());
+        // Por esta ordem: de duas, o axum fica com a resposta às rotas que não existem da
+        // segunda, e só a de `rotas` confere a credencial.
+        let rotas = painel::documentacao().merge(rotas);
         let rotas = if config.panel {
-            rotas.merge(painel::rotas(config.fuso()?.0))
+            painel::rotas(config.fuso()?.0).merge(rotas)
         } else {
             rotas
         };

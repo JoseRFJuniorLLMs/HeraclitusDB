@@ -246,6 +246,8 @@ async fn a_documentacao_diz_a_verdade() {
     let (c, api) = como("").cru("GET /openapi.json", "", "").await;
     assert_eq!(c, 200);
     assert_eq!(como("").cru("GET /docs", "", "").await.0, 200);
+    // Uma rota que não existe não diz isso a quem não tem credencial.
+    assert_eq!(como("").cru("GET /nada", "", "").await.0, 401);
     let um = |r: &Value| {
         let nome = r["$ref"].as_str().and_then(|r| r.strip_prefix("#/"));
         nome.map_or(r.clone(), |n| {
