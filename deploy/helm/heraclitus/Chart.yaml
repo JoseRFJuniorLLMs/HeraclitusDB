@@ -10,7 +10,7 @@ type: application
 # coisas distintas de propósito — uma correcção ao chart não deve fingir que há
 # um binário novo.
 version: 0.2.0
-appVersion: "4.0.0"
+appVersion: "5.0.0"
 
 keywords:
   - database

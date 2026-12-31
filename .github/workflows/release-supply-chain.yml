@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Version recorded in the release dossier (4.0.0 or v4.0.0)
+        description: Version recorded in the release dossier (5.0.0 or v5.0.0)
         required: true
         type: string
       publish_release:
@@ -153,8 +153,10 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/rc-crash-run/logs/
 
+  # A versão 5 é testada e entregue só em Linux: este trabalho está desligado, e a
+  # publicação não espera por ele.
   windows:
-    if: github.event_name != 'release' || !github.event.release.prerelease
+    if: false
     runs-on: windows-latest
     timeout-minutes: 120
     strategy:
@@ -192,7 +194,7 @@ jobs:
 
   # Nada se publica se uma edição ou um sistema falhar.
   publicar:
-    needs: [linux, windows]
+    needs: linux
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -213,7 +215,7 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/recebido"
           mkdir -p "$RUNNER_TEMP/dist"
           find "$RUNNER_TEMP/recebido" -type f -exec mv -n -t "$RUNNER_TEMP/dist" {} +
-          cp packaging/instalar.sh windows/instalar.ps1 "$RUNNER_TEMP/dist/"
+          cp packaging/instalar.sh "$RUNNER_TEMP/dist/"
           cd "$RUNNER_TEMP/dist"
           rm -f SHA256SUMS
           for f in *.sha256; do sha256sum --check "$f"; done

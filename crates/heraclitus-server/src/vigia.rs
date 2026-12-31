@@ -22,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PEDACO: usize = 10_000;
 /// Quantas falhas diferentes se gravam na base por arranque.
 const MAX_GRAVADAS: usize = 100;
+/// De quanto em quanto tempo se vê se a árvore de histórico está por refazer.
+const OLHAR_PELA_ARVORE: Duration = Duration::from_secs(60);
 
 /// O que o vigia viu desde o arranque.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -116,8 +118,8 @@ impl Vigia {
     }
 }
 
-/// Lança o fio do vigia. Com `ritmo` vazio só acaba de construir a árvore de uma
-/// base que ainda não a tinha.
+/// Lança o fio do vigia. Com `ritmo` vazio só trata da árvore: acaba de a construir
+/// numa base que ainda não a tinha, e refá-la se o disco a estragar.
 pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
     if engine.log.format() != StorageFormat::V6 {
         return None;
@@ -132,13 +134,26 @@ pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
             if !construir_arvore(&log, &ordem) {
                 return;
             }
-            let Some(ritmo) = ritmo else { return };
             loop {
                 let inicio = Instant::now();
-                if !passagem(&engine, &log, ritmo, &ordem)
-                    || !esperar(&ordem, ritmo.intervalo.saturating_sub(inicio.elapsed()))
-                {
+                if ritmo.is_some_and(|r| !passagem(&engine, &log, r, &ordem)) {
                     return;
+                }
+                // Entre passagens, olha pela árvore: quem pediu uma prova a uma base
+                // grande com a árvore estragada está à espera de que se refaça.
+                loop {
+                    if log.arvore_por_reparar() {
+                        reparar(&log);
+                    }
+                    let falta = ritmo.map_or(OLHAR_PELA_ARVORE, |r| {
+                        r.intervalo.saturating_sub(inicio.elapsed())
+                    });
+                    if !esperar(&ordem, falta.min(OLHAR_PELA_ARVORE)) {
+                        return;
+                    }
+                    if ritmo.is_some_and(|r| inicio.elapsed() >= r.intervalo) {
+                        break;
+                    }
                 }
             }
         })
@@ -153,6 +168,12 @@ pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
 /// `false`: mandaram parar.
 fn esperar(ordem: &Receiver<()>, quanto: Duration) -> bool {
     ordem.recv_timeout(quanto) == Err(RecvTimeoutError::Timeout)
+}
+
+fn reparar(log: &V6Log) {
+    if let Err(e) = log.reparar_a_arvore() {
+        tracing::error!(error = %e, "a árvore de histórico não se pôde refazer do log");
+    }
 }
 
 fn construir_arvore(log: &V6Log, ordem: &Receiver<()>) -> bool {
@@ -254,6 +275,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
             fim,
             "os registos estão certos, mas o ficheiro da árvore de histórico não",
         );
+        reparar(log);
     }
     vigia.mudar(|r| {
         r.passes += 1;
@@ -402,6 +424,11 @@ mod tests {
         let r = engine.vigia().resumo();
         assert_eq!(r.failures, 1);
         assert!(r.last_failure.unwrap().contains("o ficheiro da árvore"));
+        // E refaz-se do log: a volta seguinte já não acha nada, nem num arranque novo.
+        drop(engine);
+        let engine = abrir(dir.path());
+        uma_volta(&engine);
+        assert_eq!(engine.vigia().resumo().failures, 0);
     }
 
     #[test]

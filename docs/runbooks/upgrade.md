@@ -65,7 +65,7 @@ Com o instalador, atualizar é instalar outra vez. Ele confere o pacote, guarda 
 programas anteriores ao lado e não toca nos dados, na configuração nem nas credenciais:
 
 ```bash
-sudo sh instalar.sh --versao v4.0.0                                     # ESCREVE
+sudo sh instalar.sh --versao v5.0.0                                     # ESCREVE
 heraclitus-qualifier doctor --config /etc/heraclitusdb/heraclitus.toml
 ```
 
