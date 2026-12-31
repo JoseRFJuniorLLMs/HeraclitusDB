@@ -24,15 +24,22 @@ PORTAL_URL = "https://portaldatransparencia.gov.br/download-de-dados/servidores"
 PROFILE_DIR = r"D:\tmp\pw-portal-profile"
 TEMP_DIR = r"D:\tmp\dl_temp"
 
+# Pessoa inventada: não existe no portal. Diga quem procurar com --query e --sid.
+NOME_FICTICIO = "PESSOA FICTICIA DE EXEMPLO"
+ID_FICTICIO = "ID-FICTICIO"
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Extrair histórico de remuneração de servidor.")
-    parser.add_argument("--query", default="ANDERSON VIEIRA DE LIMA", help="Nome do servidor")
-    parser.add_argument("--sid", default="2865092", help="Id do servidor no portal")
+    parser.add_argument("--query", default=NOME_FICTICIO, help="Nome do servidor")
+    parser.add_argument("--sid", default=ID_FICTICIO, help="Id do servidor no portal")
     parser.add_argument("--de", default="201301", help="Mês inicial (YYYYMM)")
     parser.add_argument("--ate", default="202607", help="Mês final (YYYYMM)")
     parser.add_argument("--json-out", default="historico.json")
     parser.add_argument("--md-out", default="historico.md")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.query == NOME_FICTICIO and args.sid == ID_FICTICIO:
+        parser.error("diga quem procurar, com --query e --sid; o exemplo é uma pessoa inventada")
+    return args
 
 def carregar_existentes(json_path):
     if os.path.exists(json_path):
@@ -47,8 +54,8 @@ def salvar_dados(dados, json_path, md_path):
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(dados, f, ensure_ascii=False, indent=2)
     gerar_markdown(dados, md_path)
-    # Também salva cópia em D:\dados-governo\anderson.md
-    cópia_dados_gov = r"D:\dados-governo\anderson.md"
+    # Também salva cópia em D:\dados-governo\historico_servidor.md
+    cópia_dados_gov = r"D:\dados-governo\historico_servidor.md"
     try:
         gerar_markdown(dados, cópia_dados_gov)
     except Exception:
@@ -63,18 +70,18 @@ def gerar_markdown(dados, md_path):
     meses_ordenados = sorted(remuns.keys())
 
     linhas_md = [
-        f"# Histórico Salarial Completo: {serv.get('NOME', 'ANDERSON VIEIRA DE LIMA')}\n",
+        f"# Histórico Salarial Completo: {serv.get('NOME', 'não informado')}\n",
         "## 1. Identificação e Dados Funcionais\n",
         "| Campo | Detalhe |",
         "| :--- | :--- |",
-        f"| **Nome** | **{serv.get('NOME', 'ANDERSON VIEIRA DE LIMA')}** |",
-        f"| **CPF** | `{serv.get('CPF', '***.498.902-**')}` |",
-        f"| **Matrícula SIAPE** | `{serv.get('MATRICULA', '178****')}` |",
-        f"| **Id Servidor Portal** | `{serv.get('Id_SERVIDOR_PORTAL', '2865092')}` |",
-        f"| **Órgão** | {serv.get('ORG_LOTACAO', 'Instituto Nacional do Seguro Social')} |",
-        f"| **Cargo Mais Recente** | {serv.get('DESCRICAO_CARGO', 'TECNICO DO SEGURO SOCIAL')} |",
-        f"| **Função / Atividade** | {serv.get('ATIVIDADE', 'GERENTE DE AGENCIA')} |",
-        f"| **Lotação Mais Recente** | {serv.get('UORG_LOTACAO', 'APS B EIRUNEPE')} |",
+        f"| **Nome** | **{serv.get('NOME', 'não informado')}** |",
+        f"| **CPF** | `{serv.get('CPF', 'não informado')}` |",
+        f"| **Matrícula SIAPE** | `{serv.get('MATRICULA', 'não informado')}` |",
+        f"| **Id Servidor Portal** | `{serv.get('Id_SERVIDOR_PORTAL', 'não informado')}` |",
+        f"| **Órgão** | {serv.get('ORG_LOTACAO', 'não informado')} |",
+        f"| **Cargo Mais Recente** | {serv.get('DESCRICAO_CARGO', 'não informado')} |",
+        f"| **Função / Atividade** | {serv.get('ATIVIDADE', 'não informado')} |",
+        f"| **Lotação Mais Recente** | {serv.get('UORG_LOTACAO', 'não informado')} |",
         f"| **Total de Meses Localizados** | **{len(meses_ordenados)} meses** |",
         "\n---\n",
         "## 2. Histórico de Salários Mês a Mês (Portal da Transparência)\n",

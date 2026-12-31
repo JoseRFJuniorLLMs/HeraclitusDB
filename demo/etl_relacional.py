@@ -1,6 +1,5 @@
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
-# joseribamar.junior@inss.gov.br
 
 r"""ETL relacional generico (pai <- filhos) -> HeraclitusDB.
 

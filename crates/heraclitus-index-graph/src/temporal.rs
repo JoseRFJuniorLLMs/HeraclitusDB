@@ -1,6 +1,5 @@
 // Desenvolvedor: Jose R F Junior
 // web2ajax@gmail.com
-// joseribamar.junior@inss.gov.br
 
 //! temporal.rs — M8 (MVP): grafo derivado **temporal + probabilístico**.
 //!

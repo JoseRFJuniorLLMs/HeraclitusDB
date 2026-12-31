@@ -1,6 +1,5 @@
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
-# joseribamar.junior@inss.gov.br
 
 """Semeia VÁRIOS casos de fraude fictícios no HeraclitusDB (para a demo de grupos).
 
