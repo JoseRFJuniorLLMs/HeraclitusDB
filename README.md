@@ -399,7 +399,11 @@ heraclitus-intake postgres --server http://127.0.0.1:7474 --token-file writer.to
 ```
 
 A alteração e o aviso dela entram na mesma transação do PostgreSQL: ou os dois, ou nenhum. As
-alterações de uma transação entram juntas no HeraclitusDB.
+alterações de uma transação entram juntas no HeraclitusDB; as de mais de mil linhas entram por
+partes, em ordem. As versões de cada linha entram na ordem em que aconteceram.
+
+Se já tinha instalado a captura com uma versão de teste da 4, rode de novo o SQL de
+`postgres-sql`: ele cria um índice novo na tabela de saída e não apaga nada.
 
 ### HTTP e gRPC diretos
 

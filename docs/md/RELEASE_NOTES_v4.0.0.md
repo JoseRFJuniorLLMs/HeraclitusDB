@@ -22,7 +22,8 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - **Lote tudo ou nada**, que uma queda não deixa pela metade.
 - **Gravação com condição:** só grava se o documento não mudou desde que foi lido.
 - **Entrada por HTTP**, com fila em disco, e **a partir do PostgreSQL**, tabela por tabela
-  (`heraclitus-intake`).
+  (`heraclitus-intake`). Quem instalou a captura do PostgreSQL com uma versão de teste da 4 deve
+  rodar de novo o SQL de `heraclitus-intake postgres-sql`, que cria um índice na tabela de saída.
 
 **Consulta**
 
