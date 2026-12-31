@@ -10,7 +10,6 @@ description = "Derived adjacency and property indexes"
 heraclitus-core = { workspace = true }
 heraclitus-views = { workspace = true }
 dashmap = { workspace = true }
-roaring = { workspace = true }
 blake3 = { workspace = true }
 serde = { workspace = true }
 leiden-rs = "0.8.1"

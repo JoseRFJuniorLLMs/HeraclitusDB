@@ -21,7 +21,10 @@ use std::collections::{hash_map::RandomState, BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::num::NonZeroU32;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod segmento;
+use segmento::Segmento;
 
 /// Uma linha do diff, ao nivel do CAMPO. Ver [`AttrIndex::diff`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,10 +255,10 @@ mod regressions_g6 {
         event.attrs.insert("_agent".into(), "bia".into());
         event.attrs.insert("_kind".into(), "Forjado".into());
         idx.apply(0, &event);
-        assert_eq!(idx.lookup("_agent", "ana"), &[0]);
+        assert_eq!(&*idx.lookup("_agent", "ana"), &[0]);
         assert!(idx.lookup("_agent", "bia").is_empty());
         assert!(idx.lookup("_kind", "Forjado").is_empty());
-        assert_eq!(idx.lookup("_kind", "Observation"), &[0]);
+        assert_eq!(&*idx.lookup("_kind", "Observation"), &[0]);
         assert_eq!(idx.field_entries("_agent"), 1);
     }
 
@@ -905,10 +908,41 @@ pub enum AberturaCheckpoint {
     ErroIo(String),
 }
 
+/// Teto padrão do segmento ativo em RAM (issue #49). Ao passar dele, o
+/// snapshot residente é selado em disco e a RAM libertada. Sobrescrevível
+/// com `HERACLITUS_ATTR_RAM_MB` (0 = sem teto, comportamento antigo).
+const TETO_PADRAO_BYTES: u64 = 256 << 20;
+
+fn teto_bytes() -> u64 {
+    match std::env::var("HERACLITUS_ATTR_RAM_MB") {
+        Ok(v) => v
+            .trim()
+            .parse::<u64>()
+            .map(|mb| mb << 20)
+            .unwrap_or(TETO_PADRAO_BYTES),
+        Err(_) => TETO_PADRAO_BYTES,
+    }
+}
+
 /// Índice invertido de atributos. Persistido e reconstruível por replay.
-#[derive(Default)]
+///
+/// O estado residente é só o segmento ATIVO, com teto em bytes; segmentos
+/// selados vivem em disco (ver `segmento`) e as consultas fazem fan-out.
+/// Antes, tudo vivia em RAM (~623 B/registro) e o boot morria por OOM a
+/// reconstruir o índice inteiro (issue #49).
 pub struct AttrIndex {
     inner: ResidentSnapshot,
+    /// Segmentos selados em disco, do mais antigo ao mais recente.
+    segmentos: Vec<Segmento>,
+    /// Diretório dos segmentos/checkpoint, quando conhecido (`open`/`save`).
+    /// Sem diretório não há para onde selar: o índice fica residente.
+    dir: std::sync::Mutex<Option<PathBuf>>,
+    /// Teto de bytes do segmento ativo (0 = sem teto).
+    teto: u64,
+    /// Applies desde a última verificação de teto (a estimativa é O(chaves)).
+    desde_check: u32,
+    /// Sequência para nomes de segmento únicos dentro do mesmo watermark.
+    seq_segmento: u64,
     /// Há mutações que o último `save` (ou o checkpoint carregado) não cobre.
     ///
     /// Sem isto o arranque e o checkpoint periódico regravavam o índice
@@ -919,66 +953,79 @@ pub struct AttrIndex {
     dirty: std::sync::atomic::AtomicBool,
 }
 
+impl Default for AttrIndex {
+    fn default() -> Self {
+        Self {
+            inner: ResidentSnapshot::default(),
+            segmentos: Vec::new(),
+            dir: std::sync::Mutex::new(None),
+            teto: teto_bytes(),
+            desde_check: 0,
+            seq_segmento: 0,
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 impl AttrIndex {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Abre o índice carregando o checkpoint de `dir` (vazio se não existir).
-    pub fn open(dir: impl AsRef<Path>) -> Self {
-        Self::open_reportando(dir).0
+    /// Watermark total: o maior entre o segmento ativo e os selados.
+    fn watermark_total(&self) -> Lsn {
+        self.segmentos
+            .iter()
+            .map(|s| s.watermark)
+            .max()
+            .unwrap_or(0)
+            .max(self.inner.watermark)
     }
 
-    /// Como [`AttrIndex::open`], mas **diz o que aconteceu ao checkpoint**.
-    ///
-    /// Auditoria 2026-09-05, vaga 2 (R90).
-    pub fn open_reportando(dir: impl AsRef<Path>) -> (Self, AberturaCheckpoint) {
-        let path = dir.as_ref().join(SNAPSHOT_FILE);
-        // v7 exige replay dos formatos anteriores: estes podem conter
-        // postings de _agent/_kind forjados por atributos do cliente.
-        // CRC e descodificação continuam em streaming.
-        let chave = heraclitus_views::ckpt::chave_de(dir.as_ref());
-        let selado = heraclitus_views::ckpt::esta_selado(&path);
-        let lido = match (selado, &chave) {
-            (true, Some(chave)) => Self::abrir_selado(&path, chave),
-            (true, None) => Ok(Some(None)),
-            (false, _) => Self::abrir_corrente_em_streaming(&path),
+    /// Sela o segmento ativo em disco se ele passou do teto de RAM.
+    /// Chamado do `apply` (que tem `&mut self`); falha de I/O mantém o
+    /// estado residente e tenta de novo na próxima verificação — selar é
+    /// otimização de memória, nunca pode perder postings.
+    fn talvez_selar(&mut self) {
+        if self.teto == 0 || self.inner.exact.is_empty() {
+            return;
+        }
+        if self.resident_bytes_ativo() <= self.teto {
+            return;
+        }
+        let Some(dir) = self.dir.lock().unwrap().clone() else {
+            return;
         };
-        match lido {
-            Ok(Some(Some(inner))) => (
-                AttrIndex {
-                    inner,
-                    // Em claro numa base que cifra: regravar no próximo save.
-                    dirty: (chave.is_some() && !selado).into(),
-                },
-                AberturaCheckpoint::Carregado,
-            ),
-            Ok(Some(None)) => (AttrIndex::new(), AberturaCheckpoint::Ilegivel),
-            Ok(None) => (AttrIndex::new(), AberturaCheckpoint::Ilegivel),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (AttrIndex::new(), AberturaCheckpoint::Ausente)
+        // Base cifrada em repouso: segmentos em claro quebrariam a garantia
+        // do checkpoint selado. Sem selagem, o índice fica residente (o
+        // comportamento antigo) até haver formato selado com acesso aleatório.
+        if heraclitus_views::ckpt::chave_de(&dir).is_some() {
+            return;
+        }
+        self.seq_segmento += 1;
+        match Segmento::selar(&dir, self.seq_segmento, &self.inner) {
+            Ok(segmento) => {
+                self.segmentos.push(segmento);
+                let watermark = self.inner.watermark;
+                let applied = self.inner.applied;
+                self.inner = ResidentSnapshot {
+                    watermark,
+                    applied,
+                    ..ResidentSnapshot::default()
+                };
+                *self.dirty.get_mut() = true;
             }
-            Err(e) => (AttrIndex::new(), AberturaCheckpoint::ErroIo(e.to_string())),
+            Err(e) => {
+                eprintln!(
+                    "heraclitus: selagem do índice de atributos falhou ({e}); \
+                     a manter o segmento residente"
+                );
+            }
         }
     }
 
-    /// Este índice alguma vez viu este campo? O(1) — só o dicionário.
-    ///
-    /// Existe para quem consulta poder distinguir "não há correspondências" de
-    /// "este índice NÃO SABE responder a isto". `lookup`/`lookup_range`
-    /// devolvem vazio nos dois casos, e um chamador que trate esse vazio como
-    /// autoritativo responde ZERO linhas sobre dados que existem — foi o que
-    /// aconteceu com os campos do envelope (`ts_hlc`), que o pós-filtro do
-    /// planner serve mas que o `apply` daqui nunca indexa (auditoria
-    /// 2026-09-05, A48/A49). O `field_entries` faz a mesma distinção mas é
-    /// O(#chaves do índice): não serve para o caminho quente de uma query.
-    pub fn conhece_campo(&self, field: &str) -> bool {
-        self.inner.dictionary.fields.id(field).is_some()
-    }
-
-    /// Bytes residentes, estimados pelas capacidades (ver
-    /// `heraclitus_core::memoria`). O(chaves): para amostragem periódica.
-    pub fn resident_bytes(&self) -> u64 {
+    /// Bytes estimados só do segmento ativo (o que o teto limita).
+    fn resident_bytes_ativo(&self) -> u64 {
         use heraclitus_core::memoria::{de_btree, de_hashmap, de_vec};
         let s = &self.inner;
         let exactos = de_hashmap::<AttrKey, Vec<Lsn>>(s.exact.capacity())
@@ -1003,14 +1050,149 @@ impl AttrIndex {
             + numericos
     }
 
-    /// LSNs (ordenados) dos eventos cujo `field == value`. Vazio se nada bate.
-    pub fn lookup(&self, field: &str, value: &str) -> &[Lsn] {
-        self.inner
+    /// Abre o índice carregando o checkpoint de `dir` (vazio se não existir).
+    pub fn open(dir: impl AsRef<Path>) -> Self {
+        Self::open_reportando(dir).0
+    }
+
+    /// Como [`AttrIndex::open`], mas **diz o que aconteceu ao checkpoint**.
+    ///
+    /// Auditoria 2026-09-05, vaga 2 (R90).
+    pub fn open_reportando(dir: impl AsRef<Path>) -> (Self, AberturaCheckpoint) {
+        let path = dir.as_ref().join(SNAPSHOT_FILE);
+        // v7 exige replay dos formatos anteriores: estes podem conter
+        // postings de _agent/_kind forjados por atributos do cliente.
+        // CRC e descodificação continuam em streaming.
+        let chave = heraclitus_views::ckpt::chave_de(dir.as_ref());
+        let selado = heraclitus_views::ckpt::esta_selado(&path);
+        let lido = match (selado, &chave) {
+            (true, Some(chave)) => Self::abrir_selado(&path, chave),
+            (true, None) => Ok(Some(None)),
+            (false, _) => Self::abrir_corrente_em_streaming(&path),
+        };
+        // Segmentos selados em disco (issue #49): só metadados/bloom sobem
+        // para RAM. Um segmento ilegível invalida o conjunto — degrada para
+        // rebuild por replay, como um checkpoint recusado, porque um
+        // fan-out parcial responderia "não há" sobre dados que existem.
+        let mut segmentos: Vec<Segmento> = Vec::new();
+        let mut segmento_ilegivel = false;
+        if let Ok(entradas) = std::fs::read_dir(dir.as_ref()) {
+            let mut paths: Vec<PathBuf> = entradas
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("attr_seg_") && n.ends_with(".bin"))
+                })
+                .collect();
+            paths.sort();
+            for path in paths {
+                match Segmento::abrir(path) {
+                    Some(segmento) => segmentos.push(segmento),
+                    None => segmento_ilegivel = true,
+                }
+            }
+        }
+        if segmento_ilegivel {
+            // Sem o conjunto completo não há watermark seguro: descarta os
+            // segmentos (o próximo save apaga os ficheiros órfãos) e o
+            // chamador reconstrói por replay desde o LSN 0.
+            segmentos.clear();
+        }
+        let montar = |inner: ResidentSnapshot, dirty: bool| {
+            let mut idx = AttrIndex {
+                inner,
+                segmentos,
+                dirty: dirty.into(),
+                ..AttrIndex::default()
+            };
+            *idx.dir.lock().unwrap() = Some(dir.as_ref().to_path_buf());
+            idx.seq_segmento = idx.segmentos.len() as u64;
+            idx
+        };
+        if segmento_ilegivel {
+            return (
+                montar(ResidentSnapshot::default(), true),
+                AberturaCheckpoint::Ilegivel,
+            );
+        }
+        match lido {
+            Ok(Some(Some(inner))) => (
+                // Em claro numa base que cifra: regravar no próximo save.
+                montar(inner, chave.is_some() && !selado),
+                AberturaCheckpoint::Carregado,
+            ),
+            Ok(Some(None)) => (
+                montar(ResidentSnapshot::default(), true),
+                AberturaCheckpoint::Ilegivel,
+            ),
+            Ok(None) => (
+                montar(ResidentSnapshot::default(), true),
+                AberturaCheckpoint::Ilegivel,
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                montar(ResidentSnapshot::default(), false),
+                AberturaCheckpoint::Ausente,
+            ),
+            Err(e) => (
+                montar(ResidentSnapshot::default(), true),
+                AberturaCheckpoint::ErroIo(e.to_string()),
+            ),
+        }
+    }
+
+    /// Este índice alguma vez viu este campo? O(1) — só o dicionário.
+    ///
+    /// Existe para quem consulta poder distinguir "não há correspondências" de
+    /// "este índice NÃO SABE responder a isto". `lookup`/`lookup_range`
+    /// devolvem vazio nos dois casos, e um chamador que trate esse vazio como
+    /// autoritativo responde ZERO linhas sobre dados que existem — foi o que
+    /// aconteceu com os campos do envelope (`ts_hlc`), que o pós-filtro do
+    /// planner serve mas que o `apply` daqui nunca indexa (auditoria
+    /// 2026-09-05, A48/A49). O `field_entries` faz a mesma distinção mas é
+    /// O(#chaves do índice): não serve para o caminho quente de uma query.
+    pub fn conhece_campo(&self, field: &str) -> bool {
+        self.inner.dictionary.fields.id(field).is_some()
+            || self
+                .segmentos
+                .iter()
+                .any(|s| s.campos.iter().any(|c| c == field))
+    }
+
+    /// Bytes residentes, estimados pelas capacidades (ver
+    /// `heraclitus_core::memoria`). O(chaves): para amostragem periódica.
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes_ativo()
+            + self
+                .segmentos
+                .iter()
+                .map(|s| s.resident_bytes())
+                .sum::<u64>()
+    }
+
+    /// LSNs (ordenados, sem duplicados) dos eventos cujo `field == value`.
+    /// Vazio se nada bate. Fan-out: segmento ativo + segmentos selados em
+    /// disco (bloom evita ler segmentos que não têm a chave). Sem segmentos,
+    /// devolve a fatia residente sem alocar.
+    pub fn lookup(&self, field: &str, value: &str) -> std::borrow::Cow<'_, [Lsn]> {
+        let ativo: &[Lsn] = self
+            .inner
             .dictionary
             .key(field, value)
             .and_then(|key| self.inner.exact.get(&key))
             .map(|v| v.as_slice())
-            .unwrap_or(&[])
+            .unwrap_or(&[]);
+        if self.segmentos.is_empty() {
+            return std::borrow::Cow::Borrowed(ativo);
+        }
+        let mut out: Vec<Lsn> = ativo.to_vec();
+        for segmento in &self.segmentos {
+            out.extend(segmento.lookup(field, value));
+        }
+        out.sort_unstable();
+        out.dedup();
+        std::borrow::Cow::Owned(out)
     }
 
     /// Todos os LSNs cujo `agent_id`, aparado, é `agente`: o `_agent` dos
@@ -1029,8 +1211,8 @@ impl AttrIndex {
         let gerais = self.lookup("_agent", agente);
         let evidencias = self.lookup(AGENT_EVIDENCE_FIELD, agente);
         let mut lsns = Vec::with_capacity(gerais.len() + evidencias.len());
-        lsns.extend_from_slice(gerais);
-        lsns.extend_from_slice(evidencias);
+        lsns.extend_from_slice(&gerais);
+        lsns.extend_from_slice(&evidencias);
         lsns.sort_unstable();
         lsns.dedup();
         Some(lsns)
@@ -1040,12 +1222,6 @@ impl AttrIndex {
     /// `field` cai no intervalo `[min, max]` (bounds à la `BTreeMap::range`).
     /// Vazio se o campo não tem valores numéricos indexados.
     pub fn lookup_range(&self, field: &str, min: Bound<f64>, max: Bound<f64>) -> Vec<Lsn> {
-        let Some(field_id) = self.inner.dictionary.fields.id(field) else {
-            return Vec::new();
-        };
-        let Some(by_value) = self.inner.numeric.get(&field_id) else {
-            return Vec::new();
-        };
         let enc = |b: Bound<f64>| match b {
             Bound::Included(v) => Bound::Included(CanonicalKeyCodec::encode_f64(v)),
             Bound::Excluded(v) => Bound::Excluded(CanonicalKeyCodec::encode_f64(v)),
@@ -1069,18 +1245,38 @@ impl AttrIndex {
         if vazio {
             return Vec::new();
         }
-        let mut out: Vec<Lsn> = by_value
-            .range((lo, hi))
-            .flat_map(|(_, postings)| postings.iter().copied())
-            .collect();
+        let mut out: Vec<Lsn> = Vec::new();
+        if let Some(by_value) = self
+            .inner
+            .dictionary
+            .fields
+            .id(field)
+            .and_then(|field_id| self.inner.numeric.get(&field_id))
+        {
+            out.extend(
+                by_value
+                    .range((lo, hi))
+                    .flat_map(|(_, postings)| postings.iter().copied()),
+            );
+        }
+        for segmento in &self.segmentos {
+            out.extend(segmento.lookup_range(field, lo, hi));
+        }
         out.sort_unstable();
         out.dedup();
         out
     }
 
-    /// Nº de pares (campo,valor) distintos indexados.
+    /// Nº de pares (campo,valor) distintos indexados. Com segmentos, é a
+    /// soma por segmento (um par repetido em dois segmentos conta duas
+    /// vezes): contar distintos exatos exigiria varrer todos os segmentos.
     pub fn keys(&self) -> usize {
         self.inner.exact.len()
+            + self
+                .segmentos
+                .iter()
+                .map(|s| s.exact_count)
+                .sum::<usize>()
     }
 
     /// Valores distintos indexados sob `field`, com quantos LSNs cada um.
@@ -1088,26 +1284,24 @@ impl AttrIndex {
     /// Com `field = "_agent"` responde "que fontes escrevem neste log, e
     /// quanto" — sem varrer o log, so lendo o indice.
     pub fn field_values(&self, field: &str) -> Vec<(String, usize)> {
-        let Some(field_id) = self.inner.dictionary.fields.id(field) else {
-            return Vec::new();
-        };
-        let mut v: Vec<(String, usize)> = self
-            .inner
-            .exact
-            .iter()
-            .filter(|(key, _)| key.field == field_id)
-            .map(|(key, lsns)| {
-                (
-                    self.inner
-                        .dictionary
-                        .values
-                        .get(key.value)
-                        .expect("resident AttrKey validated")
-                        .to_owned(),
-                    lsns.len(),
-                )
-            })
-            .collect();
+        let mut contagem: HashMap<String, usize> = HashMap::new();
+        if let Some(field_id) = self.inner.dictionary.fields.id(field) {
+            for (key, lsns) in &self.inner.exact {
+                if key.field == field_id {
+                    if let Some(valor) = self.inner.dictionary.values.get(key.value) {
+                        *contagem.entry(valor.to_owned()).or_insert(0) += lsns.len();
+                    }
+                }
+            }
+        }
+        for segmento in &self.segmentos {
+            segmento.scan_exact(|campo, valor, lsns| {
+                if campo == field {
+                    *contagem.entry(valor.to_owned()).or_insert(0) += lsns.len();
+                }
+            });
+        }
+        let mut v: Vec<(String, usize)> = contagem.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         v
     }
@@ -1130,15 +1324,32 @@ impl AttrIndex {
     /// mesmo no log em vez de uma folha de calculo mantida a mao — a
     /// materia-prima do registo de operacoes de tratamento (LGPD art. 37).
     pub fn fields(&self) -> BTreeMap<String, usize> {
+        // Distintos exatos entre ativo e segmentos via hash do par: memória
+        // transitória de 8 B/par, sem materializar as strings dos segmentos.
+        use std::collections::HashSet;
+        use std::hash::{Hash, Hasher};
+        let hash_par = |campo: &str, valor: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            campo.hash(&mut h);
+            0xffu8.hash(&mut h);
+            valor.hash(&mut h);
+            h.finish()
+        };
+        let mut vistos: HashSet<u64> = HashSet::new();
         let mut m: BTreeMap<String, usize> = BTreeMap::new();
         for key in self.inner.exact.keys() {
-            let field = self
-                .inner
-                .dictionary
-                .fields
-                .get(key.field)
-                .expect("resident AttrKey validated");
-            *m.entry(field.to_owned()).or_insert(0) += 1;
+            if let Some((campo, valor)) = self.inner.dictionary.decode(*key) {
+                if vistos.insert(hash_par(campo, valor)) {
+                    *m.entry(campo.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        for segmento in &self.segmentos {
+            segmento.scan_exact(|campo, valor, _| {
+                if vistos.insert(hash_par(campo, valor)) {
+                    *m.entry(campo.to_owned()).or_insert(0) += 1;
+                }
+            });
         }
         m
     }
@@ -1151,14 +1362,7 @@ impl AttrIndex {
     /// primeira resposta, dada por engano, e uma declaracao falsa a um titular
     /// de dados.
     pub fn field_entries(&self, field: &str) -> usize {
-        let Some(field_id) = self.inner.dictionary.fields.id(field) else {
-            return 0;
-        };
-        self.inner
-            .exact
-            .keys()
-            .filter(|key| key.field == field_id)
-            .count()
+        self.field_values(field).len()
     }
 
     /// Diff entre dois instantes do log: `[de, ate)`.
@@ -1187,12 +1391,12 @@ impl AttrIndex {
         let ant = de.saturating_sub(largura);
         let mut por_campo: BTreeMap<String, DiffCampo> = BTreeMap::new();
 
-        for (key, lsns) in &self.inner.exact {
-            let (campo, valor) = self
-                .inner
-                .dictionary
-                .decode(*key)
-                .expect("resident AttrKey validated");
+        // O mesmo cálculo para o segmento ativo e para cada segmento
+        // selado. Um par repetido entre segmentos entra duas vezes com
+        // postings parciais — as janelas somam certo, mas `novo` pode
+        // disparar no segmento onde o valor reaparece. Aceitável para um
+        // relatório forense; o caminho quente (lookup) é exato.
+        let mut processar = |campo: &str, valor: &str, lsns: &[Lsn]| {
             // `partition_point` num vetor ordenado: quantos LSN sao < bound.
             let ate_i = lsns.partition_point(|l| *l < ate);
             let de_i = lsns.partition_point(|l| *l < de);
@@ -1219,7 +1423,7 @@ impl AttrIndex {
             // Um valor cujo primeiro posting so aparece DEPOIS da janela ainda
             // nao existia no instante `ate` — nao pertence a este diff.
             if lsns.first().is_none_or(|f| *f >= ate) {
-                continue;
+                return;
             }
 
             let novo = de_i == 0 && na_janela > 0;
@@ -1248,6 +1452,14 @@ impl AttrIndex {
                     silencioso,
                 });
             }
+        };
+        for (key, lsns) in &self.inner.exact {
+            if let Some((campo, valor)) = self.inner.dictionary.decode(*key) {
+                processar(campo, valor, lsns);
+            }
+        }
+        for segmento in &self.segmentos {
+            segmento.scan_exact(|campo, valor, lsns| processar(campo, valor, lsns));
         }
 
         let mut out: Vec<DiffCampo> = por_campo.into_values().collect();
@@ -1275,6 +1487,7 @@ impl AttrIndex {
 
     pub fn is_empty(&self) -> bool {
         self.inner.exact.is_empty()
+            && self.segmentos.iter().all(|s| s.exact_count == 0)
     }
 
     /// Lê um checkpoint no formato CORRENTE (magic + v6 + CRC) em duas
@@ -1366,7 +1579,7 @@ impl AttrIndex {
     /// geram postings, como `AgentEvidence`. Distingue "watermark 0 porque o
     /// LSN 0 foi aplicado" de "nada aplicado".
     pub fn has_applied(&self) -> bool {
-        self.inner.applied
+        self.inner.applied || !self.segmentos.is_empty()
     }
 
     /// Tamanho que o checkpoint teria **sem** compressão de postings — o
@@ -1385,6 +1598,24 @@ impl AttrIndex {
     /// Grava o checkpoint em `dir` (escrita atómica tmp+rename).
     pub fn save(&self, dir: impl AsRef<Path>) -> Result<(), HeraclitusError> {
         std::fs::create_dir_all(dir.as_ref())?;
+        *self.dir.lock().unwrap() = Some(dir.as_ref().to_path_buf());
+        // Segmentos em disco que este índice não conhece são de uma
+        // encarnação anterior (rebuild pós-shred, reset): apagá-los aqui
+        // impede que um arranque futuro os ressuscite por cima do estado
+        // novo. Os conhecidos ficam — são parte do índice.
+        if let Ok(entradas) = std::fs::read_dir(dir.as_ref()) {
+            for entrada in entradas.flatten() {
+                let path = entrada.path();
+                let nome = entrada.file_name();
+                let nome = nome.to_string_lossy();
+                if nome.starts_with("attr_seg_")
+                    && (nome.ends_with(".bin") || nome.ends_with(".bin.tmp"))
+                    && !self.segmentos.iter().any(|s| s.path == path)
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
         // v6: magic + versão + CRC-32 + bincode do snapshot com as colunas
         // comprimidas. O CRC cobre `versão || corpo` (R89 — ver
         // `FORMAT_CURRENT`), para que um byte trocado na versão não passe.
@@ -1552,10 +1783,17 @@ impl View for AttrIndex {
         // agora inócuo (idempotente), mas o avanço-só mantém a semântica exata.
         self.inner.watermark = self.inner.watermark.max(lsn);
         self.inner.applied = true;
+        // Teto de RAM do segmento ativo (issue #49): a estimativa é
+        // O(chaves), por isso só a cada 4096 applies.
+        self.desde_check += 1;
+        if self.desde_check >= 4096 {
+            self.desde_check = 0;
+            self.talvez_selar();
+        }
     }
 
     fn watermark(&self) -> Lsn {
-        self.inner.watermark
+        self.watermark_total()
     }
 
     fn checkpoint(&self, dir: &Path) -> Result<(), HeraclitusError> {
@@ -1564,6 +1802,10 @@ impl View for AttrIndex {
 
     fn reset(&mut self) {
         self.inner = ResidentSnapshot::default();
+        // Segmentos contêm valores em claro: reset (rebuild/shred) apaga-os.
+        for segmento in self.segmentos.drain(..) {
+            let _ = std::fs::remove_file(&segmento.path);
+        }
         *self.dirty.get_mut() = true;
     }
 }
@@ -1711,7 +1953,7 @@ mod tests {
             1,
             "Agent evidence must stay out of generic AttrIndex"
         );
-        assert_eq!(idx.lookup(AGENT_EVIDENCE_FIELD, "hostile-agent"), &[77]);
+        assert_eq!(&*idx.lookup(AGENT_EVIDENCE_FIELD, "hostile-agent"), &[77]);
         assert!(idx.lookup("agent.tool", "exec").is_empty());
         assert!(idx
             .lookup("agent.evidence_id", "unique-high-cardinality")
@@ -1732,8 +1974,8 @@ mod tests {
             .insert(IDEMPOTENCY_HASH_FIELD.into(), "ab".repeat(32));
         e.attrs.insert("cor".into(), "azul".into());
         idx.apply(0, &e);
-        assert_eq!(idx.lookup(IDEMPOTENCY_KEY_FIELD, "pedido-1"), &[0]);
-        assert_eq!(idx.lookup("cor", "azul"), &[0]);
+        assert_eq!(&*idx.lookup(IDEMPOTENCY_KEY_FIELD, "pedido-1"), &[0]);
+        assert_eq!(&*idx.lookup("cor", "azul"), &[0]);
         assert!(idx
             .lookup(IDEMPOTENCY_HASH_FIELD, &"ab".repeat(32))
             .is_empty());
@@ -1780,7 +2022,7 @@ mod tests {
             let mut e = ep("11222333000144", "OMEGA LTDA");
             e.attrs.insert(IDEMPOTENCY_KEY_FIELD.into(), chave.into());
             idx.apply(lsn as Lsn, &e);
-            assert_eq!(idx.lookup(IDEMPOTENCY_KEY_FIELD, chave), &[lsn as Lsn]);
+            assert_eq!(&*idx.lookup(IDEMPOTENCY_KEY_FIELD, chave), &[lsn as Lsn]);
         }
         // Valores de utilizador continuam sujeitos aos SKIP_VALUES.
         let mut e = ep("11222333000144", "OMEGA LTDA");
@@ -1804,7 +2046,7 @@ mod tests {
         ev.attrs.insert("agent.tool".into(), "exec".into());
         ev.attrs.insert(IDEMPOTENCY_KEY_FIELD.into(), "ev-1".into());
         idx.apply(20, &ev);
-        assert_eq!(idx.lookup(IDEMPOTENCY_KEY_FIELD, "ev-1"), &[20]);
+        assert_eq!(&*idx.lookup(IDEMPOTENCY_KEY_FIELD, "ev-1"), &[20]);
         assert!(idx.lookup("agent.tool", "exec").is_empty());
         assert!(idx.lookup("_kind", "AgentEvidence").is_empty());
     }
@@ -1816,9 +2058,9 @@ mod tests {
         idx.apply(1, &ep("99888777000100", "ALFA SA"));
         idx.apply(2, &ep("11222333000144", "OMEGA LTDA")); // mesma empresa, outro evento
 
-        assert_eq!(idx.lookup("cnpj", "11222333000144"), &[0, 2]);
-        assert_eq!(idx.lookup("cnpj", "99888777000100"), &[1]);
-        assert_eq!(idx.lookup("nome", "ALFA SA"), &[1]);
+        assert_eq!(&*idx.lookup("cnpj", "11222333000144"), &[0, 2]);
+        assert_eq!(&*idx.lookup("cnpj", "99888777000100"), &[1]);
+        assert_eq!(&*idx.lookup("nome", "ALFA SA"), &[1]);
         assert!(idx.lookup("cnpj", "inexistente").is_empty());
         assert_eq!(idx.watermark(), 2);
     }
@@ -1829,7 +2071,7 @@ mod tests {
         let e = ep("11222333000144", "OMEGA LTDA");
         idx.apply(0, &e);
         idx.apply(0, &e); // replay sobreposto do MESMO lsn -> ignorado
-        assert_eq!(idx.lookup("cnpj", "11222333000144"), &[0]);
+        assert_eq!(&*idx.lookup("cnpj", "11222333000144"), &[0]);
     }
 
     #[test]
@@ -1842,7 +2084,7 @@ mod tests {
         let mut idx = AttrIndex::new();
         idx.apply(6, &ep("11222333000144", "OMEGA LTDA"));
         idx.apply(5, &ep("11222333000144", "OMEGA LTDA")); // atrasado, fora de ordem
-        assert_eq!(idx.lookup("cnpj", "11222333000144"), &[5, 6]);
+        assert_eq!(&*idx.lookup("cnpj", "11222333000144"), &[5, 6]);
         // E o watermark não regrediu.
         assert_eq!(idx.watermark(), 6);
     }
@@ -1872,7 +2114,7 @@ mod tests {
             "texto livre não é indexado"
         );
         assert_eq!(
-            idx.lookup("cnpj", "11222333000144"),
+            &*idx.lookup("cnpj", "11222333000144"),
             &[0],
             "identificador curto é indexado"
         );
@@ -1958,8 +2200,8 @@ mod tests {
         idx.save(dir.path()).unwrap();
 
         let re = AttrIndex::open(dir.path());
-        assert_eq!(re.lookup("cnpj", "11222333000144"), &[0]);
-        assert_eq!(re.lookup("nome", "ALFA SA"), &[1]);
+        assert_eq!(&*re.lookup("cnpj", "11222333000144"), &[0]);
+        assert_eq!(&*re.lookup("nome", "ALFA SA"), &[1]);
         assert_eq!(re.watermark(), 1);
     }
 
@@ -1981,7 +2223,7 @@ mod tests {
         }
         assert_eq!(a.lookup("cnpj", "cnpj0"), b.lookup("cnpj", "cnpj0"));
         assert_eq!(
-            a.lookup("cnpj", "cnpj0"),
+            &*a.lookup("cnpj", "cnpj0"),
             &[0, 3, 6, 9, 12, 15, 18, 21, 24, 27]
         );
     }
@@ -2004,7 +2246,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<AttrKey>(), 8);
         assert_eq!(index.field_entries("field-17"), 128);
         assert_eq!(index.field_values("field-17").len(), 128);
-        assert_eq!(index.lookup("field-17", "value-042"), &[17 * 128 + 42]);
+        assert_eq!(&*index.lookup("field-17", "value-042"), &[17 * 128 + 42]);
 
         // Compara somente a parte que muda (chaves/dicionários); Vec<Posting>
         // e buckets do HashMap existem nos dois desenhos e cancelam-se.
@@ -2312,7 +2554,7 @@ mod compressao_tests {
             bytes[offset] ^= 0x01;
             std::fs::write(&p, &bytes).unwrap();
             let lido = AttrIndex::open(dir.path());
-            if !lido.is_empty() && lido.lookup("classe", "c0") != esperado.as_slice() {
+            if !lido.is_empty() && &*lido.lookup("classe", "c0") != esperado.as_slice() {
                 errados.push(offset);
             }
             offset += passo;
@@ -2510,5 +2752,50 @@ mod medicao_attr {
         eprintln!(
             "AttrIndex IDs: insert={dense_insert:?} lookup={dense_lookup:?} utf8={dense_text_bytes}; composite: insert={legacy_insert:?} lookup={legacy_lookup:?} utf8={legacy_text_bytes}"
         );
+    }
+
+    /// Issue #49: com teto baixo, o segmento ativo sela em disco e as
+    /// consultas continuam exatas (fan-out ativo + segmentos), incluindo
+    /// após reabrir só com metadados em RAM.
+    #[test]
+    fn selagem_em_disco_mantem_consultas_exatas() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = AttrIndex::open(dir.path());
+        idx.teto = 8 << 10;
+        for lsn in 0..20_000u64 {
+            let mut ep = Episode::new("etl", EventKind::Observation, vec![]);
+            ep.attrs
+                .insert("orgao".into(), format!("org-{}", lsn % 50));
+            ep.attrs
+                .insert("descricao".into(), format!("registro numero {lsn}"));
+            ep.attrs.insert("valor".into(), format!("{}", lsn % 1000));
+            idx.apply(lsn, &ep);
+        }
+        assert!(!idx.segmentos.is_empty(), "devia ter selado segmentos");
+        assert_eq!(idx.lookup("orgao", "org-7").len(), 400);
+        assert_eq!(&*idx.lookup("descricao", "registro numero 12345"), &[12345]);
+        assert!(idx.lookup("descricao", "registro numero 99999").is_empty());
+        assert_eq!(
+            idx.lookup_range(
+                "valor",
+                std::ops::Bound::Included(10.0),
+                std::ops::Bound::Included(10.0)
+            )
+            .len(),
+            20
+        );
+        assert!(idx.conhece_campo("descricao"));
+        assert_eq!(idx.field_entries("orgao"), 50);
+        assert_eq!(idx.watermark(), 19_999);
+        idx.save(dir.path()).unwrap();
+
+        let reaberto = AttrIndex::open(dir.path());
+        assert_eq!(reaberto.lookup("orgao", "org-7").len(), 400);
+        assert_eq!(
+            &*reaberto.lookup("descricao", "registro numero 12345"),
+            &[12345]
+        );
+        assert_eq!(reaberto.watermark(), 19_999);
+        assert!(reaberto.has_applied());
     }
 }
