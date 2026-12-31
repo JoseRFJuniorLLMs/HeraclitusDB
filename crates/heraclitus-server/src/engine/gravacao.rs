@@ -377,7 +377,10 @@ impl Engine {
                 let mut r = serde_json::json!({
                     "path": caminho.iter().map(|h| hex(h)).collect::<Vec<_>>(),
                 });
-                match registo.descartado {
+                // O que a retenção mandou sair não sai por aqui, mesmo que o disco ainda
+                // o tenha.
+                let saiu = self.descartado(registo.lsn);
+                match registo.descartado.or_else(|| saiu.then(|| registo.folha())) {
                     Some(folha) => {
                         r["discarded"] = serde_json::json!({
                             "lsn": registo.lsn,
@@ -386,7 +389,7 @@ impl Engine {
                     }
                     None => r["record"] = b64(&registo.canonico).into(),
                 }
-                if let Some(a) = registo.abertura {
+                if let Some(a) = registo.abertura.filter(|_| !saiu) {
                     r["opening"] = serde_json::json!({
                         "salt": hex(&a.sal),
                         "record": b64(&a.canonico),

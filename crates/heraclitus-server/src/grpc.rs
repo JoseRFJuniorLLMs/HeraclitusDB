@@ -672,7 +672,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let engine_scan = engine.clone();
                     let start = next;
                     let batch = match tokio::task::spawn_blocking(move || {
-                        engine_scan.log.scan(start, start.saturating_add(256))
+                        let ate = start.saturating_add(256);
+                        let mut lidos = engine_scan.log.scan(start, ate)?;
+                        engine_scan.sem_o_que_saiu(&mut lidos)?;
+                        Ok::<_, heraclitus_core::HeraclitusError>(lidos)
                     })
                     .await
                     {

@@ -1,0 +1,72 @@
+# HeraclitusDB v5.0.0
+
+Data: 2026-12-31. A base da versão 3 e a da 4 abrem sem conversão. Quem vem da 3 deve ler antes o
+[guia de migração](MIGRACAO_v4.md).
+
+**Plataforma:** esta versão é testada e entregue em Linux de 64 bits. O código e os scripts para Windows
+continuam no repositório, sem teste nem pacote.
+
+## O que há de novo
+
+**Vários órgãos no mesmo servidor**
+
+- **Bancos isolados.** Cada um tem a sua pasta, o seu histórico, a sua chave de assinatura e as suas chaves
+  de cifra. Criam-se, saem do ar e voltam com o servidor ligado. A base que já existia é o banco `principal`.
+- **Usuários sem reinício.** Criar, bloquear, remover e trocar o token vale no pedido seguinte, e fecha as
+  leituras ao vivo que o bloqueado tenha abertas. Quem fez cada coisa fica no histórico.
+- **Prazo de guarda.** Uma regra por tipo ou por atributo retira o conteúdo antigo do disco. As provas
+  continuam conferindo, inclusive as já entregues, e o vigia dá alarme se um conteúdo sair sem ordem.
+
+**Arquivos grandes**
+
+- Um arquivo vai em partes de até 8 MiB, em qualquer ordem, e continua de onde parou. O servidor confere o
+  SHA-256 do conjunto e grava um registro só. O download aceita trechos.
+
+**Integração**
+
+- **Clientes para Java, .NET, Node e Go**, sem dependências de terceiros. O de Python passa a escolher o banco
+  e a enviar arquivos.
+- **HTTP completo:** seguir o histórico ao vivo (`GET /v1/events`), administrar (`POST /v1/admin`) e arquivos
+  (`/v1/files`). Todas as recusas têm a mesma forma, `{"error", "message"}`.
+- **A API numa página,** em `/docs`, com exemplos para experimentar no navegador, e em OpenAPI 3.1, em
+  `/openapi.json`.
+
+**Operação**
+
+- **Painel do Grafana e alertas** prontos em `deploy/monitoramento`, com medidas novas de pedidos, tempos de
+  resposta, bancos, disco e réplicas.
+- **Log em JSON,** com `log_format = "json"`.
+- A árvore de provas estragada por uma falha de disco refaz-se sozinha a partir do histórico, se os registros
+  estiverem certos.
+
+**Como se testa**
+
+- **Simulador de falhas.** O log e o cluster inteiros correm em um processo só, com disco, rede e relógio
+  falsos: quedas de energia, gravações pela metade, mensagens perdidas ou trocadas, relógios que saltam.
+  Um defeito repete-se igual com a mesma semente. Corre na CI a cada mudança, e à noite com sementes novas.
+
+## O que foi corrigido
+
+O simulador achou 24 defeitos raros. A maior parte já saiu corrigida na 4.0.0, que se fez ao mesmo tempo. Só
+nesta versão:
+
+- em cluster, um registro grande podia não chegar a um nó por uma rede lenta: o envio repetia-se sem fim;
+- em cluster, partes de uma cópia recebidas fora de ordem podiam deixar um buraco no nó que se atualizava. A
+  cópia agora leva o resumo dela, e quem recebe confere antes de usar.
+
+## O que muda ao atualizar
+
+- As recusas do HTTP em `/v1` têm sempre `error` com um código fixo e `message` com o texto. Um programa que
+  lia o texto em `error` deve passar a ler `message`.
+- As medidas de `/metrics` levam `database="..."` quando a credencial vê vários bancos.
+- Em cluster, atualize todos os nós antes de criar bancos, usuários ou regras de prazo.
+- Depois de criar bancos ou de retirar conteúdo por prazo, não volte para a versão 4: ela não conhece nem uns
+  nem outros. Faça uma [cópia](../runbooks/backup.md) antes de atualizar.
+
+## O que não foi testado
+
+- Windows, por decisão desta versão.
+- Kubernetes: o chart é validado e desenhado, mas não foi instalado em um cluster.
+- O painel do Grafana foi conferido consulta a consulta, com o interpretador do Prometheus, e não aberto em um
+  Grafana. As páginas `/painel` e `/docs` foram testadas por programa, e não em navegadores diferentes.
+- `production_mode`, com HSM e autoridade de carimbo reais, segue com [pendências](../BLOQUEIOS-PRODUCAO.md).

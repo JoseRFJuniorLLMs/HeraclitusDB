@@ -878,11 +878,23 @@ pub async fn pronto_a_descartar(
     let Some((_, indice)) = cobre() else {
         return Ok(false);
     };
+    // Só está pronto depois de limpo: a limpeza espera por quem ainda está a receber
+    // esse troço, e pedir outra por cima da primeira podia pedi-la mais atrás.
+    let limpo = || raft.metrics().borrow().purged.map_or(0, |p| p.index) >= indice;
+    if limpo() {
+        return Ok(true);
+    }
     raft.trigger()
         .purge_log(indice)
         .await
         .map_err(|e| format!("limpar o log do consenso: {e}"))?;
-    Ok(true)
+    for _ in 0..100 {
+        if limpo() {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(false)
 }
 
 fn erro_de_snapshot(e: impl std::fmt::Display) -> StorageError<NodeId> {

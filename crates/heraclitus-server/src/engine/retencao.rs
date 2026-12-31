@@ -175,6 +175,27 @@ impl Engine {
         linhas.retain(|(lsn, e)| !fora.contem(*lsn) && !descartado(e) && !parte(e));
     }
 
+    /// O mesmo para quem lê o log por ordem: o LSN continua lá, sem o conteúdo, já como
+    /// há-de ficar no disco.
+    pub(crate) fn sem_o_que_saiu(
+        &self,
+        linhas: &mut [(Lsn, Episode)],
+    ) -> Result<(), HeraclitusError> {
+        // Sem ficar com a tranca enquanto se lê o disco.
+        let sairam: Vec<&mut (Lsn, Episode)> = {
+            let fora = self.retencao.fora();
+            let saiu = |l: &&mut (Lsn, Episode)| fora.contem(l.0) && !descartado(&l.1);
+            linhas.iter_mut().filter(saiu).collect()
+        };
+        for (lsn, e) in sairam {
+            if let Some(folha) = self.log.so_v6()?.folha(*lsn)? {
+                let (id, ts_hlc) = (e.id, e.ts_hlc);
+                *e = heraclitus_log::casca::Casca { id, ts_hlc, folha }.episodio();
+            }
+        }
+        Ok(())
+    }
+
     /// Uma ordem chegou ao log: os índices esquecem o que ela manda sair.
     pub(super) fn aplicar_ordem(&self, ordem: &Ordem) {
         self.retencao
@@ -667,5 +688,63 @@ mod tests {
         let gql = "CREATE (n:Discarded {__heraclitus_discarded: 'ab'}) RETURN n";
         assert!(execute(gql, &e).is_err());
         assert_eq!(e.descartados(), 0);
+    }
+
+    /// Quem segue o log vê que o registo existiu, e nunca o que dizia.
+    #[tokio::test]
+    async fn uma_subscricao_nao_mostra_o_que_saiu() {
+        use heraclitus_proto::v1::{self as pb, heraclitus_server::Heraclitus};
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(abrir(dir.path()));
+        for n in 0..6 {
+            let kind = if n % 2 == 0 { "Sessao" } else { "Processo" };
+            e.append(registo(kind, n)).unwrap();
+        }
+        let svc = crate::grpc::Service::new(e.clone());
+        let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
+            .unwrap()
+            .resolver(None)
+            .unwrap();
+        let ler = || async {
+            let mut r = tonic::Request::new(pb::SubscribeRequest::default());
+            r.extensions_mut().insert(quem.clone());
+            let fio = svc.subscribe(r).await.unwrap().into_inner();
+            let v: Vec<_> = fio.take(6).collect().await;
+            v.into_iter()
+                .map(|m| {
+                    let m = m.unwrap().episode_json;
+                    serde_json::from_str::<serde_json::Value>(&m).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let antes = ler().await;
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 30))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        // O conteúdo ainda está no disco: só há a ordem. Uma prova também não o mostra.
+        let prova = e.evidencia(&[0, 1]).unwrap();
+        let prova: serde_json::Value = serde_json::from_str(&prova).unwrap();
+        assert!(prova["records"][0]["record"].is_null());
+        let ordenado = ler().await;
+        for (n, (a, d)) in antes.iter().zip(&ordenado).enumerate() {
+            if n % 2 == 1 {
+                assert_eq!(a, d);
+                continue;
+            }
+            assert_eq!(
+                (&d["kind"], &d["content"]),
+                (&"Discarded".into(), &"".into())
+            );
+            assert_eq!((&d["id"], &d["ts_hlc"]), (&a["id"], &a["ts_hlc"]));
+        }
+        e.apagar_descartados().unwrap().unwrap();
+        assert_eq!(ler().await, ordenado);
+        let depois = e.evidencia(&[0]).unwrap();
+        let depois: serde_json::Value = serde_json::from_str(&depois).unwrap();
+        assert_eq!(
+            depois["records"][0]["discarded"],
+            prova["records"][0]["discarded"]
+        );
     }
 }

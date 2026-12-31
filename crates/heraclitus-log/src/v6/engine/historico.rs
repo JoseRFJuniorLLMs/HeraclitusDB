@@ -27,6 +27,14 @@ pub struct RegistoPersistido {
     pub abertura: Option<Abertura>,
 }
 
+impl RegistoPersistido {
+    /// O hash canónico, que é a folha dele na árvore.
+    pub fn folha(&self) -> Hash {
+        self.descartado
+            .unwrap_or_else(|| hash_canonico(&self.canonico))
+    }
+}
+
 /// Sal e registo em claro de um registo cifrado.
 #[derive(Debug, Clone)]
 pub struct Abertura {
@@ -300,9 +308,7 @@ impl V6Log {
                 let indice = lsn.checked_sub(estado.base).ok_or_else(|| {
                     HeraclitusError::Query(format!("o LSN {lsn} é anterior à árvore"))
                 })?;
-                let hash = registo
-                    .descartado
-                    .unwrap_or_else(|| hash_canonico(&registo.canonico));
+                let hash = registo.folha();
                 // Se a folha está certa e o registo não é o dela, mudou o registo.
                 let caminho = self.com_a_arvore(|a| {
                     let caminho = a.inclusao(indice, estado.tamanho)?;
@@ -317,6 +323,11 @@ impl V6Log {
                 Ok(Provado { registo, caminho })
             })
             .collect()
+    }
+
+    /// O hash canónico do registo `lsn`: o que lá está, ou o que lá esteve.
+    pub fn folha(&self, lsn: Lsn) -> Result<Option<Hash>, HeraclitusError> {
+        Ok(self.registo_persistido(lsn)?.map(|r| r.folha()))
     }
 
     /// Relê até `max` registos a seguir aos que `p` já leu e compara-os com a

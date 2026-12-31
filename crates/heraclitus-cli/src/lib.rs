@@ -50,6 +50,11 @@ pub fn init_credentials(
     let parent = output.parent().ok_or_else(|| {
         HeraclitusError::Config("diretório de credenciais precisa de pai explícito".into())
     })?;
+    // De um nome só, a pasta à frente é a de agora.
+    let parent = match parent.as_os_str().is_empty() {
+        true => std::path::Path::new("."),
+        false => parent,
+    };
     std::fs::create_dir_all(parent)?;
     let output = std::fs::canonicalize(parent)?.join(name);
     std::fs::create_dir(&output)?;

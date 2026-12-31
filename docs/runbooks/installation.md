@@ -8,6 +8,9 @@ Linux x86_64, como serviço:
 curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh    # ESCREVE
 ```
 
+A versão 5 é testada e entregue só em Linux; não há pacote dela para Windows. O que segue
+sobre Windows vale para a versão 4.
+
 Windows, num PowerShell aberto como Administrador:
 
 ```powershell
