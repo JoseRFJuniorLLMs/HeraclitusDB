@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/n%C3%BAcleo-Rust-071D41" alt="Rust" />
   <img src="https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--only-168821" alt="GPL-2.0-only" />
   <img src="https://img.shields.io/badge/provas-RFC%209162%20%2B%20Ed25519-0C326F" alt="RFC 9162 e Ed25519" />
-  <img src="https://img.shields.io/badge/roda%20em-Linux%20%7C%20Windows%20%7C%20Docker-071D41" alt="Linux, Windows e Docker" />
+  <img src="https://img.shields.io/badge/roda%20em-Linux%20%7C%20Docker-071D41" alt="Linux e Docker" />
 </p>
 
 Um banco comum guarda o valor de agora. O HeraclitusDB guarda cada registro para sempre, na
@@ -54,14 +54,6 @@ que já existem, sem substituir nenhum.
 curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
 ```
 
-### Windows
-
-No PowerShell aberto como Administrador:
-
-```powershell
-irm https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.ps1 -OutFile "$env:TEMP\instalar.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\instalar.ps1"
-```
-
 ### O que a instalação faz
 
 1. baixa o pacote e confere a soma dele;
@@ -72,23 +64,23 @@ irm https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/in
 
 Rodar de novo atualiza os programas e não toca nos dados, na configuração nem nas credenciais.
 
-| | Linux | Windows |
-|---|---|---|
-| Configuração | `/etc/heraclitusdb/heraclitus.toml` | `C:\ProgramData\HeraclitusDB\heraclitus.toml` |
-| Credenciais | `/etc/heraclitusdb/credentials` | `C:\ProgramData\HeraclitusDB\credentials` |
-| Dados | `/var/lib/heraclitusdb` | `C:\ProgramData\HeraclitusDB\data` |
-| Serviço | `systemctl status heraclitusdb` | `Get-Service HeraclitusDB` |
+| Item | Linux |
+|---|---|
+| Configuração | `/etc/heraclitusdb/heraclitus.toml` |
+| Credenciais | `/etc/heraclitusdb/credentials` |
+| Dados | `/var/lib/heraclitusdb` |
+| Serviço | `systemctl status heraclitusdb` |
 
-As opções vão no fim do comando. No Linux, depois de `sudo sh -s --`; no Windows, no fim da linha.
+As opções vão no fim do comando, depois de `sudo sh -s --`.
 
-| Linux | Windows | Para quê |
-|---|---|---|
-| `--painel` | `-Painel` | liga o [painel](#o-painel) |
-| `--completa` | `-Completa` | a edição com os [módulos opcionais](#edição-completa) |
-| `--versao v4.0.0` | `-Versao v4.0.0` | uma versão específica |
-| `--arquivo pacote.tar.gz` | `-Arquivo pacote.zip` | instala sem internet, de um pacote já baixado |
-| `--pasta DIR` | | instala tudo em uma pasta, sem root e sem serviço |
-| `--remover` | `-Remover` | tira os programas; os dados ficam |
+| Opção Linux | Para quê |
+|---|---|
+| `--painel` | liga o [painel](#o-painel) |
+| `--completa` | a edição com os [módulos opcionais](#edição-completa) |
+| `--versao v4.0.0` | uma versão específica |
+| `--arquivo pacote.tar.gz` | instala sem internet, de um pacote já baixado |
+| `--pasta DIR` | instala tudo em uma pasta, sem root e sem serviço |
+| `--remover` | tira os programas; os dados ficam |
 
 ### Docker
 
@@ -685,7 +677,7 @@ cargo test --workspace --all-features
 ```
 
 A CI roda, a cada mudança, os testes nas duas edições e nos dois modos de compilação, o Clippy sem
-avisos, testes de queda no meio de uma gravação, a instalação de verdade em Linux e em Windows, a
+avisos, testes de queda no meio de uma gravação, a instalação de verdade em Linux, a
 imagem com TLS e testes de entrada aleatória nos leitores de formato. As propriedades centrais do
 log, do relógio e da árvore têm também [provas formais em Lean](lean/README.md).
 

@@ -8,23 +8,15 @@ Linux x86_64, como serviço:
 curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh    # ESCREVE
 ```
 
-Windows, num PowerShell aberto como Administrador:
+O instalador Linux confere a soma do pacote, cria uma conta sem privilégios, as credenciais e a configuração, liga a cifra e arranca o serviço systemd, a atender só a própria máquina. Rodar outra vez atualiza.
 
-```powershell
-irm https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.ps1 -OutFile "$env:TEMP\instalar.ps1"; powershell -ExecutionPolicy Bypass -File "$env:TEMP\instalar.ps1"    # ESCREVE
-```
-
-Os dois conferem a soma do pacote, criam uma conta sem privilégios, as credenciais
-e a configuração, ligam a cifra e arrancam o serviço, a atender só a própria
-máquina. Rodar outra vez atualiza.
-
-| | Linux | Windows |
-|---|---|---|
-| programas | `/usr/local/bin` | `C:\Program Files\HeraclitusDB` |
-| configuração | `/etc/heraclitusdb/heraclitus.toml` | `C:\ProgramData\HeraclitusDB\heraclitus.toml` |
-| credenciais | `/etc/heraclitusdb/credentials` | `C:\ProgramData\HeraclitusDB\credentials` |
-| dados | `/var/lib/heraclitusdb` | `C:\ProgramData\HeraclitusDB\data` |
-| log do processo | `journalctl -u heraclitusdb` | `C:\ProgramData\HeraclitusDB\logs` |
+| Item | Caminho Linux |
+|---|---|
+| programas | `/usr/local/bin` |
+| configuração | `/etc/heraclitusdb/heraclitus.toml` |
+| credenciais | `/etc/heraclitusdb/credentials` |
+| dados | `/var/lib/heraclitusdb` |
+| log do processo | `journalctl -u heraclitusdb` |
 
 Há também pacotes `.deb` e `.rpm`, a imagem de contentor (`deploy/compose.yaml`) e
 o chart do Helm (`deploy/helm/heraclitus`).
