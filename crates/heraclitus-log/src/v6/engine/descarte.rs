@@ -9,6 +9,7 @@ use super::*;
 use crate::casca::{Casca, Intervalos};
 use crate::v6::gc::{commit_gc_manifest, plan_gc, unlink_gc_targets, GcBlockReason, GcOptions};
 use crate::v6::packer::{ler_packed, ler_raw, publicar_geracao};
+use heraclitus_core::retencao::ORDEM_AGENTE;
 use heraclitus_core::runtime::is_object_store_location;
 
 /// O que uma passagem fez e o que não conseguiu fazer.
@@ -35,7 +36,7 @@ impl V6Log {
     /// `saem` chega ao segmento aberto, ele é selado primeiro.
     pub fn descartar(&self, saem: &Intervalos) -> Result<Descartado, HeraclitusError> {
         let mut feito = Descartado::default();
-        if saem.vazio() {
+        if saem.is_empty() {
             return Ok(feito);
         }
         let aberto = {
@@ -102,11 +103,26 @@ impl V6Log {
             PhysicalLayout::Raw => ler_raw(&origem_path)?,
             PhysicalLayout::Packed => ler_packed(&origem_path, &options)?,
         };
-        let quantos = origem
-            .records
-            .iter()
-            .filter(|(lsn, _, p)| saem.contem(*lsn) && Casca::ler(p).is_none())
-            .count() as u64;
+        let mut cascas = std::collections::HashMap::new();
+        for (lsn, hlc, payload) in &origem.records {
+            if !saem.contem(*lsn) || Casca::ler(payload).is_some() {
+                continue;
+            }
+            let e =
+                crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, payload)?
+                    .episode;
+            // As ordens nunca saem: são elas que explicam as faltas.
+            if e.agent_id == ORDEM_AGENTE {
+                continue;
+            }
+            let casca = Casca {
+                id: e.id,
+                ts_hlc: e.ts_hlc,
+                folha: persisted_hasher(*lsn, *hlc, payload)?,
+            };
+            cascas.insert(*lsn, casca);
+        }
+        let quantos = cascas.len() as u64;
         if quantos == 0 {
             return Ok(());
         }
@@ -116,20 +132,8 @@ impl V6Log {
         }
         let geracao = next_physical_generation(&self.root, &self.segments_dir, desc)?;
         let destino = packed_path(&self.segments_dir, id, geracao);
-        let trocar = |lsn: Lsn, hlc: u64, payload: Vec<u8>| {
-            if !saem.contem(lsn) || Casca::ler(&payload).is_some() {
-                return Ok(payload);
-            }
-            let folha = persisted_hasher(lsn, hlc, &payload)?;
-            let e =
-                crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, &payload)?
-                    .episode;
-            Ok(Casca {
-                id: e.id,
-                ts_hlc: e.ts_hlc,
-                folha,
-            }
-            .payload())
+        let trocar = |lsn: Lsn, _: u64, payload: Vec<u8>| {
+            Ok(cascas.get(&lsn).map_or(payload, Casca::payload))
         };
         let outcome = publicar_geracao(
             origem,

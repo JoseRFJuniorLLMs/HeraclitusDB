@@ -94,6 +94,7 @@ pub struct Passagem {
     proximo: Lsn,
     picos: crate::v6::arvore::Picos,
     trocados: Vec<Lsn>,
+    cascas: Vec<Lsn>,
     /// Sem saltos nem registos trocados, a raiz do que se leu é a da árvore.
     inteira: bool,
     nos_estragados: bool,
@@ -105,6 +106,7 @@ impl Passagem {
             proximo: base,
             picos: Default::default(),
             trocados: Vec::new(),
+            cascas: Vec::new(),
             inteira: true,
             nos_estragados: false,
         }
@@ -123,6 +125,12 @@ impl Passagem {
     /// Os registos que não conferiam, desde a última vez que se perguntou.
     pub fn trocados(&mut self) -> Vec<Lsn> {
         std::mem::take(&mut self.trocados)
+    }
+
+    /// Os registos sem conteúdo, desde a última vez que se perguntou. Conferem com a
+    /// árvore; se alguém os mandou descartar, só quem conhece as ordens o sabe.
+    pub fn cascas(&mut self) -> Vec<Lsn> {
+        std::mem::take(&mut self.cascas)
     }
 
     /// A raiz refeita a partir do que se leu, se se leu tudo.
@@ -320,10 +328,16 @@ impl V6Log {
     ) -> Result<usize, HeraclitusError> {
         let ate = self.arvore()?.proximo_lsn();
         let (hashes, _) = self.varrer(p.proximo, ate, max, |lsn, hlc, p| {
-            persisted_hasher(lsn, hlc, p)
+            Ok((
+                persisted_hasher(lsn, hlc, p)?,
+                crate::casca::Casca::ler(p).is_some(),
+            ))
         })?;
         let arvore = self.arvore()?;
-        for (lsn, hash) in &hashes {
+        for (lsn, (hash, casca)) in &hashes {
+            if *casca {
+                p.cascas.push(*lsn);
+            }
             let folha = arvore.confere(*lsn, hash)?;
             if !folha {
                 p.trocados.push(*lsn);

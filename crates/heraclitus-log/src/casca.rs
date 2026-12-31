@@ -11,13 +11,9 @@
 //! o servidor, contra os registos que mandam descartar, que estão no log.
 
 use crate::hex_encode;
-use heraclitus_core::{Episode, EventId, EventKind, HeraclitusError, Lsn};
-
-/// O hash canónico que o registo tinha, em hexadecimal, no episódio que se lê em
-/// vez dele. Um episódio com este atributo volta a gravar-se como casca.
-pub const DESCARTADO_ATTR: &str = "__heraclitus_discarded";
-/// O tipo com que se lê um registo descartado.
-pub const DESCARTADO_KIND: &str = "Discarded";
+use heraclitus_core::retencao::DESCARTADO_KIND;
+pub use heraclitus_core::retencao::{descartado, Intervalos, DESCARTADO_ATTR};
+use heraclitus_core::{Episode, EventId, EventKind, HeraclitusError};
 
 /// Um payload normal começa pelos 16 bytes do identificador do episódio. Este é o
 /// maior ULID que existe, que o gerador nunca dá, seguido de um nome: não há
@@ -85,87 +81,6 @@ impl Casca {
     }
 }
 
-/// `true` se `e` é o que se lê no lugar de um registo descartado.
-pub fn descartado(e: &Episode) -> bool {
-    e.attrs.contains_key(DESCARTADO_ATTR)
-}
-
-/// Um conjunto de LSN, em intervalos `[de, ate)` por ordem e sem se tocarem.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "Vec<(Lsn, Lsn)>", into = "Vec<(Lsn, Lsn)>")]
-pub struct Intervalos(Vec<(Lsn, Lsn)>);
-
-impl Intervalos {
-    /// Junta um LSN maior do que todos os que já cá estão.
-    pub fn acrescentar(&mut self, lsn: Lsn) {
-        match self.0.last_mut() {
-            Some((_, ate)) if *ate == lsn => *ate += 1,
-            ultimo => {
-                debug_assert!(ultimo.is_none_or(|u| u.1 < lsn));
-                self.0.push((lsn, lsn + 1));
-            }
-        }
-    }
-
-    /// Junta os de `outros`, que podem sobrepor-se a estes.
-    pub fn unir(&mut self, outros: &Self) {
-        let mut todos = std::mem::take(&mut self.0);
-        todos.extend_from_slice(&outros.0);
-        todos.sort_unstable();
-        for (de, ate) in todos {
-            match self.0.last_mut() {
-                Some(u) if de <= u.1 => u.1 = u.1.max(ate),
-                _ => self.0.push((de, ate)),
-            }
-        }
-    }
-
-    pub fn contem(&self, lsn: Lsn) -> bool {
-        let i = self.0.partition_point(|(_, ate)| *ate <= lsn);
-        self.0.get(i).is_some_and(|(de, _)| *de <= lsn)
-    }
-
-    /// `true` se algum LSN de `[de, ate)` está cá.
-    pub fn toca(&self, de: Lsn, ate: Lsn) -> bool {
-        let i = self.0.partition_point(|(_, a)| *a <= de);
-        self.0.get(i).is_some_and(|(d, _)| *d < ate)
-    }
-
-    pub fn quantos(&self) -> u64 {
-        self.0.iter().map(|(de, ate)| ate - de).sum()
-    }
-
-    /// O primeiro LSN a seguir ao último que cá está.
-    pub fn fim(&self) -> Lsn {
-        self.0.last().map_or(0, |(_, ate)| *ate)
-    }
-
-    pub fn vazio(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (Lsn, Lsn)> + '_ {
-        self.0.iter().copied()
-    }
-}
-
-impl From<Intervalos> for Vec<(Lsn, Lsn)> {
-    fn from(i: Intervalos) -> Self {
-        i.0
-    }
-}
-
-impl TryFrom<Vec<(Lsn, Lsn)>> for Intervalos {
-    type Error = String;
-
-    fn try_from(v: Vec<(Lsn, Lsn)>) -> Result<Self, String> {
-        let em_ordem = v.windows(2).all(|p| p[0].1 < p[1].0) && v.iter().all(|(de, ate)| de < ate);
-        em_ordem
-            .then_some(Self(v))
-            .ok_or_else(|| "intervalos de LSN fora de ordem ou vazios".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,22 +102,5 @@ mod tests {
         let b = c.payload();
         assert_eq!(Casca::ler(&b[..b.len() - 1]), None);
         assert!(crate::canonical_hash_storage_payload_v6(1, 2, &b[..b.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn intervalos() {
-        let mut i = Intervalos::default();
-        [1, 2, 3, 7, 9, 10]
-            .into_iter()
-            .for_each(|l| i.acrescentar(l));
-        assert_eq!(i.quantos(), 6);
-        let dentro: Vec<_> = (0..12).filter(|l| i.contem(*l)).collect();
-        assert_eq!(dentro, [1, 2, 3, 7, 9, 10]);
-        assert!(i.toca(4, 8) && !i.toca(4, 7) && !i.toca(11, 99) && i.toca(0, 2));
-        let mut j = Intervalos::try_from(vec![(3, 8), (20, 21)]).unwrap();
-        j.unir(&i);
-        assert_eq!(Vec::from(j), [(1, 8), (9, 11), (20, 21)]);
-        assert!(Intervalos::try_from(vec![(3, 8), (8, 9)]).is_err());
-        assert!(serde_json::from_str::<Intervalos>("[[5,5]]").is_err());
     }
 }

@@ -279,6 +279,11 @@ impl EpisodeStateMachine {
         }
     }
 
+    /// O que o snapshot de agora cobre, para [`pronto_a_descartar`].
+    pub fn fotografado(&self) -> Fotografado {
+        Fotografado(self.state.clone())
+    }
+
     /// Regista quem avalia as condições (ver [`ConditionHook`]).
     pub fn with_condition_hook(mut self, hook: ConditionHook) -> Self {
         self.on_condition = Some(hook);
@@ -831,6 +836,53 @@ impl EpisodeStateMachine {
         st.current_snapshot = Some((meta.clone(), total));
         self.persist_sm_meta(&st)
     }
+}
+
+/// Até onde vai o snapshot de um nó.
+#[derive(Clone)]
+pub struct Fotografado(Arc<Mutex<SmState>>);
+
+impl Fotografado {
+    /// Quantos episódios tem, e o índice da última entrada do raft que cobre.
+    fn agora(&self) -> Option<(u64, u64)> {
+        let st = self.0.lock().unwrap();
+        let (meta, total) = st.current_snapshot.as_ref()?;
+        Some((*total, meta.last_log_id?.index))
+    }
+}
+
+/// Prepara um nó para apagar conteúdo que saiu por ordens anteriores ao LSN `ate`.
+///
+/// O snapshot tem de cobrir essas ordens: feito antes e enviado depois, levava as
+/// faltas sem a ordem que as explica, e o nó que o instalasse decidia escritas
+/// condicionais sobre outro estado. E o que o raft guarda para reenviar também tem o
+/// conteúdo, por isso deita-se fora até aí. `false` se ainda não deu.
+pub async fn pronto_a_descartar(
+    raft: &HeraclitusRaft,
+    fotografado: &Fotografado,
+    ate: heraclitus_core::Lsn,
+) -> Result<bool, String> {
+    let cobre = || fotografado.agora().filter(|(total, _)| *total >= ate);
+    if cobre().is_none() {
+        raft.trigger()
+            .snapshot()
+            .await
+            .map_err(|e| format!("snapshot: {e}"))?;
+        for _ in 0..100 {
+            if cobre().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    let Some((_, indice)) = cobre() else {
+        return Ok(false);
+    };
+    raft.trigger()
+        .purge_log(indice)
+        .await
+        .map_err(|e| format!("limpar o log do consenso: {e}"))?;
+    Ok(true)
 }
 
 fn erro_de_snapshot(e: impl std::fmt::Display) -> StorageError<NodeId> {

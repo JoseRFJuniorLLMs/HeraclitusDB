@@ -816,6 +816,10 @@ pub(crate) fn initialize_legacy_policy_from_log(
 }
 
 pub(crate) fn same_replicated_episode(a: &Episode, b: &Episode) -> Result<bool, HeraclitusError> {
+    // Um dos nós já descartou o conteúdo e o outro ainda não.
+    if casca::descartado(a) || casca::descartado(b) {
+        return Ok((a.id, a.ts_hlc) == (b.id, b.ts_hlc));
+    }
     let encode = |ep: &Episode| {
         bincode::serde::encode_to_vec(ep, BINCODE_CFG)
             .map_err(|e| HeraclitusError::Serialization(e.to_string()))

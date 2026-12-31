@@ -45,6 +45,8 @@ pub struct ReplicationHandle {
     submit: tokio::sync::mpsc::Sender<Submit>,
     raft: HeraclitusRaft,
     node_id: NodeId,
+    fotografado: consensus::Fotografado,
+    executor: tokio::runtime::Handle,
 }
 
 impl ReplRouter for ReplicationHandle {
@@ -69,6 +71,21 @@ impl ReplRouter for ReplicationHandle {
             "role": role,
             "leader": leader,
         })
+    }
+
+    fn lidera(&self) -> bool {
+        self.raft.metrics().borrow().current_leader == Some(self.node_id)
+    }
+
+    fn pronto_a_descartar(&self, ate: Lsn) -> Result<bool, HeraclitusError> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (raft, fotografado) = (self.raft.clone(), self.fotografado.clone());
+        self.executor.spawn(async move {
+            let _ = tx.send(consensus::pronto_a_descartar(&raft, &fotografado, ate).await);
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .map_err(|_| HeraclitusError::StorageEngine("o consenso não respondeu".into()))?
+            .map_err(HeraclitusError::StorageEngine)
     }
 }
 
@@ -183,6 +200,7 @@ pub async fn spawn(
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft sm durável: {e}")))?
         .with_apply_hook(hook)
         .with_condition_hook(condicao);
+    let fotografado = sm.fotografado();
     let store = FileRaftLog::open(&raft_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?
         .seguindo(&sm);
@@ -304,6 +322,8 @@ pub async fn spawn(
         submit: tx,
         raft: node.raft.clone(),
         node_id: cfg.node_id,
+        fotografado,
+        executor: tokio::runtime::Handle::current(),
     });
     Ok((
         handle,

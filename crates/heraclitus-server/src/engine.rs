@@ -3,6 +3,9 @@
 
 use heraclitus_compliance::{ComplianceDashboardSnapshot, RegulatoryState, RequirementEffect};
 use heraclitus_core::condicao::Condicao;
+use heraclitus_core::retencao::{
+    posteriores, reservado as da_retencao, Intervalos, Ordem, ORDEM_AGENTE,
+};
 use heraclitus_core::vm::{ConsistencyVirtualMachine, VmInstruction, VmState, VmVersion};
 use heraclitus_core::{
     Episode, EventKind, HeraclitusConfig, HeraclitusError, Lsn, ProductPoint, SegmentId,
@@ -187,6 +190,22 @@ fn recusar_keystore_perdida(ks: &KeyStore, log: &AnyLog) -> Result<(), Heraclitu
     ))
 }
 
+fn agora_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// As classes de registos que nem o apagamento de um titular nem a retenção levam.
+fn classe_a_guardar(e: &Episode) -> bool {
+    e.attrs.get("retention.class").is_some_and(|classe| {
+        matches!(
+            classe.as_str(),
+            "incident_evidence" | "permanent_archive" | "classified_information" | "legal_hold"
+        )
+    })
+}
+
 /// Kinds da meta-auditoria (`audit_query`, `audit_admin`,
 /// `audit_admin_strict`). O relatório de acessos do titular só aceita estes.
 const AUDIT_KINDS: &[&str] = &["AuditQuery", "AuditAdmin"];
@@ -235,10 +254,14 @@ fn is_audit_reserved(episode: &Episode) -> bool {
 const PRIVACIDADE_RESERVADA: &str =
     "o kind PrivacyErasureReceipt e o agente heraclitus-privacy são reservados ao apagamento de titulares";
 
+const RETENCAO_RESERVADA: &str =
+    "os tipos RetentionPolicy, RetentionApplied e Discarded e o agente heraclitus-retention são reservados à retenção";
+
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
+pub mod retencao;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
 mod busca;
@@ -443,6 +466,7 @@ pub struct Engine {
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
     vigia: crate::vigia::Vigia,
+    retencao: retencao::Retencao,
     limites: Arc<crate::limites::Limites>,
 }
 
@@ -469,6 +493,13 @@ pub trait ReplRouter: Send + Sync {
     ) -> Result<Option<Lsn>, HeraclitusError>;
     /// Estado do nó no cluster (papel, líder atual, membros) para `/state`.
     fn status(&self) -> serde_json::Value;
+    /// `true` se é este nó que manda agora.
+    fn lidera(&self) -> bool;
+    /// Prepara este nó para apagar do disco conteúdo que saiu por ordens anteriores
+    /// ao LSN `ate`: o snapshot tem de já as incluir, senão um nó atrasado recebia as
+    /// falhas antes das ordens que as explicam; e o que o consenso guardou para
+    /// reenviar também tem o conteúdo. `false` se ainda não está pronto.
+    fn pronto_a_descartar(&self, ate: Lsn) -> Result<bool, HeraclitusError>;
 }
 
 /// O hash com que um reenvio se reconhece.
@@ -569,6 +600,9 @@ impl<T: View> View for Shared<T> {
     // que nenhuma view os suporta.
     fn state_hash(&self) -> Option<[u8; 32]> {
         self.0.read().unwrap().state_hash()
+    }
+    fn esquecer(&mut self, saem: &Intervalos) -> bool {
+        self.0.write().unwrap().esquecer(saem)
     }
 }
 
@@ -716,6 +750,8 @@ impl Engine {
             health
         });
 
+        let ordens = retencao::ordens(&log)?;
+
         // O índice de atributos abre ANTES do replay das views, para os dois
         // serem alimentados na MESMA passagem pelo log (boot.md P1-C,
         // conferido em 2026-10-02 — antes o log era varrido e decifrado duas
@@ -734,6 +770,12 @@ impl Engine {
         } else {
             0
         };
+        if attr_desde > 0 {
+            let saiu = posteriores(&ordens, attr_desde);
+            if saiu.toca(0, attr_desde) {
+                attr_indice.esquecer(&saiu);
+            }
+        }
         let mut attr_alimentado = false;
 
         // The slow phase on a big log: replay the tail into every view. The
@@ -741,6 +783,7 @@ impl Engine {
         let registry = {
             let p = boot.phase("Replay das views a partir do log");
             let mut registry = ViewRegistry::open(&config.data_dir)?;
+            registry.descartes(ordens.clone());
             registry.register(Box::new(Shared(graph.clone())));
             for view in busca.iter().flat_map(|b| b.views()) {
                 registry.register(view);
@@ -843,6 +886,7 @@ impl Engine {
                     // último LSN já aplicado (inclusivo). Começar nele fazia o
                     // primeiro lote nunca vir vazio, e o índice inteiro era
                     // regravado em cada arranque mesmo sem nada novo.
+                    let fora = posteriores(&ordens, 0);
                     let mut cur = if idx.has_applied() || !idx.is_empty() {
                         idx.watermark().saturating_add(1)
                     } else {
@@ -861,7 +905,7 @@ impl Engine {
                         }
                         let last = batch.last().unwrap().0;
                         for (lsn, ep) in &batch {
-                            if vm_bridge::is_hvm(ep) {
+                            if vm_bridge::is_hvm(ep) || fora.contem(*lsn) {
                                 continue; // H-VM frame — fora do índice attr.
                             }
                             idx.apply(*lsn, ep);
@@ -951,6 +995,7 @@ impl Engine {
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
             limite_de_recusas: Default::default(),
             vigia: Default::default(),
+            retencao: retencao::Retencao::nova(&ordens),
             limites: crate::limites::Limites::novos(config.client_limits),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
@@ -1163,6 +1208,9 @@ impl Engine {
         );
         self.views.lock().unwrap().apply(lsn, episode);
         self.attr.write().unwrap().apply(lsn, episode);
+        if let Some(ordem) = Ordem::ler(lsn, episode) {
+            self.aplicar_ordem(&ordem);
+        }
         // Count/byte eviction is safe only AFTER synchronous view publication.
         !agent_evidence
     }
@@ -2749,7 +2797,7 @@ impl Engine {
                 token.operation_id()
             )));
         }
-        if agent_id == "heraclitus-admin" {
+        if agent_id == "heraclitus-admin" || agent_id == ORDEM_AGENTE {
             return Err(HeraclitusError::Config(
                 "administrative journal cannot be shredded".into(),
             ));
@@ -2839,7 +2887,7 @@ impl Engine {
                 break;
             };
             for (lsn, ep) in &batch {
-                if !vm_bridge::is_hvm(ep) {
+                if !vm_bridge::is_hvm(ep) && !self.descartado(*lsn) {
                     rebuilt.apply(*lsn, ep);
                 }
             }
@@ -2895,62 +2943,14 @@ impl Engine {
                 "crypto-shred bloqueado: estado regulatório inválido: {error}"
             ))
         })?;
-        if let Some(record) =
-            state.decisions.iter().find(|record| {
-                record.decision.context.subject_id == agent_id
-                    && record.decision.requirements.iter().any(|requirement| {
-                        requirement.effect == RequirementEffect::PreventDestruction
-                    })
-            })
+        if let Some((_, motivo)) = self
+            .titulares_a_guardar(&state, agora_ms())
+            .into_iter()
+            .find(|(titular, _)| titular == agent_id)
         {
             return Err(HeraclitusError::Config(format!(
-                "crypto-shred bloqueado pela decisão regulatória {}",
-                record.decision.decision_id
+                "crypto-shred bloqueado {motivo}"
             )));
-        }
-        // `RetainForSeconds` é uma obrigação de retenção mínima (o dashboard
-        // conta-a como "Retention Exception" ao lado de `PreventDestruction`)
-        // e a SPEC-0046 §34 manda o crypto-shred respeitar as obrigações
-        // legais ANTES de destruir a chave. Antes só `PreventDestruction`
-        // vetava: uma avaliação persistida com retenção de um ano deixava o
-        // shred destruir a chave um minuto depois (auditoria recursiva
-        // 2026-10-03, iteração 2). A decisão não traz início de retenção
-        // explícito, por isso a janela ancora no carimbo com que o log gravou
-        // a própria avaliação: a obrigação nunca começa DEPOIS de ser
-        // registada, logo a âncora só pode sobre-proteger (fail-closed).
-        // Avaliação ilegível ou sem carimbo também veta.
-        let agora_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        for record in state
-            .decisions
-            .iter()
-            .filter(|record| record.decision.context.subject_id == agent_id)
-        {
-            let Some(segundos) = record
-                .decision
-                .requirements
-                .iter()
-                .filter_map(|requirement| match requirement.effect {
-                    RequirementEffect::RetainForSeconds { seconds } => Some(seconds),
-                    _ => None,
-                })
-                .max()
-            else {
-                continue;
-            };
-            let expirada = self
-                .ts_ms(record.lsn)
-                .filter(|registada_ms| *registada_ms != 0)
-                .is_some_and(|registada_ms| {
-                    agora_ms >= registada_ms.saturating_add(segundos.saturating_mul(1000))
-                });
-            if !expirada {
-                return Err(HeraclitusError::Config(format!(
-                    "crypto-shred bloqueado pela retenção de {segundos}s da decisão regulatória {}",
-                    record.decision.decision_id
-                )));
-            }
         }
 
         let active_holds: Vec<_> = state
@@ -2991,15 +2991,7 @@ impl Engine {
                         "crypto-shred bloqueado pelo LegalHold {hold_id}"
                     )));
                 }
-                if episode.attrs.get("retention.class").is_some_and(|class| {
-                    matches!(
-                        class.as_str(),
-                        "incident_evidence"
-                            | "permanent_archive"
-                            | "classified_information"
-                            | "legal_hold"
-                    )
-                }) {
+                if classe_a_guardar(episode) {
                     return Err(HeraclitusError::Config(format!(
                         "crypto-shred bloqueado pela classe de retenção no LSN {lsn}"
                     )));
@@ -3017,6 +3009,45 @@ impl Engine {
             cursor = last_lsn.saturating_add(1);
         }
         Ok(ja_apagado)
+    }
+
+    /// Os titulares cujos registos uma decisão regulatória manda guardar, e porquê.
+    ///
+    /// `RetainForSeconds` é uma obrigação de retenção mínima (SPEC-0046 §34). A
+    /// decisão não diz quando começa, por isso conta-se desde que foi gravada: a
+    /// obrigação nunca começa depois disso, logo só pode guardar a mais. Uma
+    /// avaliação sem carimbo legível também guarda.
+    fn titulares_a_guardar(
+        &self,
+        estado: &RegulatoryState,
+        agora_ms: u64,
+    ) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        for r in &estado.decisions {
+            let id = &r.decision.decision_id;
+            let efeitos = || r.decision.requirements.iter().map(|q| &q.effect);
+            let motivo = if efeitos().any(|e| *e == RequirementEffect::PreventDestruction) {
+                format!("pela decisão regulatória {id}")
+            } else {
+                let prazo = efeitos().filter_map(|e| match e {
+                    RequirementEffect::RetainForSeconds { seconds } => Some(*seconds),
+                    _ => None,
+                });
+                let Some(segundos) = prazo.max() else {
+                    continue;
+                };
+                let expirada = self
+                    .ts_ms(r.lsn)
+                    .filter(|ms| *ms != 0)
+                    .is_some_and(|ms| agora_ms >= ms.saturating_add(segundos.saturating_mul(1000)));
+                if expirada {
+                    continue;
+                }
+                format!("pela retenção de {segundos}s da decisão regulatória {id}")
+            };
+            v.push((r.decision.context.subject_id.clone(), motivo));
+        }
+        v
     }
 
     /// Append + synchronously index into memtable AND views.
@@ -3061,6 +3092,9 @@ impl Engine {
         }
         if is_audit_reserved(episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
+        }
+        if da_retencao(episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
         }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
@@ -3133,6 +3167,9 @@ impl Engine {
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
+        if da_retencao(&episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3180,6 +3217,9 @@ impl Engine {
         }
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
+        }
+        if da_retencao(&episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
         }
         if key.is_empty() {
             // O `EventId` é gerado por `Episode::new` ANTES de chegar aqui, e
@@ -3966,11 +4006,13 @@ impl QueryBackend for Engine {
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // R9: capado como o LogBackend de referência — um scan sem teto
         // materializava o log inteiro num Vec (OOM em logs grandes).
-        heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
             0,
             as_of.unwrap_or(u64::MAX),
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,
-        )?)
+        )?)?;
+        self.esconder(&mut linhas);
+        Ok(linhas)
     }
 
     /// Snapshot do grafo temporal materializado (a view incremental, sem replay).
@@ -3981,11 +4023,13 @@ impl QueryBackend for Engine {
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // Windowed + capped: segment pruning makes a time slice cheap, and the
         // QUERY_SCAN_CAP keeps a broad scan from exhausting memory (§query guard).
-        heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
             from,
             to,
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,
-        )?)
+        )?)?;
+        self.esconder(&mut linhas);
+        Ok(linhas)
     }
 
     fn scan_builtin_eq(
@@ -4009,6 +4053,7 @@ impl QueryBackend for Engine {
                         return None;
                     }
                     rows.retain(|(lsn, _)| *lsn < bound);
+                    self.esconder(&mut rows);
                     Some(PrunedScanResult {
                         rows,
                         stats: Some(stats),

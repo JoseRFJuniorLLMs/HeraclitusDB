@@ -1,0 +1,654 @@
+//! A retenção: regras, passagens e o conteúdo a sair do disco.
+//!
+//! Uma passagem tem dois tempos. Primeiro grava-se a [`Ordem`] no log, com os LSN
+//! que saem: a partir daí nada os mostra. Depois, e quantas vezes for preciso, cada
+//! nó apaga do disco o que as ordens mandam. Uma queda entre os dois não perde nada,
+//! porque as ordens estão no log.
+
+use super::*;
+use heraclitus_core::retencao::{descartado, reservado, Intervalos, Ordem, ORDEM_AGENTE};
+use heraclitus_log::v6::Descartado;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const REGRA_KIND: &str = "RetentionPolicy";
+/// Quantos registos leva uma ordem, no máximo: tem de caber numa mensagem.
+const POR_ORDEM: u64 = 500_000;
+const DIA_MS: u64 = 86_400_000;
+
+/// O que sai, e ao fim de quanto tempo.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Regra {
+    pub name: String,
+    /// Só os registos deste tipo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Só os registos com este atributo e este valor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr: Option<(String, String)>,
+    /// Contados desde que o registo foi gravado.
+    pub days: u32,
+}
+
+/// O que uma regra apanhou numa passagem.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Apanhados {
+    pub rule: String,
+    pub before_ms: u64,
+    pub records: u64,
+    /// Ficaram, embora a regra os apanhasse: suspensão legal ou obrigação de guardar.
+    pub kept: u64,
+    /// Os registos do log que mandaram sair estes. Vazio numa simulação.
+    pub orders: Vec<Lsn>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Retencao {
+    /// Tudo o que já se mandou sair.
+    fora: RwLock<Intervalos>,
+    /// Há ordens cujo conteúdo ainda não saiu todo do disco.
+    por_apagar: AtomicBool,
+    /// Uma passagem de cada vez.
+    vez: Mutex<()>,
+}
+
+impl Regra {
+    fn validar(&self) -> Result<(), HeraclitusError> {
+        let mau = |m: &str| Err(HeraclitusError::Config(format!("regra de retenção: {m}")));
+        if self.name.is_empty()
+            || self.name.len() > 64
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return mau("o nome tem de ter 1 a 64 letras sem acento, algarismos, '-', '_' ou '.'");
+        }
+        if self.days == 0 {
+            return mau("o prazo mínimo é um dia");
+        }
+        if self.kind.is_none() && self.attr.is_none() {
+            return mau("diga o tipo de registo, um atributo, ou os dois");
+        }
+        // O que o índice não guarda obrigava a ler o log inteiro em cada passagem, e
+        // uma regra que nunca apanha nada parecia estar a funcionar.
+        let valores = self.kind.iter().chain(self.attr.iter().map(|(_, v)| v));
+        for v in valores {
+            if v != v.trim() || !heraclitus_index_attr::valor_indexavel(v) {
+                return mau(&format!(
+                    "o valor '{v}' não está no índice, por ser comprido ou comum demais"
+                ));
+            }
+        }
+        if let Some(kind) = &self.kind {
+            let e = Episode::new("", EventKind::Custom(kind.clone()), Vec::new());
+            if nunca_sai(&e) {
+                return mau(&format!("os registos do tipo {kind} nunca se descartam"));
+            }
+        }
+        Ok(())
+    }
+
+    fn episodio(&self, quem: &str, tirar: bool) -> Result<Episode, HeraclitusError> {
+        let corpo =
+            serde_json::to_vec(self).map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+        let mut e = Episode::new(ORDEM_AGENTE, EventKind::Custom(REGRA_KIND.into()), corpo);
+        e.attrs.insert("retention.rule".into(), self.name.clone());
+        e.attrs.insert("retention.set_by".into(), quem.into());
+        if tirar {
+            e.attrs.insert("retention.removed".into(), "true".into());
+        }
+        Ok(e)
+    }
+}
+
+/// O que fica mesmo que uma regra o apanhe: o rasto de quem fez o quê, e o que o
+/// próprio banco precisa de reler.
+fn nunca_sai(e: &Episode) -> bool {
+    e_auditoria(e)
+        || is_privacy_reserved(e)
+        || is_compliance_reserved(e)
+        || is_sentinel_reserved(e)
+        || reservado(e)
+        || vm_bridge::is_hvm(e)
+        || matches!(
+            &e.kind,
+            EventKind::Custom(k) if k == "AdminIntent"
+                || k == "AdminResult"
+                || k == REGRA_KIND
+                || kind_fora_do_indice_attr(k)
+        )
+        || matches!(e.kind, EventKind::DemotionReceipt)
+}
+
+/// As ordens que estão no log, por LSN.
+pub(super) fn ordens(log: &AnyLog) -> Result<Vec<(Lsn, Intervalos)>, HeraclitusError> {
+    Ok(registos_da_retencao(log)?
+        .into_iter()
+        .filter_map(|(lsn, e)| Ordem::ler(lsn, &e).map(|o| (lsn, o.saem)))
+        .collect())
+}
+
+/// O que a retenção escreveu no log. Os segmentos que não têm nada dela não se lêem.
+fn registos_da_retencao(log: &AnyLog) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+    if log.v6_arc().is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(log
+        .scan_builtin_eq_capped("agent_id", ORDEM_AGENTE, 0, u64::MAX, usize::MAX)?
+        .map(|(v, _)| v)
+        .unwrap_or_default())
+}
+
+impl Retencao {
+    pub(super) fn nova(ordens: &[(Lsn, Intervalos)]) -> Self {
+        Self {
+            fora: RwLock::new(heraclitus_core::retencao::posteriores(ordens, 0)),
+            // Uma queda pode ter deixado conteúdo por apagar.
+            por_apagar: AtomicBool::new(!ordens.is_empty()),
+            vez: Mutex::default(),
+        }
+    }
+
+    fn fora(&self) -> std::sync::RwLockReadGuard<'_, Intervalos> {
+        self.fora.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Engine {
+    /// `true` se a retenção mandou sair o registo `lsn`.
+    pub fn descartado(&self, lsn: Lsn) -> bool {
+        self.retencao.fora().contem(lsn)
+    }
+
+    /// Quantos registos a retenção já mandou sair.
+    pub fn descartados(&self) -> u64 {
+        self.retencao.fora().quantos()
+    }
+
+    /// Tira das linhas de uma consulta o que a retenção mandou sair, mesmo que o
+    /// conteúdo ainda esteja no disco.
+    pub(super) fn esconder(&self, linhas: &mut Vec<(Lsn, Episode)>) {
+        let fora = self.retencao.fora();
+        linhas.retain(|(lsn, e)| !fora.contem(*lsn) && !descartado(e));
+    }
+
+    /// Uma ordem chegou ao log: os índices esquecem o que ela manda sair.
+    pub(super) fn aplicar_ordem(&self, ordem: &Ordem) {
+        self.retencao
+            .fora
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .unir(&ordem.saem);
+        self.attr.write().unwrap().esquecer(&ordem.saem);
+        if let Some(b) = &self.busca {
+            b.esquecer_recentes();
+        }
+        self.retencao.por_apagar.store(true, Ordering::Release);
+    }
+
+    /// As regras em vigor, por nome.
+    pub fn regras_de_retencao(&self) -> Result<Vec<Regra>, HeraclitusError> {
+        let mut regras = BTreeMap::new();
+        for (lsn, e) in registos_da_retencao(&self.log)? {
+            if !matches!(&e.kind, EventKind::Custom(k) if k == REGRA_KIND) {
+                continue;
+            }
+            let r: Regra = serde_json::from_slice(&e.content).map_err(|erro| {
+                HeraclitusError::Serialization(format!("regra de retenção no LSN {lsn}: {erro}"))
+            })?;
+            if e.attrs.contains_key("retention.removed") {
+                regras.remove(&r.name);
+            } else {
+                regras.insert(r.name.clone(), r);
+            }
+        }
+        Ok(regras.into_values().collect())
+    }
+
+    /// Cria a regra, ou muda a que tem o mesmo nome.
+    pub fn definir_retencao(&self, quem: &str, regra: &Regra) -> Result<Lsn, HeraclitusError> {
+        regra.validar()?;
+        if self.log.v6_arc().is_none() {
+            return Err(HeraclitusError::Config(
+                "a retenção precisa do formato v6; migre a base primeiro".into(),
+            ));
+        }
+        self.append_internal(regra.episodio(quem, false)?)
+    }
+
+    pub fn tirar_retencao(&self, quem: &str, nome: &str) -> Result<Lsn, HeraclitusError> {
+        let regras = self.regras_de_retencao()?;
+        let regra = regras.iter().find(|r| r.name == nome).ok_or_else(|| {
+            HeraclitusError::Config(format!("não há nenhuma regra de retenção chamada '{nome}'"))
+        })?;
+        self.append_internal(regra.episodio(quem, true)?)
+    }
+
+    /// Aplica as regras. Com `simular` só diz o que sairia.
+    ///
+    /// Num cluster só o líder o faz; os outros nós aplicam as ordens dele.
+    pub fn passar_retencao(&self, simular: bool) -> Result<Vec<Apanhados>, HeraclitusError> {
+        self.passar_retencao_em(agora_ms(), simular)
+    }
+
+    pub(super) fn passar_retencao_em(
+        &self,
+        agora: u64,
+        simular: bool,
+    ) -> Result<Vec<Apanhados>, HeraclitusError> {
+        let regras = self.regras_de_retencao()?;
+        if regras.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _vez = self.retencao.vez.lock().unwrap_or_else(|e| e.into_inner());
+        if self.attr_incompleto() {
+            return Err(HeraclitusError::Config(
+                "o índice de atributos está incompleto; a retenção não sabe o que apanha".into(),
+            ));
+        }
+        let guardas = Guardas::ler(self, agora)?;
+        let mut fora = self.retencao.fora().clone();
+        let mut resultado = Vec::new();
+        for r in regras {
+            let antes_de = agora.saturating_sub(u64::from(r.days) * DIA_MS);
+            let mut feito = Apanhados {
+                rule: r.name.clone(),
+                before_ms: antes_de,
+                ..Default::default()
+            };
+            let mut ordem = Ordem {
+                regra: r.name.clone(),
+                antes_de_ms: antes_de,
+                saem: Intervalos::default(),
+            };
+            let fim = self.lsn_em(antes_de);
+            for lsn in self.candidatos(&r, fim)? {
+                if fora.contem(lsn) {
+                    continue;
+                }
+                // O que não se consegue ler não se sabe o que é.
+                let Some((_, e)) = self.log.read(lsn)? else {
+                    continue;
+                };
+                if e.ts_hlc >> 16 >= antes_de || nunca_sai(&e) || descartado(&e) {
+                    continue;
+                }
+                if guardas.guarda(lsn, &e) {
+                    feito.kept += 1;
+                    continue;
+                }
+                feito.records += 1;
+                ordem.saem.acrescentar(lsn);
+                if ordem.saem.quantos() >= POR_ORDEM {
+                    fora.unir(&ordem.saem);
+                    if !simular {
+                        feito.orders.push(self.append_internal(ordem.episodio())?);
+                    }
+                    ordem.saem = Intervalos::default();
+                }
+            }
+            if !ordem.saem.is_empty() {
+                fora.unir(&ordem.saem);
+                if !simular {
+                    feito.orders.push(self.append_internal(ordem.episodio())?);
+                }
+            }
+            if feito.records > 0 && !simular {
+                tracing::info!(
+                    regra = %feito.rule,
+                    registos = feito.records,
+                    guardados = feito.kept,
+                    "retenção: registos descartados"
+                );
+            }
+            resultado.push(feito);
+        }
+        Ok(resultado)
+    }
+
+    /// Os LSN antes de `fim` que a regra apanha, por ordem. Podem já ter saído.
+    fn candidatos(&self, r: &Regra, fim: Lsn) -> Result<Vec<Lsn>, HeraclitusError> {
+        let sem_indice = || {
+            HeraclitusError::Config(format!(
+                "o índice não sabe responder à regra de retenção '{}'",
+                r.name
+            ))
+        };
+        // Sem um único registo do tipo ou do atributo, o campo é desconhecido.
+        let do_campo = |campo: &str, valor: &str| {
+            if !self.attr.read().unwrap().conhece_campo(campo) {
+                return Ok(Some(Vec::new()));
+            }
+            self.attr_lookup_lsns(campo, valor, Some(fim))
+        };
+        let por_tipo = r
+            .kind
+            .as_ref()
+            .map(|k| do_campo("_kind", k)?.ok_or_else(sem_indice))
+            .transpose()?;
+        let por_atributo = r
+            .attr
+            .as_ref()
+            .map(|(c, v)| do_campo(c, v)?.ok_or_else(sem_indice))
+            .transpose()?;
+        Ok(match (por_tipo, por_atributo) {
+            (Some(a), Some(b)) => {
+                let b: HashSet<_> = b.into_iter().collect();
+                a.into_iter().filter(|l| b.contains(l)).collect()
+            }
+            (Some(v), None) | (None, Some(v)) => v,
+            (None, None) => Vec::new(),
+        })
+    }
+
+    /// Apaga do disco deste nó o que as ordens já mandaram sair. `None` se não havia
+    /// nada para fazer, ou se ainda não se pode.
+    pub fn apagar_descartados(&self) -> Result<Option<Descartado>, HeraclitusError> {
+        if !self.retencao.por_apagar.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _vez = self.retencao.vez.lock().unwrap_or_else(|e| e.into_inner());
+        let log = self.log.so_v6()?;
+        self.retencao.por_apagar.store(false, Ordering::Release);
+        let r = (|| {
+            // As ordens têm de estar no disco antes de faltar o que elas levam.
+            let fora = {
+                let fora = self.retencao.fora().clone();
+                self.log.flush()?;
+                fora
+            };
+            if let Some(router) = self.replication.get() {
+                if !router.pronto_a_descartar(log.head())? {
+                    self.retencao.por_apagar.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+            }
+            let feito = log.descartar(&fora)?;
+            // Os índices em disco também têm o conteúdo.
+            {
+                let mut views = self.views.lock().unwrap();
+                views.refazer_as_marcadas(&self.log)?;
+            }
+            self.checkpoint_views()?;
+            self.checkpoint_attr()?;
+            Ok(Some(feito))
+        })();
+        // Suspensões levantadas, ficheiros que alguém ainda lia e erros: da próxima.
+        let resta = match &r {
+            Ok(Some(f)) => !f.suspensos.is_empty() || f.por_apagar > 0,
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if resta {
+            self.retencao.por_apagar.store(true, Ordering::Release);
+        }
+        r
+    }
+}
+
+/// O que obriga a guardar um registo, seja qual for a regra.
+struct Guardas {
+    suspensoes: Vec<(Lsn, Lsn)>,
+    titulares: HashSet<String>,
+}
+
+impl Guardas {
+    fn ler(engine: &Engine, agora: u64) -> Result<Self, HeraclitusError> {
+        let estado =
+            RegulatoryState::replay(engine.log.as_ref(), engine.log.head()).map_err(|e| {
+                HeraclitusError::Config(format!(
+                    "retenção parada: estado regulatório inválido: {e}"
+                ))
+            })?;
+        let segmentos = engine
+            .log
+            .so_v6()?
+            .manifest()
+            .segments_v2
+            .into_iter()
+            .filter(|d| d.retention.legal_hold)
+            .map(|d| (d.first_lsn, d.last_lsn));
+        Ok(Self {
+            suspensoes: estado
+                .active_holds()
+                .map(|r| (r.hold.scope.lsn_start, r.hold.scope.lsn_end))
+                .chain(segmentos)
+                .collect(),
+            titulares: engine
+                .titulares_a_guardar(&estado, agora)
+                .into_iter()
+                .map(|(titular, _)| titular)
+                .collect(),
+        })
+    }
+
+    fn guarda(&self, lsn: Lsn, e: &Episode) -> bool {
+        self.suspensoes
+            .iter()
+            .any(|(de, ate)| *de <= lsn && lsn <= *ate)
+            || self.titulares.contains(&e.agent_id)
+            || classe_a_guardar(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heraclitus_core::HeraclitusConfig;
+    use heraclitus_query::execute;
+
+    fn abrir(dir: &std::path::Path) -> Engine {
+        Engine::open(&HeraclitusConfig {
+            data_dir: dir.into(),
+            audit_admin: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn registo(kind: &str, n: u64) -> Episode {
+        let mut e = Episode::new(
+            format!("orgao-{}", n % 3),
+            EventKind::Custom(kind.into()),
+            format!("conteudo {n}").into_bytes(),
+        );
+        e.attrs.insert("processo".into(), format!("p-{n}"));
+        e
+    }
+
+    fn regra(name: &str, kind: &str, days: u32) -> Regra {
+        Regra {
+            name: name.into(),
+            kind: Some(kind.into()),
+            attr: None,
+            days,
+        }
+    }
+
+    fn quantos(e: &Engine, kind: &str) -> usize {
+        execute(&format!("MATCH (n:{kind}) RETURN n"), e)
+            .unwrap()
+            .as_array()
+            .map_or(0, Vec::len)
+    }
+
+    const DEPOIS: u64 = 40 * DIA_MS;
+
+    #[test]
+    fn a_retencao_leva_so_o_que_a_regra_apanha() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = abrir(dir.path());
+        for n in 0..20 {
+            e.append(registo(if n % 2 == 0 { "Sessao" } else { "Processo" }, n))
+                .unwrap();
+        }
+        let antes = e.log.so_v6().unwrap().estado_duravel().unwrap();
+        assert!(e.passar_retencao(false).unwrap().is_empty());
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 30))
+            .unwrap();
+
+        // Ainda não passou o prazo.
+        assert_eq!(e.passar_retencao(false).unwrap()[0].records, 0);
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, true).unwrap();
+        assert_eq!((v[0].records, v[0].orders.len()), (10, 0));
+        assert_eq!(quantos(&e, "Sessao"), 10);
+
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!((v[0].records, v[0].orders.len()), (10, 1));
+        // Deixa de se ver logo, ainda antes de sair do disco.
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 10));
+        assert!(e
+            .attr_lookup_lsns("processo", "p-4", None)
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!(v[0].records, 0);
+
+        let feito = e.apagar_descartados().unwrap().unwrap();
+        assert_eq!(feito.registos, 10);
+        assert_eq!(e.apagar_descartados().unwrap(), None);
+        let hash = e.graph_state_hash();
+        let confere = |e: &Engine| {
+            assert_eq!((quantos(e, "Sessao"), quantos(e, "Processo")), (0, 10));
+            assert_eq!(quantos(e, "Discarded"), 0);
+            assert_eq!(e.descartados(), 10);
+            let (_, vazio) = e.log.read(4).unwrap().unwrap();
+            assert!(descartado(&vazio) && vazio.content.is_empty());
+            let v = execute("MATCH (n) WHERE n.processo = \"p-4\" RETURN n", e).unwrap();
+            assert_eq!(v.as_array().map_or(0, Vec::len), 0);
+        };
+        confere(&e);
+        let pacote = e.evidencia(&[4, 5]).unwrap();
+        let chave = heraclitus_proof::ChavePublica::ler(&e.chave_publica().unwrap()).unwrap();
+        let (_, r) = heraclitus_proof::conferir(&pacote, &chave).unwrap();
+        assert_eq!(r[0].conteudo, heraclitus_proof::Conteudo::Descartado);
+        assert_eq!(r[1].conteudo, heraclitus_proof::Conteudo::EmClaro);
+        let agora = e.log.so_v6().unwrap().estado_duravel().unwrap();
+        let prova = e
+            .log
+            .so_v6()
+            .unwrap()
+            .prova_de_consistencia(antes.tamanho, agora.tamanho)
+            .unwrap();
+        assert!(heraclitus_proof::arvore::verificar_consistencia(
+            antes.tamanho,
+            agora.tamanho,
+            &antes.raiz,
+            &agora.raiz,
+            &prova
+        ));
+        drop(e);
+
+        let e = abrir(dir.path());
+        confere(&e);
+        assert_eq!(e.graph_state_hash(), hash);
+        drop(e);
+        // E também sem os índices guardados.
+        std::fs::remove_dir_all(dir.path().join("views")).unwrap();
+        let e = abrir(dir.path());
+        confere(&e);
+        assert_eq!(e.graph_state_hash(), hash);
+        assert_eq!(
+            e.regras_de_retencao().unwrap(),
+            [regra("sessoes", "Sessao", 30)]
+        );
+        e.tirar_retencao("jose", "sessoes").unwrap();
+        assert!(e.regras_de_retencao().unwrap().is_empty());
+        assert!(e.tirar_retencao("jose", "sessoes").is_err());
+    }
+
+    /// A queda entre a ordem e o disco: o arranque ainda encontra o conteúdo.
+    #[test]
+    fn uma_ordem_por_cumprir_cumpre_se_depois() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = abrir(dir.path());
+        for n in 0..6 {
+            e.append(registo("Sessao", n)).unwrap();
+        }
+        e.checkpoint_attr().unwrap();
+        e.checkpoint_views().unwrap();
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        let hash = e.graph_state_hash();
+        drop(e);
+        let e = abrir(dir.path());
+        assert_eq!((quantos(&e, "Sessao"), e.graph_state_hash()), (0, hash));
+        assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 6);
+    }
+
+    #[test]
+    fn a_suspensao_legal_e_a_auditoria_ficam() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = abrir(dir.path());
+        for n in 0..6 {
+            let mut r = registo("Sessao", n);
+            if n == 5 {
+                r.attrs
+                    .insert("retention.class".into(), "permanent_archive".into());
+            }
+            e.append(r).unwrap();
+        }
+        let log = e.log.so_v6().unwrap();
+        log.seal_active().unwrap();
+        log.set_legal_hold_range(0, 5, true).unwrap();
+        for n in 6..9 {
+            e.append(registo("Sessao", n)).unwrap();
+        }
+        e.audit_admin("backup", true, "jose");
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!((v[0].records, v[0].kept), (3, 6));
+        assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 3);
+        log.set_legal_hold_range(0, 5, false).unwrap();
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!((v[0].records, v[0].kept), (5, 1));
+        for kind in [
+            "AuditAdmin",
+            "RetentionPolicy",
+            "RetentionApplied",
+            "LegalHold",
+        ] {
+            assert!(
+                e.definir_retencao("jose", &regra("x", kind, 1)).is_err(),
+                "{kind}"
+            );
+        }
+        for (name, days) in [("", 1), ("com espaço", 1), ("x", 0)] {
+            assert!(e
+                .definir_retencao("jose", &regra(name, "Sessao", days))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn um_cliente_nao_manda_descartar_nem_forja_uma_casca() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = abrir(dir.path());
+        e.append(registo("Sessao", 1)).unwrap();
+        let ordem = Ordem {
+            regra: "x".into(),
+            antes_de_ms: 0,
+            saem: vec![(0, 1)].try_into().unwrap(),
+        };
+        let mut sem_agente = ordem.episodio();
+        sem_agente.agent_id = "cliente".into();
+        let casca = heraclitus_log::casca::Casca {
+            id: heraclitus_core::EventId::new(),
+            ts_hlc: 1,
+            folha: [0; 32],
+        };
+        for mau in [ordem.episodio(), sem_agente, casca.episodio()] {
+            assert!(e.append(mau.clone()).is_err());
+            assert!(e.append_idempotent(mau.clone(), "k").is_err());
+            assert!(e.validar_append(&mau, "").is_err());
+        }
+        let gql = "CREATE (n:Discarded {__heraclitus_discarded: 'ab'}) RETURN n";
+        assert!(execute(gql, &e).is_err());
+        assert_eq!(e.descartados(), 0);
+    }
+}

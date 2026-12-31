@@ -3779,6 +3779,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -3842,6 +3843,7 @@ dependencies = [
  "heraclitus-manifold",
  "heraclitus-memtable",
  "heraclitus-platform",
+ "heraclitus-proof",
  "heraclitus-proto",
  "heraclitus-query",
  "heraclitus-raft",

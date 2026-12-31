@@ -14,6 +14,7 @@
 //! O planeador de queries usa `lookup` para resolver `WHERE n.<campo> = "v"` sem
 //! varrer a janela (ver heraclitus-query::plan).
 
+use heraclitus_core::retencao::{descartado, Intervalos};
 use heraclitus_core::{CanonicalKeyCodec, Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_views::View;
 use serde::{Deserialize, Serialize};
@@ -1436,6 +1437,12 @@ impl View for AttrIndex {
 
     fn apply(&mut self, lsn: Lsn, event: &Episode) {
         *self.dirty.get_mut() = true;
+        // Do que a retenção descartou não há nada a procurar.
+        if descartado(event) {
+            self.inner.watermark = self.inner.watermark.max(lsn);
+            self.inner.applied = true;
+            return;
+        }
         // SPEC-0085: AgentEvidence is already durably indexed by its dedicated
         // evidence plane. Duplicating its high-cardinality envelope into the
         // generic AttrIndex lets a denied-action flood allocate RAM without
@@ -1565,6 +1572,48 @@ impl View for AttrIndex {
     fn reset(&mut self) {
         self.inner = ResidentSnapshot::default();
         *self.dirty.get_mut() = true;
+    }
+
+    /// Refaz os dicionários: os valores que só o que saiu tinha não podem ficar
+    /// neles, nem no ficheiro do checkpoint.
+    fn esquecer(&mut self, saem: &Intervalos) -> bool {
+        let velho = std::mem::take(&mut self.inner);
+        let novo = &mut self.inner;
+        novo.watermark = velho.watermark;
+        novo.applied = velho.applied;
+        let fica = |mut v: Vec<Lsn>| {
+            v.retain(|l| !saem.contem(*l));
+            v.shrink_to_fit();
+            v
+        };
+        for (chave, lsns) in velho.exact {
+            let lsns = fica(lsns);
+            if lsns.is_empty() {
+                continue;
+            }
+            if let Some((campo, valor)) = velho.dictionary.decode(chave) {
+                novo.exact
+                    .insert(novo.dictionary.intern(campo, valor), lsns);
+            }
+        }
+        for (campo, por_valor) in velho.numeric {
+            let por_valor: BTreeMap<_, _> = por_valor
+                .into_iter()
+                .map(|(k, v)| (k, fica(v)))
+                .filter(|(_, v)| !v.is_empty())
+                .collect();
+            // Um campo com valores numéricos também os tem no índice exacto.
+            let id = velho
+                .dictionary
+                .fields
+                .get(campo)
+                .and_then(|c| novo.dictionary.fields.id(c));
+            if let (Some(id), false) = (id, por_valor.is_empty()) {
+                novo.numeric.insert(id, por_valor);
+            }
+        }
+        *self.dirty.get_mut() = true;
+        true
     }
 }
 
@@ -1961,6 +2010,36 @@ mod tests {
         assert_eq!(re.lookup("cnpj", "11222333000144"), &[0]);
         assert_eq!(re.lookup("nome", "ALFA SA"), &[1]);
         assert_eq!(re.watermark(), 1);
+    }
+
+    #[test]
+    fn esquecer_e_como_nunca_ter_aplicado() {
+        let saem = Intervalos::try_from(vec![(0, 3), (5, 6), (9, 10)]).unwrap();
+        let (mut a, mut b) = (AttrIndex::new(), AttrIndex::new());
+        for n in 0..12u64 {
+            let mut e = Episode::new(format!("ag{}", n % 3), EventKind::Observation, vec![]);
+            e.attrs.insert("valor".into(), format!("{}.5", n % 5));
+            e.attrs.insert("unico".into(), format!("so-o-{n}"));
+            a.apply(n, &e);
+            if !saem.contem(n) {
+                b.apply(n, &e);
+            }
+        }
+        assert!(a.esquecer(&saem));
+        assert_eq!(a.keys(), b.keys());
+        assert_eq!(a.lookup("unico", "so-o-1"), &[] as &[Lsn]);
+        assert_eq!(a.lookup("_agent", "ag0"), b.lookup("_agent", "ag0"));
+        let tudo = (Bound::Unbounded, Bound::Unbounded);
+        assert_eq!(
+            a.lookup_range("valor", tudo.0, tudo.1),
+            b.lookup_range("valor", tudo.0, tudo.1)
+        );
+        // Nem no ficheiro ficam os valores que saíram.
+        let d = tempfile::tempdir().unwrap();
+        a.save(d.path()).unwrap();
+        let bytes = std::fs::read(d.path().join(SNAPSHOT_FILE)).unwrap();
+        let tem = |s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        assert!(tem("so-o-4") && !tem("so-o-2") && !tem("so-o-9"));
     }
 
     #[test]

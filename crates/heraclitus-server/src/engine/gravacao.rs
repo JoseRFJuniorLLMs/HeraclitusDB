@@ -457,6 +457,12 @@ mod tests {
         fn status(&self) -> serde_json::Value {
             serde_json::Value::Null
         }
+        fn lidera(&self) -> bool {
+            true
+        }
+        fn pronto_a_descartar(&self, _: Lsn) -> Result<bool, HeraclitusError> {
+            Ok(true)
+        }
     }
 
     #[test]

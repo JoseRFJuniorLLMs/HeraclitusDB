@@ -227,6 +227,17 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
                 "o registo não confere com a árvore de histórico",
             );
         }
+        // Uma casca não mexe em raiz nenhuma: só o log diz se foi mandada fazer.
+        for lsn in p.cascas() {
+            if !engine.descartado(lsn) {
+                vigia.falha(
+                    engine,
+                    lsn,
+                    lsn + 1,
+                    "o conteúdo do registo foi retirado sem uma ordem da retenção",
+                );
+            }
+        }
         vigia.mudar(|r| {
             r.records += lidos as u64;
             r.position = p.proximo();
@@ -360,6 +371,20 @@ mod tests {
             .prometheus_metrics()
             .unwrap()
             .contains("heraclitus_scrub_failures 1"));
+    }
+
+    /// Quem mexe no disco pode trocar um registo por uma casca sem mudar raiz nenhuma.
+    #[test]
+    fn um_descarte_sem_ordem_e_um_alarme() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        encher(&engine, 25);
+        let log = engine.log.v6_arc().unwrap();
+        log.descartar(&vec![(3, 5)].try_into().unwrap()).unwrap();
+        uma_volta(&engine);
+        let r = engine.vigia().resumo();
+        assert_eq!(r.failures, 2, "{r:?}");
+        assert!(r.last_failure.unwrap().contains("sem uma ordem"));
     }
 
     #[test]
