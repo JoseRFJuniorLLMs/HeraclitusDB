@@ -780,6 +780,8 @@ pub struct HeraclitusConfig {
     /// O HSM onde está a chave que assina o estado, em vez de um ficheiro. Pede a
     /// feature `hsm` no servidor.
     pub signing_hsm: Option<SigningHsm>,
+    /// Aceitar registos assinados por quem os envia. `None`: desligado.
+    pub authors: Option<AuthorsConfig>,
     /// O fuso das datas escritas sem fuso, em consultas e em `valid_from`/
     /// `valid_to`: `Z` (o default) ou um deslocamento como `-03:00`. Não segue o
     /// horário de verão; onde ele existe, escreva o fuso em cada data.
@@ -849,6 +851,22 @@ pub enum RaftTransport {
     /// gRPC/tonic sobre os mesmos tipos serde — a superfície unificada do
     /// servidor (requer a feature `replication`).
     Grpc,
+}
+
+/// Quem pode dizer de quem é cada chave de autor, e o que só entra assinado.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorsConfig {
+    /// As chaves públicas de quem inscreve autores.
+    pub registrars: Vec<String>,
+    /// Os tipos de registo que só entram assinados. `"*"` são todos.
+    #[serde(default)]
+    pub require: Vec<String>,
+    /// O nome desta base que os autores assinam. `None`: o que está na chave
+    /// pública dela. Num cluster cada servidor tem a sua, e este tem de ser o
+    /// mesmo em todos.
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 /// Como chegar ao HSM que guarda a chave de assinatura.
@@ -999,6 +1017,7 @@ impl Default for HeraclitusConfig {
             modules: Vec::new(),
             signing_dir: None,
             signing_hsm: None,
+            authors: None,
             default_utc_offset: "Z".into(),
             sentinel: SentinelConfig::default(),
         }

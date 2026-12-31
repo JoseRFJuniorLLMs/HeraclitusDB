@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod assinatura;
+pub mod autoria;
 pub mod provider;
 pub use provider::*;
 

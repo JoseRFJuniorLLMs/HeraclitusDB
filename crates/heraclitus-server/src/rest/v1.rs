@@ -19,6 +19,8 @@ pub(super) fn rotas(engine: Arc<Engine>) -> Router<Arc<Engine>> {
         .route("/v1/query", post(consultar))
         .route("/v1/prove", post(provar))
         .route("/v1/state", get(estado))
+        .route("/v1/authors", post(declarar))
+        .route("/v1/authors/*name", get(autor))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         // Uma recusa por alcance só se sabe depois de o serviço responder.
         .layer(middleware::from_fn(move |req: Request, next: Next| {
@@ -208,6 +210,48 @@ async fn estado(
     };
     match Grpc::new(engine)
         .signed_state(pedido(principal, pergunta))
+        .await
+    {
+        Ok(r) => json_cru(r.into_inner().json),
+        Err(s) => erro(s),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaracao {
+    statement: String,
+}
+
+/// `POST /v1/authors` com `{"statement": "..."}`: uma mudança assinada na chave de
+/// um autor.
+async fn declarar(
+    State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    corpo: Result<Json<Declaracao>, JsonRejection>,
+) -> Response {
+    let Json(Declaracao { statement: note }) = match corpo {
+        Ok(c) => c,
+        Err(e) => return mau(e.body_text()),
+    };
+    match Grpc::new(engine)
+        .submit_author_key(pedido(principal, pb::AuthorKeyStatement { note }))
+        .await
+    {
+        Ok(r) if r.get_ref().deduplicated => Json(gravado(r.get_ref())).into_response(),
+        Ok(r) => (StatusCode::CREATED, Json(gravado(r.get_ref()))).into_response(),
+        Err(s) => erro(s),
+    }
+}
+
+/// `GET /v1/authors/{nome}`: as chaves que esse autor já teve, e de quando a quando.
+async fn autor(
+    State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    match Grpc::new(engine)
+        .author_keys(pedido(principal, pb::AuthorKeysRequest { name }))
         .await
     {
         Ok(r) => json_cru(r.into_inner().json),

@@ -23,6 +23,11 @@ service Heraclitus {
   // Hands the server a state it signed, now with the cosignatures of the
   // witnesses. From then on evidence can be asked against it.
   rpc SubmitWitnessedState (WitnessedState) returns (WitnessedStateAccepted);
+  // A signed change to the key of an author: enroll, rotate or revoke. It becomes
+  // a record of the log like any other.
+  rpc SubmitAuthorKey (AuthorKeyStatement) returns (AppendResponse);
+  // Every key an author has had, and since when.
+  rpc AuthorKeys (AuthorKeysRequest) returns (AuthorKeysResponse);
   rpc Recall (RecallRequest) returns (QueryResponse);
   rpc Subscribe (SubscribeRequest) returns (stream EventMessage);
   rpc Snapshot (SnapshotRequest) returns (SnapshotResponse);
@@ -53,6 +58,14 @@ message AppendRequest {
   // Empty = open on that side.
   string valid_from = 13;
   string valid_to = 14;
+  // The signature of whoever submits the record. Needs an idempotency_key.
+  AuthorSignature author = 30;
+}
+// Over what was submitted: docs/md/FORMATO_DAS_PROVAS.md, section 7.
+message AuthorSignature {
+  string name = 1;
+  uint64 signed_at_ms = 2;
+  bytes signature = 3; // Ed25519
 }
 // "The latest record whose attribute `attr` is `value` is still `last_lsn`."
 message Expect {
@@ -101,6 +114,10 @@ message ConsistencyResponse { repeated bytes proof = 1; }
 
 message WitnessedState { string note = 1; }
 message WitnessedStateAccepted { uint64 size = 1; }
+
+message AuthorKeyStatement { string note = 1; }
+message AuthorKeysRequest { string name = 1; }
+message AuthorKeysResponse { string json = 1; }
 
 message QueryRequest { string gql = 1; }    // GQL subset incl. EXPLAIN/AS OF
 message QueryResponse { string json = 1; }  // rows (or plan text) as JSON

@@ -111,6 +111,7 @@ impl AppendOptions {
             }),
             valid_from: self.valid_from,
             valid_to: self.valid_to,
+            author: None,
         }
     }
 }
@@ -253,8 +254,29 @@ impl Client {
         content: &[u8],
         opts: AppendOptions,
     ) -> Result<AppendResult, tonic::Status> {
-        let request = self.req(opts.pedido(agent_id, content));
+        self.append_request(opts.pedido(agent_id, content)).await
+    }
+
+    /// Envia um pedido já montado, como os que o `heraclitus-author` assina.
+    pub async fn append_request(
+        &mut self,
+        pedido: pb::AppendRequest,
+    ) -> Result<AppendResult, tonic::Status> {
+        let request = self.req(pedido);
         Ok(resultado(self.inner.append(request).await?.into_inner()))
+    }
+
+    /// Entrega uma mudança assinada na chave de um autor.
+    pub async fn submit_author_key(&mut self, note: &str) -> Result<AppendResult, tonic::Status> {
+        let request = self.req(pb::AuthorKeyStatement { note: note.into() });
+        let r = self.inner.submit_author_key(request).await?;
+        Ok(resultado(r.into_inner()))
+    }
+
+    /// As chaves que um autor já teve, e de quando a quando, em JSON.
+    pub async fn author_keys(&mut self, name: &str) -> Result<String, tonic::Status> {
+        let request = self.req(pb::AuthorKeysRequest { name: name.into() });
+        Ok(self.inner.author_keys(request).await?.into_inner().json)
     }
 
     /// Grava todos os itens, seguidos, ou nenhum. Com `receipt`, o segundo valor é

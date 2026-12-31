@@ -225,6 +225,8 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
         // O serviço por trás de `/v1` volta a exigir o papel que cada pedido pede.
         ["v1", "events"] => Some(AccessRole::Writer),
         ["v1", "query" | "prove" | "state"] => Some(AccessRole::Reader),
+        ["v1", "authors"] => Some(AccessRole::Writer),
+        ["v1", "authors", ..] => Some(AccessRole::Reader),
         // Leituras — o mesmo conjunto que o gRPC classifica como Auditor.
         ["metrics"] | ["stats"] | ["state"] | ["atributos"] | ["diff"] | ["sql"] => {
             Some(AccessRole::Auditor)

@@ -238,6 +238,7 @@ const PRIVACIDADE_RESERVADA: &str =
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
+mod autoria;
 mod gravacao;
 mod testemunhas;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
@@ -371,6 +372,7 @@ pub struct Engine {
     replication: std::sync::OnceLock<Arc<dyn ReplRouter>>,
     /// Quem assina o estado do log. `None` no formato antigo, que não tem árvore.
     notario: Option<gravacao::Notario>,
+    autores: Option<autoria::Autores>,
     /// O fuso das datas que chegam sem fuso.
     fuso: heraclitus_core::data::Fuso,
     /// R16: serializa o par (ler head → append) das escritas H-VM, para que
@@ -507,6 +509,8 @@ fn hash_do_pedido(
 fn marcar_com_chave(episode: &mut Episode, key: &str) -> Result<(), HeraclitusError> {
     let mut attrs = episode.attrs.clone();
     attrs.remove(PRINCIPAL_ATTR);
+    // O mesmo envio assinado outra vez, a outra hora, é o mesmo envio.
+    attrs.remove(autoria::ATRIBUTO_PROVA);
     let hash = hash_do_pedido(episode, &attrs)?;
     episode
         .attrs
@@ -678,6 +682,7 @@ impl Engine {
         };
 
         let notario = gravacao::Notario::abrir(config, &log)?;
+        let autores = autoria::Autores::abrir(config, &log)?;
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;
@@ -938,6 +943,7 @@ impl Engine {
             audit_queries: config.audit_queries,
             audit_admin: config.audit_admin,
             notario,
+            autores,
             fuso: config.fuso()?,
             replication: std::sync::OnceLock::new(),
             hvm_lock: Mutex::new(()),
@@ -2750,6 +2756,12 @@ impl Engine {
                 token.operation_id()
             )));
         }
+        if agent_id == heraclitus_crypto::autoria::AGENTE_DECLARACAO {
+            // Sem elas nenhuma assinatura de nenhum autor se conferia mais.
+            return Err(HeraclitusError::Config(
+                "as chaves dos autores não são de nenhum titular e não se apagam".into(),
+            ));
+        }
         if agent_id == "heraclitus-admin" {
             return Err(HeraclitusError::Config(
                 "administrative journal cannot be shredded".into(),
@@ -3063,6 +3075,9 @@ impl Engine {
         if is_audit_reserved(episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
+        if autoria::is_author_reserved(episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3134,6 +3149,9 @@ impl Engine {
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
+        if autoria::is_author_reserved(&episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3181,6 +3199,9 @@ impl Engine {
         }
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
+        }
+        if autoria::is_author_reserved(&episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
         }
         if key.is_empty() {
             // O `EventId` é gerado por `Episode::new` ANTES de chegar aqui, e
@@ -3271,6 +3292,7 @@ impl Engine {
                 })?;
             let mut sem_principal = episode.attrs.clone();
             sem_principal.remove(PRINCIPAL_ATTR);
+            sem_principal.remove(autoria::ATRIBUTO_PROVA);
             let payload_hash = hash_do_pedido(episode, &sem_principal)?;
             let hash_com_principal = hash_do_pedido(episode, &episode.attrs)?;
             let mut legacy = blake3::Hasher::new();
@@ -4469,6 +4491,7 @@ impl QueryBackend for Engine {
         for (k, v) in props {
             attrs.insert(k.clone(), v.as_text());
         }
+        self.exigir_autoria(&kind)?;
         let mut e = Episode::new("gql", kind, Vec::new());
         e.attrs = attrs.into_iter().collect();
         Engine::append(self, e)

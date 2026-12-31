@@ -137,7 +137,10 @@ pub const IDEMPOTENCY_HASH_FIELD: &str = "__heraclitus_idempotency_hash";
 fn fora_do_indice(campo: &str) -> bool {
     matches!(
         campo,
-        IDEMPOTENCY_HASH_FIELD | "__heraclitus_evidence_commitment" | "__heraclitus_evidence_salt"
+        IDEMPOTENCY_HASH_FIELD
+            | "__heraclitus_evidence_commitment"
+            | "__heraclitus_evidence_salt"
+            | "__heraclitus_author_proof"
     )
 }
 

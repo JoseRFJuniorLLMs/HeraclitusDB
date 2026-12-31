@@ -104,7 +104,7 @@ impl Engine {
                 proximo.saturating_sub(1)
             )));
         }
-        self.pacote(lsns, &estado, &nota)
+        self.pacote(&self.com_declaracoes(lsns, proximo)?, &estado, &nota)
     }
 
     /// Como [`Engine::estado_assinado`], do último estado com testemunhas.

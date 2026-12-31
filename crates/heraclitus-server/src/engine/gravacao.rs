@@ -4,6 +4,7 @@
 use super::*;
 use crate::auth::Principal;
 use heraclitus_crypto::assinatura::{ChaveDeEstado, Cofre};
+use heraclitus_crypto::autoria::{Autoria, ATRIBUTO_CHAVE};
 use heraclitus_log::v6::{EstadoDaArvore, Provado};
 
 /// Um registo por gravar, como o cliente o pediu.
@@ -12,6 +13,8 @@ pub struct Pedido {
     /// Chave de idempotência; vazia se não há.
     pub chave: String,
     pub condicao: Option<Condicao>,
+    /// A assinatura de quem o envia.
+    pub autoria: Option<Autoria>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,11 +202,17 @@ impl Engine {
         }
         let mut episodios = Vec::with_capacity(pedidos.len());
         let mut chaves = Vec::with_capacity(pedidos.len());
+        let mut autorias = Vec::with_capacity(pedidos.len());
         let mut condicoes = Vec::new();
-        for p in pedidos {
-            self.validar_append(&p.episodio, &p.chave)?;
-            chaves.push(principal.autorizar_escrita(self, &p.episodio, &p.chave)?);
+        for mut p in pedidos {
+            self.validar_pedido(&p)?;
+            let propria = principal.autorizar_escrita(self, &p.episodio, &p.chave)?;
+            chaves.push(match &p.autoria {
+                Some(a) => self.marcar_autor(&mut p.episodio, a),
+                None => propria,
+            });
             episodios.push(p.episodio);
+            autorias.push(p.autoria);
             if let Some(c) = p.condicao {
                 Self::validar_condicao(&c)?;
                 condicoes.push(Condicao {
@@ -212,6 +221,24 @@ impl Engine {
                 });
             }
         }
+        self.gravar_episodios(episodios, chaves, condicoes, |episodios| {
+            episodios
+                .iter_mut()
+                .zip(&autorias)
+                .filter_map(|(e, a)| Some(self.conferir_autoria(e, a.as_ref()?)))
+                .collect()
+        })
+    }
+
+    /// O resto de [`Engine::gravar_junto`]. `conferir` corre quando já se sabe que
+    /// o lote não é uma repetição, e pode juntar condições.
+    pub(super) fn gravar_episodios(
+        &self,
+        mut episodios: Vec<Episode>,
+        chaves: Vec<String>,
+        mut condicoes: Vec<Condicao>,
+        conferir: impl FnOnce(&mut [Episode]) -> Result<Vec<Condicao>, HeraclitusError>,
+    ) -> Result<Vec<Gravado>, HeraclitusError> {
         let mut distintas = std::collections::HashSet::new();
         if let Some(k) = chaves
             .iter()
@@ -238,6 +265,7 @@ impl Engine {
         if let Some(repetidos) = self.lote_ja_gravado(&episodios, &chaves)? {
             return Ok(repetidos);
         }
+        condicoes.extend(conferir(&mut episodios)?);
         let originais = self.replication.get().map(|_| episodios.clone());
         for (e, k) in episodios.iter_mut().zip(&chaves) {
             if !k.is_empty() {
@@ -338,6 +366,12 @@ impl Engine {
     fn condicao_falhada(&self, condicoes: &[Condicao]) -> Result<HeraclitusError, HeraclitusError> {
         for c in condicoes {
             let ultimo = self.ultima_versao(c)?;
+            if ultimo != c.ultimo && c.atributo == ATRIBUTO_CHAVE {
+                return Ok(HeraclitusError::NotReady(format!(
+                    "a chave de {} mudou durante a gravação; tente outra vez",
+                    c.valor
+                )));
+            }
             if ultimo != c.ultimo {
                 return Ok(HeraclitusError::ConditionFailed {
                     atributo: c.atributo.clone(),
@@ -352,14 +386,23 @@ impl Engine {
         ))
     }
 
-    /// Grava um pedido: solto se não tem condição, exclusivo se tem.
+    /// Grava um pedido: solto se não tem condição nem assinatura, exclusivo se tem.
     pub fn gravar(&self, principal: &Principal, p: Pedido) -> Result<Gravado, HeraclitusError> {
-        if p.condicao.is_none() {
+        if p.condicao.is_none() && p.autoria.is_none() {
+            self.exigir_autoria(&p.episodio.kind)?;
             return self
                 .append_de(principal, p.episodio, &p.chave)
                 .map(|(lsn, repetido, id)| Gravado { lsn, repetido, id });
         }
-        self.gravar_junto(principal, vec![p])?
+        let chave = p.chave.clone();
+        self.gravar_junto(principal, vec![p])
+            .map_err(|e| match e {
+                // A do pedido, e não a que sai do alcance ou do autor.
+                HeraclitusError::IdempotencyConflict { .. } => {
+                    HeraclitusError::IdempotencyConflict { key: chave }
+                }
+                e => e,
+            })?
             .pop()
             .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
     }
@@ -382,12 +425,13 @@ impl Engine {
     pub fn evidencia(&self, lsns: &[Lsn]) -> Result<String, HeraclitusError> {
         let notario = self.notario()?;
         let log = self.log.so_v6()?;
+        let lsns = self.com_declaracoes(lsns, Lsn::MAX)?;
         let Some(ultimo) = lsns.iter().max() else {
             return Err(HeraclitusError::Query("nenhum registo pedido".into()));
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;
-        self.pacote(lsns, &estado, &notario.assinar(&estado)?)
+        self.pacote(&lsns, &estado, &notario.assinar(&estado)?)
     }
 
     /// O pacote com estes registos, provados contra `estado`, que é o de `nota`.
@@ -462,15 +506,15 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::Weak;
 
     /// O consenso de um líder acabado de eleger: entre o pedido entrar e ser
     /// aplicado, aplica-se o que o líder anterior já tinha comitado.
-    struct LiderNovo {
-        engine: Weak<Engine>,
-        por_aplicar: Mutex<Vec<Episode>>,
+    pub(in crate::engine) struct LiderNovo {
+        pub engine: Weak<Engine>,
+        pub por_aplicar: Mutex<Vec<Episode>>,
     }
 
     impl ReplRouter for LiderNovo {
@@ -550,6 +594,7 @@ mod tests {
                     episodio: e(k),
                     chave: k.into(),
                     condicao: None,
+                    autoria: None,
                 })
                 .into()
         };

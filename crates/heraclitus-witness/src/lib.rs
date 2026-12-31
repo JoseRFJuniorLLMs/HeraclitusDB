@@ -133,7 +133,7 @@ impl Testemunha {
         let esperada = ChaveDeTestemunha::ler(&texto).map_err(|e| mau(e.to_string()))?;
         let quem = assinatura::abrir_ficheiro(&dir.join("witness.key"))?;
         let chave = ChaveComNome::nova(esperada.nome(), Papel::Testemunha, quem)?;
-        if chave.publica() != esperada.texto() {
+        if chave.publica().to_string() != esperada.texto() {
             return Err(mau("witness.key e witness.pub não são da mesma testemunha"));
         }
         Self::com(dir, chave, None)
@@ -161,7 +161,8 @@ impl Testemunha {
     fn com(dir: &Path, chave: ChaveComNome, trava: Option<std::fs::File>) -> std::io::Result<Self> {
         Ok(Self {
             dir: dir.into(),
-            publica: ChaveDeTestemunha::ler(&chave.publica()).map_err(|e| mau(e.to_string()))?,
+            publica: ChaveDeTestemunha::ler(&chave.publica().to_string())
+                .map_err(|e| mau(e.to_string()))?,
             chave,
             vez: Mutex::new(()),
             _trava: trava,

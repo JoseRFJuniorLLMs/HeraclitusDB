@@ -145,4 +145,5 @@ tracing-appender = { workspace = true }
 
 [dev-dependencies]
 futures = "0.3"
+heraclitus-proof = { workspace = true }
 tempfile = { workspace = true }

@@ -87,22 +87,23 @@ pub fn criar_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Papel {
-    /// O estado de uma base (`signed-note`, tipo 1).
-    Base = 1,
+    /// Notas (`signed-note`, tipo 1): o estado de uma base, a chave de um autor. A
+    /// primeira linha de cada nota diz de que é.
+    Nota = 1,
     /// Ter visto o estado de outra base (`tlog-cosignature`, tipo 4).
     Testemunha = 4,
 }
 
-/// Uma chave com o nome por que os outros a conhecem.
-#[derive(Clone)]
-pub struct ChaveComNome {
+/// Uma chave pública com o nome por que os outros a conhecem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publica {
     nome: String,
     papel: Papel,
-    quem: Arc<dyn Assinante>,
+    chave: [u8; 32],
 }
 
-impl ChaveComNome {
-    pub fn nova(nome: &str, papel: Papel, quem: Arc<dyn Assinante>) -> io::Result<Self> {
+impl Publica {
+    fn nova(nome: &str, papel: Papel, chave: [u8; 32]) -> io::Result<Self> {
         if nome.is_empty()
             || nome.len() > 255
             || nome.contains(|c: char| c.is_whitespace() || c.is_control() || c == '+')
@@ -112,13 +113,40 @@ impl ChaveComNome {
         Ok(Self {
             nome: nome.into(),
             papel,
-            quem,
+            chave,
         })
+    }
+
+    /// Lê uma chave pública escrita como sai do `Display`.
+    pub fn ler(texto: &str, papel: Papel) -> io::Result<Self> {
+        let ilegivel = || mau("chave pública ilegível");
+        let mut partes = texto.trim().splitn(3, '+');
+        let (Some(nome), Some(id), Some(dados)) = (partes.next(), partes.next(), partes.next())
+        else {
+            return Err(ilegivel());
+        };
+        let dados = de_base64(dados).ok_or_else(ilegivel)?;
+        let (Some(&tipo), Ok(chave)) = (dados.first(), dados.get(1..).unwrap_or(&[]).try_into())
+        else {
+            return Err(ilegivel());
+        };
+        if tipo != papel as u8 {
+            return Err(mau("esta chave pública serve para outra coisa"));
+        }
+        let k = Self::nova(nome, papel, chave)?;
+        if k.identificacao() != id {
+            return Err(mau("a identificação não é a desta chave"));
+        }
+        Ok(k)
+    }
+
+    pub fn nome(&self) -> &str {
+        &self.nome
     }
 
     fn dados(&self) -> Vec<u8> {
         let mut d = vec![self.papel as u8];
-        d.extend_from_slice(&self.quem.publica());
+        d.extend_from_slice(&self.chave);
         d
     }
 
@@ -130,48 +158,80 @@ impl ChaveComNome {
         [h[0], h[1], h[2], h[3]]
     }
 
-    /// `nome+identificação+base64(papel || chave)`: o que se entrega a quem confere.
-    pub fn publica(&self) -> String {
-        let id: String = self.id().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{}+{id}+{}", self.nome, base64(&self.dados()))
+    /// Os oito caracteres por que duas pessoas confirmam que falam da mesma chave.
+    pub fn identificacao(&self) -> String {
+        self.id().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn conferir(&self, mensagem: &[u8], assinatura: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ED25519, self.chave)
+            .verify(mensagem, assinatura)
+            .is_ok()
+    }
+
+    /// Se uma destas linhas é a assinatura desta chave sobre `texto`.
+    pub(crate) fn assinou(&self, texto: &str, linhas: &str) -> bool {
+        let inicio = format!("— {} ", self.nome);
+        linhas.lines().any(|l| {
+            l.strip_prefix(&inicio)
+                .and_then(de_base64)
+                .and_then(|d| Some((*d.first_chunk::<4>()?, d[4..].to_vec())))
+                .is_some_and(|(id, s)| id == self.id() && self.conferir(texto.as_bytes(), &s))
+        })
+    }
+}
+
+/// `nome+identificação+base64(papel || chave)`: o que se entrega a quem confere.
+impl std::fmt::Display for Publica {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (id, dados) = (self.identificacao(), base64(&self.dados()));
+        write!(f, "{}+{id}+{dados}", self.nome)
+    }
+}
+
+/// Uma chave privada com o nome por que os outros a conhecem.
+#[derive(Clone)]
+pub struct ChaveComNome {
+    publica: Publica,
+    quem: Arc<dyn Assinante>,
+}
+
+impl ChaveComNome {
+    pub fn nova(nome: &str, papel: Papel, quem: Arc<dyn Assinante>) -> io::Result<Self> {
+        Ok(Self {
+            publica: Publica::nova(nome, papel, quem.publica())?,
+            quem,
+        })
+    }
+
+    pub fn publica(&self) -> &Publica {
+        &self.publica
+    }
+
+    pub(crate) fn assinar_bytes(&self, mensagem: &[u8]) -> io::Result<[u8; 64]> {
+        self.quem.assinar(mensagem)
     }
 
     fn linha(&self, antes: &[u8], mensagem: &[u8]) -> io::Result<String> {
-        let mut s = self.id().to_vec();
+        let mut s = self.publica.id().to_vec();
         s.extend_from_slice(antes);
         s.extend_from_slice(&self.quem.assinar(mensagem)?);
-        Ok(format!("— {} {}\n", self.nome, base64(&s)))
+        Ok(format!("— {} {}\n", self.publica.nome, base64(&s)))
     }
 
     /// A linha com que esta chave assina o texto de uma nota.
-    fn assinar(&self, texto: &str) -> io::Result<String> {
+    pub(crate) fn assinar(&self, texto: &str) -> io::Result<String> {
         self.linha(&[], texto.as_bytes())
     }
 
     /// A linha com que uma testemunha diz que viu este estado a esta hora
     /// (segundos desde 1970).
     pub fn testemunhar(&self, texto: &str, hora: u64) -> io::Result<String> {
-        if self.papel != Papel::Testemunha {
+        if self.publica.papel != Papel::Testemunha {
             return Err(mau("esta chave não é de uma testemunha"));
         }
         let mensagem = format!("cosignature/v1\ntime {hora}\n{texto}");
         self.linha(&hora.to_be_bytes(), mensagem.as_bytes())
-    }
-
-    /// Se uma destas linhas é a assinatura desta chave sobre `texto`.
-    fn assinou(&self, texto: &str, linhas: &str) -> bool {
-        let inicio = format!("— {} ", self.nome);
-        linhas.lines().any(|l| {
-            l.strip_prefix(&inicio)
-                .and_then(de_base64)
-                .and_then(|d| Some((*d.first_chunk::<4>()?, d[4..].to_vec())))
-                .is_some_and(|(id, s)| {
-                    id == self.id()
-                        && UnparsedPublicKey::new(&ED25519, self.quem.publica())
-                            .verify(texto.as_bytes(), &s)
-                            .is_ok()
-                })
-        })
     }
 }
 
@@ -204,7 +264,7 @@ pub fn base64(b: &[u8]) -> String {
         .collect()
 }
 
-fn de_base64(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn de_base64(s: &str) -> Option<Vec<u8>> {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let sem = s.trim_end_matches('=');
     let mut v = Vec::with_capacity(sem.len() * 3 / 4);
@@ -274,9 +334,9 @@ impl ChaveDeEstado {
                 quem
             }
         };
-        let chave = ChaveComNome::nova(nome, Papel::Base, quem)?;
+        let chave = ChaveComNome::nova(nome, Papel::Nota, quem)?;
         let trocas = match fs::read(dir.join(FICHEIRO_TROCAS)) {
-            Ok(b) => que_levam_a(&chave.publica(), ler_trocas(&b)?),
+            Ok(b) => que_levam_a(&chave.publica().to_string(), ler_trocas(&b)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -322,7 +382,7 @@ impl ChaveDeEstado {
                 (Some(r), q)
             }
         };
-        let nova = ChaveComNome::nova(nome, Papel::Base, quem)?;
+        let nova = ChaveComNome::nova(nome, Papel::Nota, quem)?;
         let texto = format!(
             "{TROCA}\n{}\n{}\ntime {hora}\n",
             antiga.publica(),
@@ -359,11 +419,11 @@ impl ChaveDeEstado {
         }
         fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
         sincronizar_pasta(dir)?;
-        Ok((antiga.publica(), nova.publica()))
+        Ok((antiga.publica(), nova.publica().to_string()))
     }
 
     pub fn nome(&self) -> &str {
-        &self.chave.nome
+        self.chave.publica().nome()
     }
 
     /// As notas de todas as trocas de chave, por ordem.
@@ -373,7 +433,7 @@ impl ChaveDeEstado {
 
     /// `nome+identificação+base64(0x01 || chave)`: o que se entrega a quem confere.
     pub fn publica(&self) -> String {
-        self.chave.publica()
+        self.chave.publica().to_string()
     }
 
     /// Lê uma nota que esta chave assinou: o tamanho, a raiz e o primeiro LSN.
@@ -381,7 +441,7 @@ impl ChaveDeEstado {
     pub fn ler_nota(&self, nota: &str) -> Option<(u64, [u8; 32], u64)> {
         let (texto, linhas) = nota.rsplit_once("\n\n")?;
         let texto = format!("{texto}\n");
-        if !self.chave.assinou(&texto, linhas) {
+        if !self.chave.publica().assinou(&texto, linhas) {
             return None;
         }
         let mut l = texto.lines();

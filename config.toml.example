@@ -155,6 +155,14 @@ compliance_sovereignty_mode = "off"
 compliance_crl_max_staleness_secs = 0
 compliance_crl_exigir_next_update = true
 
+# ── Quem envia assina o que envia ────────────────────────────────────────────
+
+# Desligado sem esta secção. Ver docs/md/ASSINATURA_DE_AUTORIA.md.
+# [authors]
+# registrars = ["orgao.exemplo/registro+1f2e3d4c+AWx..."]   # quem inscreve autores
+# require = ["Decisao"]                 # tipos que só entram assinados; "*" são todos
+# database = "orgao.exemplo/processos"  # só num cluster: o nome comum da base
+
 # ── Limites por cliente; 0 é sem limite ──────────────────────────────────────
 
 # Um cliente é uma credencial, ou um endereço quando não apresenta nenhuma.

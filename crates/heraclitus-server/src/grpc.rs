@@ -6,6 +6,7 @@ use crate::modulos::SentinelRuntime;
 use crate::modulos::{Modulo, Presenca};
 use heraclitus_core::condicao::{Condicao, DOC_ATTR};
 use heraclitus_core::{data, AccessRole, Episode, EventKind, ProductPoint};
+use heraclitus_crypto::autoria::Autoria;
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
 use heraclitus_query::alcance::Alcance;
@@ -267,10 +268,24 @@ impl Service {
                     .map_err(|_| Status::invalid_argument("bad parent ULID"))?,
             );
         }
+        let autoria = r
+            .author
+            .map(|a| {
+                Ok::<_, Status>(Autoria {
+                    autor: a.name,
+                    envio: r.idempotency_key.clone(),
+                    hora: a.signed_at_ms,
+                    assinatura: a.signature.try_into().map_err(|_| {
+                        Status::invalid_argument("author.signature tem de ter 64 bytes")
+                    })?,
+                })
+            })
+            .transpose()?;
         Ok(Pedido {
             episodio: e,
             chave: r.idempotency_key,
             condicao,
+            autoria,
         })
     }
 }
@@ -364,7 +379,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
             }
             let (e, key) = (&pedido.episodio, &pedido.chave);
             self.engine
-                .validar_append(e, key)
+                .validar_pedido(&pedido)
                 .map_err(|err| com_indice(status_do_append(err)))?;
             if let Some(p) = &e.embedding {
                 let esta = (p.hyp.len(), p.sph.len(), p.euc.len());
@@ -580,6 +595,42 @@ impl pb::heraclitus_server::Heraclitus for Service {
             .map_err(internal)?
             .map_err(status_do_append)?;
         Ok(Response::new(pb::WitnessedStateAccepted { size }))
+    }
+
+    async fn submit_author_key(
+        &self,
+        req: Request<pb::AuthorKeyStatement>,
+    ) -> Result<Response<pb::AppendResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Writer)?;
+        let nota = req.into_inner().note;
+        let engine = self.engine.clone();
+        let g = tokio::task::spawn_blocking(move || engine.declarar_chave(&principal, &nota))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::AppendResponse {
+            lsn: g.lsn,
+            deduplicated: g.repetido,
+            event_id: g.id,
+            receipt: String::new(),
+        }))
+    }
+
+    async fn author_keys(
+        &self,
+        req: Request<pb::AuthorKeysRequest>,
+    ) -> Result<Response<pb::AuthorKeysResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        let nome = req.into_inner().name;
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || {
+            let r = engine.chaves_do_autor(&nome);
+            engine.leitura_auditada(&format!("gRPC AuthorKeys {nome:?}"), &principal.name, r)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::AuthorKeysResponse { json }))
     }
 
     async fn recall(
