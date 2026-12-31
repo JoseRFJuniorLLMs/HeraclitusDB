@@ -57,7 +57,7 @@ enum Cmd {
         pasta: Pasta,
         /// Onde atender. Para fora deste computador, ponha um proxy com HTTPS à
         /// frente.
-        #[arg(long, default_value = "127.0.0.1:7480")]
+        #[arg(long, default_value = "127.0.0.1:7481")]
         listen: SocketAddr,
     },
     /// Mostra a chave desta testemunha e as bases que testemunha.

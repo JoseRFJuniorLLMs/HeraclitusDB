@@ -12,7 +12,8 @@ $v = 'v' + $Versao.TrimStart('v')
 $nome = "heraclitus-$v-windows-x86_64$(if ($Completa) { '-completa' })"
 $d = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path (Join-Path $d 'bin'), $Saida -Force | Out-Null
-foreach ($p in 'heraclitus-service', 'heraclitus-server', 'heraclitus', 'heraclitus-verify', 'heraclitus-auditor', 'heraclitus-intake') {
+foreach ($p in 'heraclitus-service', 'heraclitus-server', 'heraclitus', 'heraclitus-verify', 'heraclitus-auditor', 'heraclitus-intake',
+    'heraclitus-witness', 'heraclitus-author', 'heraclitus-delivery', 'heraclitus-private') {
     Copy-Item (Join-Path $Programas "$p.exe") (Join-Path $d 'bin')
 }
 foreach ($f in 'windows\instalar.ps1', 'packaging\heraclitus.toml', 'config.toml.example', 'LICENSE', 'SECURITY.md') { Copy-Item (Join-Path $raiz $f) $d }
