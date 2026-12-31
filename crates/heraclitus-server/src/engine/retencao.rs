@@ -193,11 +193,13 @@ impl Engine {
         &self,
         linhas: &mut [(Lsn, Episode)],
     ) -> Result<(), HeraclitusError> {
-        let fora = self.retencao.fora();
-        for (lsn, e) in linhas {
-            if !fora.contem(*lsn) || descartado(e) {
-                continue;
-            }
+        // Sem ficar com a tranca enquanto se lê o disco.
+        let sairam: Vec<&mut (Lsn, Episode)> = {
+            let fora = self.retencao.fora();
+            let saiu = |l: &&mut (Lsn, Episode)| fora.contem(l.0) && !descartado(&l.1);
+            linhas.iter_mut().filter(saiu).collect()
+        };
+        for (lsn, e) in sairam {
             let Some(r) = self.log.registos_brutos(*lsn, *lsn + 1)?.pop() else {
                 continue;
             };
