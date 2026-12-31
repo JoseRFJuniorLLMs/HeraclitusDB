@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>API do HeraclitusDB</title>
+  <link rel="stylesheet" href="painel.css">
+  <link rel="stylesheet" href="docs/api.css">
+</head>
+<body>
+  <header>
+    <h1>API do HeraclitusDB <span class="fraco mono" id="versao"></span></h1>
+    <span class="fraco">O mesmo em <a href="openapi.json">OpenAPI</a>, para gerar clientes ou importar no Postman.</span>
+  </header>
+  <div class="pagina">
+    <nav aria-label="Operações" id="indice"></nav>
+    <main>
+      <section class="cartao">
+        <div id="sobre"></div>
+        <form class="linha" id="credencial" autocomplete="off">
+          <div class="cresce"><label for="token">Token</label><input id="token" type="password" placeholder="vazio se o servidor não pedir"></div>
+          <div class="cresce"><label for="banco">Banco</label><input id="banco" placeholder="principal"></div>
+        </form>
+        <p class="fraco">Ficam só nesta página, até a fechar. As chamadas de teste são de verdade: o que se grava fica gravado.</p>
+      </section>
+      <div id="operacoes"></div>
+      <section class="cartao" id="formas"><h2>Formas dos dados</h2></section>
+    </main>
+  </div>
+  <script src="docs/api.js"></script>
+</body>
+</html>

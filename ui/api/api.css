@@ -1,0 +1,17 @@
+.pagina { display: grid; grid-template-columns: 250px minmax(0, 1fr); max-width: 1240px; margin: 0 auto; }
+.pagina main { margin: 0; max-width: none; width: 100%; }
+nav { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow: auto; padding: 24px 0 24px 24px; font-size: 14px; }
+nav h2 { font-size: 13px; color: var(--fraco); margin: 16px 0 4px; }
+nav a { display: block; padding: 3px 0; color: inherit; text-decoration: none; }
+nav a:hover { color: var(--acento); }
+a { color: var(--acento); }
+summary { cursor: pointer; }
+.op { scroll-margin-top: 12px; }
+.op h3 { margin: 0 0 4px; font-size: 16px; }
+.rota { overflow-wrap: anywhere; }
+.metodo { display: inline-block; min-width: 46px; font-weight: 700; color: var(--acento); }
+h4 { margin: 16px 0 4px; font-size: 13px; font-weight: 500; color: var(--fraco); }
+pre { overflow: auto; max-height: 420px; margin: 8px 0; padding: 10px 12px; border-radius: 6px; background: var(--fundo); font: 13px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+code { font-family: var(--mono); font-size: .9em; }
+select { padding: 8px 10px; border: 1px solid var(--risco); border-radius: 6px; background: var(--fundo); color: inherit; font: inherit; max-width: 100%; }
+@media (max-width: 860px) { .pagina { display: block; } nav { position: static; max-height: none; padding: 16px 24px 0; } nav a { display: inline-block; margin-right: 12px; } }

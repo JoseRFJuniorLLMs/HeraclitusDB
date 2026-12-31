@@ -173,6 +173,7 @@ impl Bancos {
             Some(autenticador.clone()),
             Arc::downgrade(self),
         );
+        let rotas = rotas.merge(painel::documentacao());
         let rotas = if config.panel {
             rotas.merge(painel::rotas(config.fuso()?.0))
         } else {

@@ -1,0 +1,1362 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "HeraclitusDB",
+  "version": "VERSAO",
+  "license": {
+   "name": "GPL-2.0-only",
+   "identifier": "GPL-2.0-only"
+  },
+  "description": "Banco de auditoria: o log só cresce, e cada registro se prova.\n\nTudo se passa em `/v1`, em JSON. O que muda dados só responde depois de estar no disco. As regras são as mesmas do gRPC: papéis, alcance de cada credencial, limites e auditoria de quem consulta."
+ },
+ "servers": [
+  {
+   "url": "/"
+  }
+ ],
+ "security": [
+  {
+   "token": []
+  }
+ ],
+ "tags": [
+  {
+   "name": "Registros",
+   "description": "Gravar, consultar, seguir e provar."
+  },
+  {
+   "name": "Arquivos",
+   "description": "Arquivos de qualquer tamanho, em partes de até 8 MiB."
+  },
+  {
+   "name": "Administração",
+   "description": "Bancos, usuários, retenção e saúde."
+  }
+ ],
+ "paths": {
+  "/v1/events": {
+   "post": {
+    "operationId": "gravar",
+    "tags": [
+     "Registros"
+    ],
+    "summary": "Gravar um ou vários registros",
+    "description": "Um evento, uma lista deles, ou `{\"events\": [...], \"atomic\": true}` para gravar todos ou nenhum.\n\nCom `idempotency_key`, repetir o mesmo pedido devolve o registro original, sem duplicar. Com `expect`, só grava se ninguém tiver mexido no documento entretanto.",
+    "x-papel": "writer",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "description": "O mesmo que `idempotency_key` no corpo, para um evento só.",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "oneOf": [
+         {
+          "$ref": "#/components/schemas/Evento"
+         },
+         {
+          "type": "array",
+          "items": {
+           "$ref": "#/components/schemas/Evento"
+          }
+         },
+         {
+          "$ref": "#/components/schemas/PedidoDeLote"
+         }
+        ]
+       },
+       "examples": {
+        "Um registro, com comprovante": {
+         "summary": "Um registro, com comprovante",
+         "value": {
+          "agent_id": "protocolo",
+          "kind": "Oficio",
+          "content": "texto da primeira versão",
+          "attrs": {
+           "doc_id": "of-12"
+          },
+          "valid_from": "2026-03-01",
+          "idempotency_key": "of-12-v1",
+          "receipt": true
+         }
+        },
+        "Só se ninguém mexeu": {
+         "summary": "Só se ninguém mexeu",
+         "value": {
+          "agent_id": "protocolo",
+          "kind": "Oficio",
+          "content": "segunda versão",
+          "attrs": {
+           "doc_id": "of-12"
+          },
+          "expect": {
+           "value": "of-12",
+           "last_lsn": 0
+          }
+         }
+        },
+        "Tudo ou nada": {
+         "summary": "Tudo ou nada",
+         "value": {
+          "atomic": true,
+          "receipt": true,
+          "events": [
+           {
+            "agent_id": "protocolo",
+            "kind": "Oficio",
+            "content": "terceira versão",
+            "attrs": {
+             "doc_id": "of-12"
+            }
+           },
+           {
+            "agent_id": "protocolo",
+            "kind": "Despacho",
+            "content": "aprovado"
+           }
+          ]
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "Gravado, e já no disco.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "oneOf": [
+          {
+           "$ref": "#/components/schemas/Gravado"
+          },
+          {
+           "$ref": "#/components/schemas/Lote"
+          }
+         ]
+        }
+       }
+      }
+     },
+     "200": {
+      "description": "A chave de idempotência já tinha gravado isto.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Gravado"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "409": {
+      "$ref": "#/components/responses/chave"
+     },
+     "412": {
+      "$ref": "#/components/responses/condicao"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   },
+   "get": {
+    "operationId": "seguir",
+    "tags": [
+     "Registros"
+    ],
+    "summary": "Seguir o log",
+    "description": "Os registros a partir de `from_lsn` e, depois, os que forem entrando, sem fechar a conexão. Uma linha de JSON por registro. Uma linha em branco, de vez em quando, diz que a conexão continua viva. Se algo falhar, a última linha traz `error`.\n\nPara retomar, peça a partir do último `lsn` mais um.",
+    "x-papel": "reader",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "from_lsn",
+      "in": "query",
+      "description": "O primeiro registro que se quer.",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "format": "int64",
+       "minimum": 0
+      },
+      "example": 0
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Um registro por linha.",
+      "content": {
+       "application/x-ndjson": {
+        "schema": {
+         "$ref": "#/components/schemas/Registro"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/query": {
+   "post": {
+    "operationId": "consultar",
+    "tags": [
+     "Registros"
+    ],
+    "summary": "Consultar",
+    "description": "A linguagem de consulta do HeraclitusDB. `AS OF` mostra o banco como estava; `VALID AT`, o que valia numa data; `HISTORY`, as versões de um documento; `WHY`, a cadeia de causas.",
+    "x-papel": "reader",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "gql"
+        ],
+        "properties": {
+         "gql": {
+          "type": "string"
+         }
+        },
+        "additionalProperties": false
+       },
+       "examples": {
+        "Os últimos registros": {
+         "summary": "Os últimos registros",
+         "value": {
+          "gql": "MATCH (n) RETURN n.lsn, n.kind, n.agent_id, n.content LIMIT 20"
+         }
+        },
+        "Um documento": {
+         "summary": "Um documento",
+         "value": {
+          "gql": "HISTORY(\"of-12\")"
+         }
+        },
+        "O que valia numa data": {
+         "summary": "O que valia numa data",
+         "value": {
+          "gql": "HISTORY(\"of-12\") VALID AT \"2026-03-10\""
+         }
+        },
+        "O que se sabia antes do registro 1": {
+         "summary": "O que se sabia antes do registro 1",
+         "value": {
+          "gql": "MATCH (n) AS OF LSN 1 RETURN n.lsn, n.content"
+         }
+        },
+        "Com a prova de cada versão": {
+         "summary": "Com a prova de cada versão",
+         "value": {
+          "gql": "HISTORY(\"of-12\") WITH PROOF"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "As linhas, uma lista de objetos com os nomes que o `RETURN` pediu. `EXPLAIN` devolve texto."
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/prove": {
+   "post": {
+    "operationId": "provar",
+    "tags": [
+     "Registros"
+    ],
+    "summary": "Provar registros",
+    "description": "O pacote de evidência assinado dos registros pedidos. Guarde-o como veio: o `heraclitus-verify` confere-o em outra máquina, sem o banco.",
+    "x-papel": "reader",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "lsns"
+        ],
+        "properties": {
+         "lsns": {
+          "type": "array",
+          "items": {
+           "type": "integer",
+           "format": "int64",
+           "minimum": 0
+          }
+         }
+        },
+        "additionalProperties": false
+       },
+       "examples": {
+        "O primeiro registro": {
+         "summary": "O primeiro registro",
+         "value": {
+          "lsns": [
+           0
+          ]
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "O pacote de evidência.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/state": {
+   "get": {
+    "operationId": "estado",
+    "tags": [
+     "Registros"
+    ],
+    "summary": "Estado assinado",
+    "description": "Quantos registros há e a raiz de todos eles, assinados. Com `known_size`, traz também a prova de que o log de agora continua o que tinha esse tamanho: ninguém apagou nem mudou nada pelo meio.",
+    "x-papel": "reader",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "known_size",
+      "in": "query",
+      "description": "O tamanho do último estado que se guardou.",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "format": "int64",
+       "minimum": 0
+      },
+      "example": 0
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "O estado assinado.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/files/{upload_id}/parts/{number}": {
+   "put": {
+    "operationId": "enviarParte",
+    "tags": [
+     "Arquivos"
+    ],
+    "summary": "Enviar uma parte",
+    "description": "Os bytes de uma parte, numerada a partir de 1, em qualquer ordem. Repetir a mesma é inofensivo; mudar-lhe os bytes é um conflito.",
+    "x-papel": "writer",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "upload_id",
+      "in": "path",
+      "description": "O nome do envio, à escolha de quem envia. É só dessa credencial.",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "example": "laudo-1"
+     },
+     {
+      "name": "number",
+      "in": "path",
+      "description": "De 1 a 50.000.",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 50000
+      },
+      "example": 1
+     },
+     {
+      "name": "agent_id",
+      "in": "query",
+      "description": "O mesmo que vai no registro do arquivo.",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "example": "protocolo"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary",
+        "maxLength": 8388608
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "A parte está no disco."
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "409": {
+      "$ref": "#/components/responses/chave"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/files/{upload_id}/parts": {
+   "get": {
+    "operationId": "listarPartes",
+    "tags": [
+     "Arquivos"
+    ],
+    "summary": "Que partes já chegaram",
+    "description": "Para continuar um envio interrompido.",
+    "x-papel": "writer",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "upload_id",
+      "in": "path",
+      "description": "O nome do envio.",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "example": "laudo-1"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Os números das partes.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "parts": {
+           "type": "array",
+           "items": {
+            "type": "integer"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/files/{upload_id}": {
+   "post": {
+    "operationId": "concluirArquivo",
+    "tags": [
+     "Arquivos"
+    ],
+    "summary": "Concluir o envio",
+    "description": "Confere o tamanho e o SHA-256 do conjunto e grava o registro do arquivo. Antes disto ninguém o vê.\n\nO corpo é um evento sem conteúdo, mais `file`.",
+    "x-papel": "writer",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "upload_id",
+      "in": "path",
+      "description": "O nome do envio.",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "example": "laudo-1"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "allOf": [
+         {
+          "$ref": "#/components/schemas/Evento"
+         },
+         {
+          "type": "object",
+          "required": [
+           "file"
+          ],
+          "properties": {
+           "file": {
+            "$ref": "#/components/schemas/Arquivo"
+           }
+          }
+         }
+        ]
+       },
+       "examples": {
+        "Um arquivo de uma parte, com o texto \"abc\"": {
+         "summary": "Um arquivo de uma parte, com o texto \"abc\"",
+         "value": {
+          "agent_id": "protocolo",
+          "attrs": {
+           "doc_id": "laudo-1"
+          },
+          "file": {
+           "parts": 1,
+           "size": 3,
+           "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+           "name": "laudo.txt",
+           "media_type": "text/plain"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "O arquivo está gravado.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Gravado"
+        }
+       }
+      }
+     },
+     "200": {
+      "description": "Já estava.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Gravado"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "409": {
+      "$ref": "#/components/responses/chave"
+     },
+     "412": {
+      "$ref": "#/components/responses/condicao"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/files/{lsn}/content": {
+   "get": {
+    "operationId": "baixarArquivo",
+    "tags": [
+     "Arquivos"
+    ],
+    "summary": "Baixar um arquivo",
+    "description": "Aceita `Range`, para continuar um download. `ETag` é o SHA-256 do arquivo inteiro.",
+    "x-papel": "reader",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     },
+     {
+      "name": "lsn",
+      "in": "path",
+      "description": "O registro do arquivo.",
+      "required": true,
+      "schema": {
+       "type": "integer",
+       "format": "int64",
+       "minimum": 0
+      },
+      "example": 0
+     },
+     {
+      "name": "Range",
+      "in": "header",
+      "description": "Por exemplo `bytes=0-99`.",
+      "required": false,
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "O arquivo.",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "206": {
+      "description": "O trecho pedido."
+     },
+     "416": {
+      "description": "O arquivo acaba antes."
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "404": {
+      "$ref": "#/components/responses/naoHa"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/v1/admin": {
+   "post": {
+    "operationId": "administrar",
+    "tags": [
+     "Administração"
+    ],
+    "summary": "Administrar",
+    "description": "Faz a operação `op` com o argumento `arg`, que é texto ou um objeto. Responde `ok: false` e o motivo se ela não puder ser feita.\n\n| Operação | Argumento | O que faz |\n|---|---|---|\n| `databases` | | os bancos do servidor |\n| `database-create`, `database-suspend`, `database-resume` | nome | cria, tira do ar e volta a pôr |\n| `users` | | quem entra |\n| `user-create` | objeto | cria; a resposta traz o token, uma única vez |\n| `user-block`, `user-unblock`, `user-remove`, `user-token` | nome | bloqueia, desbloqueia, remove e troca o token |\n| `retention` | | as regras de prazo |\n| `retention-set` | objeto | cria ou muda uma regra |\n| `retention-remove` | nome | tira a regra |\n| `retention-preview`, `retention-run` | | o que sairia, e fazer sair |\n| `stats` | | números do banco |\n\nLer pede o papel `auditor`; mudar, `admin`. Bancos e usuários de outros bancos pedem um `admin` com `databases: [\"*\"]`.",
+    "x-papel": "auditor ou admin",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "required": [
+         "op"
+        ],
+        "properties": {
+         "op": {
+          "type": "string"
+         },
+         "arg": {}
+        },
+        "additionalProperties": false
+       },
+       "examples": {
+        "Os bancos": {
+         "summary": "Os bancos",
+         "value": {
+          "op": "databases"
+         }
+        },
+        "Criar um banco": {
+         "summary": "Criar um banco",
+         "value": {
+          "op": "database-create",
+          "arg": "saude"
+         }
+        },
+        "Criar um usuário": {
+         "summary": "Criar um usuário",
+         "value": {
+          "op": "user-create",
+          "arg": {
+           "principal": "ana",
+           "roles": [
+            "writer",
+            "reader"
+           ],
+           "databases": [
+            "saude"
+           ]
+          }
+         }
+        },
+        "Bloquear um usuário": {
+         "summary": "Bloquear um usuário",
+         "value": {
+          "op": "user-block",
+          "arg": "ana"
+         }
+        },
+        "Quem entra": {
+         "summary": "Quem entra",
+         "value": {
+          "op": "users"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "O resultado.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ok": {
+           "type": "boolean"
+          },
+          "message": {}
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/healthz": {
+   "get": {
+    "operationId": "saude",
+    "tags": [
+     "Administração"
+    ],
+    "summary": "Está no ar?",
+    "description": "Para o balanceador de carga. Não pede credencial.",
+    "x-papel": "nenhum",
+    "parameters": [],
+    "responses": {
+     "200": {
+      "description": "Está."
+     }
+    },
+    "security": []
+   }
+  },
+  "/metrics": {
+   "get": {
+    "operationId": "medidas",
+    "tags": [
+     "Administração"
+    ],
+    "summary": "Medidas para o Prometheus",
+    "description": "Pedidos, tempos de resposta, bancos, disco, integridade e réplicas. Há um painel do Grafana pronto em `deploy/monitoramento`.",
+    "x-papel": "auditor",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "O formato de texto do Prometheus.",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  },
+  "/stats": {
+   "get": {
+    "operationId": "numeros",
+    "tags": [
+     "Administração"
+    ],
+    "summary": "Números do banco",
+    "description": "Registros, índices, memória e o que está ligado.",
+    "x-papel": "auditor",
+    "parameters": [
+     {
+      "$ref": "#/components/parameters/banco"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "Um objeto JSON."
+     },
+     "400": {
+      "$ref": "#/components/responses/mau"
+     },
+     "401": {
+      "$ref": "#/components/responses/semCredencial"
+     },
+     "403": {
+      "$ref": "#/components/responses/semPapel"
+     },
+     "429": {
+      "$ref": "#/components/responses/demais"
+     },
+     "503": {
+      "$ref": "#/components/responses/indisponivel"
+     }
+    }
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "token": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "O token da credencial. Um servidor sem credenciais, só em 127.0.0.1, dispensa-o."
+   }
+  },
+  "parameters": {
+   "banco": {
+    "name": "X-Heraclitus-Database",
+    "in": "header",
+    "required": false,
+    "schema": {
+     "type": "string"
+    },
+    "description": "O banco. Sem ele, é o único em que a credencial entra, ou o principal."
+   }
+  },
+  "responses": {
+   "mau": {
+    "description": "O pedido está malfeito; `message` diz onde.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "semCredencial": {
+    "description": "Falta uma credencial válida, ou ela não entra neste banco.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "semPapel": {
+    "description": "A credencial não tem o papel ou o alcance.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "naoHa": {
+    "description": "Não existe, ou esta credencial não o vê.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "chave": {
+    "description": "A chave já foi usada com outro conteúdo.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "condicao": {
+    "description": "A condição de `expect` já não é verdade. Nada foi gravado.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "demais": {
+    "description": "Passou do limite. `Retry-After` diz quando tentar de novo.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   },
+   "indisponivel": {
+    "description": "O servidor não pode atender agora. Tente de novo.",
+    "content": {
+     "application/json": {
+      "schema": {
+       "$ref": "#/components/schemas/Erro"
+      }
+     }
+    }
+   }
+  },
+  "schemas": {
+   "Evento": {
+    "type": "object",
+    "required": [
+     "agent_id"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "agent_id": {
+      "type": "string",
+      "description": "A pessoa, o sistema ou o titular a quem o registro pertence."
+     },
+     "session_id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "description": "O tipo do registro, à sua escolha."
+     },
+     "content": {
+      "description": "Texto, ou qualquer JSON, que se guarda em texto."
+     },
+     "content_base64": {
+      "type": "string",
+      "contentEncoding": "base64",
+      "description": "Em vez de `content`, para bytes."
+     },
+     "attrs": {
+      "type": "object",
+      "additionalProperties": {
+       "type": [
+        "string",
+        "number",
+        "boolean"
+       ]
+      },
+      "description": "Pelo que se procura. `doc_id` junta as versões de um documento."
+     },
+     "parents": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      },
+      "description": "Os `event_id` de onde este veio."
+     },
+     "idempotency_key": {
+      "type": "string",
+      "maxLength": 80
+     },
+     "valid_from": {
+      "type": [
+       "string",
+       "integer"
+      ],
+      "description": "Desde quando vale: ISO 8601, ou milissegundos desde 1970."
+     },
+     "valid_to": {
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     "expect": {
+      "$ref": "#/components/schemas/Condicao"
+     },
+     "receipt": {
+      "type": "boolean",
+      "description": "Pede o comprovante assinado."
+     }
+    }
+   },
+   "Condicao": {
+    "type": "object",
+    "required": [
+     "value"
+    ],
+    "additionalProperties": false,
+    "description": "\"O último registro cujo atributo `attr` vale `value` ainda é o `last_lsn`.\" Sem `last_lsn`: \"ainda não existe nenhum\".",
+    "properties": {
+     "attr": {
+      "type": "string",
+      "default": "doc_id"
+     },
+     "value": {
+      "type": "string"
+     },
+     "last_lsn": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     }
+    }
+   },
+   "PedidoDeLote": {
+    "type": "object",
+    "required": [
+     "events"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "events": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Evento"
+      }
+     },
+     "atomic": {
+      "type": "boolean",
+      "default": false
+     },
+     "receipt": {
+      "type": "boolean",
+      "description": "Um comprovante para o lote inteiro."
+     }
+    }
+   },
+   "Gravado": {
+    "type": "object",
+    "properties": {
+     "lsn": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 0,
+      "description": "A posição no log."
+     },
+     "event_id": {
+      "type": "string"
+     },
+     "deduplicated": {
+      "type": "boolean"
+     },
+     "receipt": {
+      "type": "object",
+      "description": "Guarde como veio."
+     }
+    }
+   },
+   "Lote": {
+    "type": "object",
+    "properties": {
+     "results": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Gravado"
+      }
+     },
+     "receipt": {
+      "type": "object"
+     }
+    }
+   },
+   "Registro": {
+    "type": "object",
+    "properties": {
+     "lsn": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 0
+     },
+     "id": {
+      "type": "string"
+     },
+     "agent_id": {
+      "type": "string"
+     },
+     "session_id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "content": {
+      "type": "string",
+      "description": "Texto, ou `hex:...` se não for UTF-8."
+     },
+     "attrs": {
+      "type": "object"
+     },
+     "parents": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "recorded_at": {
+      "type": "string",
+      "format": "date-time"
+     },
+     "ts_hlc": {
+      "type": "integer",
+      "description": "Tem mais algarismos do que um número do JavaScript guarda."
+     },
+     "valid_from": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "valid_to": {
+      "type": [
+       "integer",
+       "null"
+      ]
+     }
+    }
+   },
+   "Arquivo": {
+    "type": "object",
+    "required": [
+     "parts",
+     "size",
+     "sha256"
+    ],
+    "additionalProperties": false,
+    "properties": {
+     "parts": {
+      "type": "integer"
+     },
+     "size": {
+      "type": "integer",
+      "format": "int64",
+      "minimum": 0
+     },
+     "sha256": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "media_type": {
+      "type": "string"
+     }
+    }
+   },
+   "Erro": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "string",
+      "enum": [
+       "invalid_argument",
+       "unauthenticated",
+       "permission_denied",
+       "not_found",
+       "idempotency_conflict",
+       "condition_failed",
+       "resource_exhausted",
+       "too_many_requests",
+       "unavailable",
+       "internal"
+      ]
+     },
+     "message": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ }
+}
