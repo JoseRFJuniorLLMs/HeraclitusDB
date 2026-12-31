@@ -5,6 +5,7 @@
 //! alterasse justamente o estado que pretende diagnosticar produziria prova
 //! inválida.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -104,7 +105,7 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             format!("storage root does not exist: {}", root.display()),
         ));
     }
-    let root = std::fs::canonicalize(root)?;
+    let root = heraclitus_core::mundo::fs::canonicalize(root)?;
     let store = ManifestStore::open_read_only(root.join("manifests"))?;
     let Some(loaded) = store.load()? else {
         if super::auditoria::sem_segmentos_selados(&root)? {
@@ -192,7 +193,7 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             } else {
                 DoctorSeverity::Critical
             };
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            let Ok(metadata) = heraclitus_core::mundo::fs::metadata(&path) else {
                 finding(
                     &mut report,
                     severity,
@@ -274,7 +275,7 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             };
             referenced_sidecars.insert(path.clone());
             let packed_path = resolve_declared(&root, &active.location)?;
-            let valid = std::fs::metadata(&path)
+            let valid = heraclitus_core::mundo::fs::metadata(&path)
                 .ok()
                 .filter(|metadata| metadata.len() == sidecar.size)
                 .and_then(|_| physical_digest_of_file(&path).ok())
@@ -322,10 +323,10 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
     }
 
     let segments_dir = root.join("segments");
-    if segments_dir.is_dir() {
-        for entry in std::fs::read_dir(&segments_dir)? {
+    if segments_dir.e_pasta() {
+        for entry in heraclitus_core::mundo::fs::read_dir(&segments_dir)? {
             let path = entry?.path();
-            if !path.is_file() {
+            if !path.e_ficheiro() {
                 continue;
             }
             let name = path

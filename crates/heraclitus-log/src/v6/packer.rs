@@ -34,6 +34,7 @@
 //! §47: o packer trabalha sobre a representação **persistida**, nunca
 //! decifrando campos nem extraindo plaintext para sidecars.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::path::{Path, PathBuf};
 
 use heraclitus_core::runtime::DatabaseManifest;
@@ -160,7 +161,7 @@ pub fn pack_segment_with_observer(
             ),
         ));
     }
-    if target.exists() {
+    if target.existe() {
         return Err(corrupt(
             CTX,
             "target generation already exists; generations are immutable",
@@ -169,7 +170,7 @@ pub fn pack_segment_with_observer(
 
     // 2. create packed temp
     let tmp = temp_path(target);
-    let _ = std::fs::remove_file(&tmp);
+    let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
     let init = SegmentInit {
         segment_id: scan.header.segment_id,
         created_hlc: scan.header.created_hlc,
@@ -194,7 +195,7 @@ pub fn pack_segment_with_observer(
     //    §134/invariante 3: para o mesmo conjunto de CanonicalRecords v6,
     //    RAW logical_root == PACKED logical_root, obrigatoriamente.
     if target_footer.logical_root != source_footer.logical_root {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
         return Err(corrupt(
             CTX,
             "PACKED logical_root differs from RAW; refusing to publish a non-equivalent generation",
@@ -204,7 +205,7 @@ pub fn pack_segment_with_observer(
         || target_footer.min_lsn != source_footer.min_lsn
         || target_footer.max_lsn != source_footer.max_lsn
     {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
         return Err(corrupt(CTX, "PACKED footer disagrees with RAW footer"));
     }
 
@@ -222,7 +223,7 @@ pub fn pack_segment_with_observer(
             Ok(())
         })?;
         if n != source_footer.record_count || acc.finalize() != source_footer.logical_root {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
             return Err(corrupt(
                 CTX,
                 "re-read of the packed generation does not reproduce the canonical root",
@@ -259,8 +260,8 @@ pub fn pack_segment_with_observer(
         first_lsn: target_footer.min_lsn,
         last_lsn: target_footer.max_lsn,
         record_count: target_footer.record_count,
-        source_physical_size: std::fs::metadata(source)?.len(),
-        target_physical_size: std::fs::metadata(target)?.len(),
+        source_physical_size: heraclitus_core::mundo::fs::metadata(source)?.len(),
+        target_physical_size: heraclitus_core::mundo::fs::metadata(target)?.len(),
         packer_version: PACKER_VERSION,
         created_hlc: scan.header.created_hlc,
     };
@@ -370,8 +371,8 @@ fn manifest_location(store: &ManifestStore, target: &Path) -> V6Result<String> {
             "manifest directory has no storage root parent",
         )
     })?;
-    let root = std::fs::canonicalize(storage_root)?;
-    let target = std::fs::canonicalize(target)?;
+    let root = heraclitus_core::mundo::fs::canonicalize(storage_root)?;
+    let target = heraclitus_core::mundo::fs::canonicalize(target)?;
     let relative = target.strip_prefix(&root).map_err(|_| {
         corrupt(
             "hrkl v6 packer",
@@ -386,7 +387,7 @@ fn sync_parent_dir(path: &Path) -> V6Result<()> {
     // do NTFS já é atómico e o `sync_all` do próprio ficheiro cobre os dados.
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+        heraclitus_core::mundo::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -399,10 +400,10 @@ fn sync_parent_dir(path: &Path) -> V6Result<()> {
 /// porque o manifesto só é actualizado depois do `rename`.
 pub fn sweep_orphan_temps(dir: &Path) -> V6Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in heraclitus_core::mundo::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-            std::fs::remove_file(&path)?;
+            heraclitus_core::mundo::fs::remove_file(&path)?;
             removed.push(path);
         }
     }
@@ -424,7 +425,7 @@ pub fn repack_segment(
     hasher: CanonicalHasher<'_>,
 ) -> V6Result<PackOutcome> {
     const CTX: &str = "hrkl v6 repacker";
-    if target.exists() {
+    if target.existe() {
         return Err(corrupt(
             CTX,
             "target generation already exists; generations are immutable",
@@ -440,7 +441,7 @@ pub fn repack_segment(
         storage_namespace_id: reader.header.storage_namespace_id,
     };
     let tmp = temp_path(target);
-    let _ = std::fs::remove_file(&tmp);
+    let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
     let mut writer = PackedSegmentWriter::create(&tmp, init, opts)?;
     let mut counters = ScanCounters::default();
     reader.for_each_record(&mut counters, |r| {
@@ -450,7 +451,7 @@ pub fn repack_segment(
     let (target_footer, stats) = writer.finish()?;
 
     if target_footer.logical_root != source_footer.logical_root {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
         return Err(corrupt(
             CTX,
             "repacked generation has a different logical_root",
@@ -473,8 +474,8 @@ pub fn repack_segment(
         first_lsn: target_footer.min_lsn,
         last_lsn: target_footer.max_lsn,
         record_count: target_footer.record_count,
-        source_physical_size: std::fs::metadata(source)?.len(),
-        target_physical_size: std::fs::metadata(target)?.len(),
+        source_physical_size: heraclitus_core::mundo::fs::metadata(source)?.len(),
+        target_physical_size: heraclitus_core::mundo::fs::metadata(target)?.len(),
         packer_version: PACKER_VERSION,
         created_hlc: reader.header.created_hlc,
     };

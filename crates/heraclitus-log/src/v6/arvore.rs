@@ -22,11 +22,17 @@
 //! no disco e com que raiz; só avança depois de o próprio log estar
 //! sincronizado até lá. No arranque confia-se até ao checkpoint, e só se a raiz
 //! recalculada for a dele. O resto vem do log outra vez.
+//!
+//! O que se confia é aos picos que estão em memória. Um nó estragado no disco só
+//! se nota quando alguém precisa dele, e uma prova feita com ele seria um alarme
+//! falso para quem a conferisse: por isso cada raiz e cada prova se confere aqui
+//! contra os picos antes de sair. Se não conferir, refazem-se os nós a partir do
+//! log ([`super::V6Log::reparar_a_arvore`]).
 
 use super::error::{corrupt, V6Result};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
 use heraclitus_core::Lsn;
 use sha2::{Digest, Sha256};
-use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -97,6 +103,47 @@ pub struct Arvore {
     /// Um erro de escrita: a árvore deixa de responder até ao arranque, que a
     /// reconstrói. Nunca impede o log de gravar.
     avaria: Option<String>,
+    /// Uma conferência falhou: há nós estragados no ficheiro.
+    estragada: std::sync::atomic::AtomicBool,
+}
+
+/// A raiz a que `prova` leva a folha `m` numa árvore de `n`.
+fn raiz_pela_inclusao(folha: Hash, m: u64, n: u64, prova: &[Hash]) -> Option<Hash> {
+    if n <= 1 {
+        return prova.is_empty().then_some(folha);
+    }
+    let (irmao, resto) = prova.split_last()?;
+    let k = divisao(n);
+    Some(if m < k {
+        no(&raiz_pela_inclusao(folha, m, k, resto)?, irmao)
+    } else {
+        no(irmao, &raiz_pela_inclusao(folha, m - k, n - k, resto)?)
+    })
+}
+
+/// As raízes de `m` e de `n` a que uma prova de continuidade leva.
+fn raizes_pela_consistencia(
+    m: u64,
+    n: u64,
+    completo: Option<Hash>,
+    prova: &[Hash],
+) -> Option<(Hash, Hash)> {
+    if m == n {
+        return match (completo, prova) {
+            (Some(raiz), []) => Some((raiz, raiz)),
+            (None, [h]) => Some((*h, *h)),
+            _ => None,
+        };
+    }
+    let (irmao, resto) = prova.split_last()?;
+    let k = divisao(n);
+    if m <= k {
+        let (a, b) = raizes_pela_consistencia(m, k, completo, resto)?;
+        Some((a, no(&b, irmao)))
+    } else {
+        let (a, b) = raizes_pela_consistencia(m - k, n - k, None, resto)?;
+        Some((no(irmao, &a), no(irmao, &b)))
+    }
 }
 
 impl Arvore {
@@ -122,6 +169,7 @@ impl Arvore {
             pendentes: Vec::new(),
             ckpt_folhas: 0,
             avaria: None,
+            estragada: Default::default(),
         };
         if !a.retomar(head)? {
             a.recomecar()?;
@@ -166,7 +214,11 @@ impl Arvore {
         }
         self.escritos = nos_de(folhas);
         self.folhas = folhas;
-        if self.raiz(folhas)? != raiz {
+        let no_disco = match folhas {
+            0 => raiz_vazia(),
+            n => self.subraiz(0, n)?,
+        };
+        if no_disco != raiz {
             tracing::warn!(
                 "a árvore de histórico não confere com o seu checkpoint; vai ser refeita"
             );
@@ -179,7 +231,7 @@ impl Arvore {
     }
 
     fn recomecar(&mut self) -> V6Result<()> {
-        match std::fs::remove_file(self.dir.join(FICHEIRO_CKPT)) {
+        match heraclitus_core::mundo::fs::remove_file(self.dir.join(FICHEIRO_CKPT)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
@@ -257,7 +309,7 @@ impl Arvore {
         tracing::error!(%motivo, "árvore de histórico parada; reconstrói-se no próximo arranque");
         self.avaria = Some(motivo);
         // Sem checkpoint, o arranque não confia em nada do que ficou no ficheiro.
-        let _ = std::fs::remove_file(self.dir.join(FICHEIRO_CKPT));
+        let _ = heraclitus_core::mundo::fs::remove_file(self.dir.join(FICHEIRO_CKPT));
     }
 
     fn sa(&self) -> V6Result<()> {
@@ -358,10 +410,36 @@ impl Arvore {
         self.sa()?;
         self.caber(n)?;
         if n == 0 {
-            Ok(raiz_vazia())
-        } else {
-            self.subraiz(0, n)
+            return Ok(raiz_vazia());
         }
+        let actual = raiz_dos_picos(&self.picos);
+        if n == self.folhas {
+            return Ok(actual);
+        }
+        let raiz = self.subraiz(0, n)?;
+        let prova = self.caminho_de_consistencia(n, self.folhas)?;
+        self.exigir(
+            raizes_pela_consistencia(n, self.folhas, Some(raiz), &prova) == Some((raiz, actual)),
+        )?;
+        Ok(raiz)
+    }
+
+    fn exigir(&self, confere: bool) -> V6Result<()> {
+        if confere {
+            return Ok(());
+        }
+        self.estragada
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(corrupt(
+            "árvore de histórico",
+            "o ficheiro da árvore tem nós estragados; os registos não são afectados e a \
+             árvore refaz-se a partir deles",
+        ))
+    }
+
+    /// Há nós estragados por refazer.
+    pub fn estragada(&self) -> bool {
+        self.estragada.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn estado(&self) -> V6Result<Estado> {
@@ -384,6 +462,13 @@ impl Arvore {
 
     /// `PATH(m, D[n])`: a prova de que a folha `m` está na árvore de `n`.
     pub fn inclusao(&self, m: u64, n: u64) -> V6Result<Vec<Hash>> {
+        let prova = self.caminho_de_inclusao(m, n)?;
+        let raiz = self.raiz(n)?;
+        self.exigir(raiz_pela_inclusao(self.ler(0, m)?, m, n, &prova) == Some(raiz))?;
+        Ok(prova)
+    }
+
+    fn caminho_de_inclusao(&self, m: u64, n: u64) -> V6Result<Vec<Hash>> {
         self.sa()?;
         self.caber(n)?;
         if m >= n {
@@ -410,6 +495,17 @@ impl Arvore {
 
     /// `PROOF(m, D[n])`: a prova de que a árvore de `n` começa pela de `m`.
     pub fn consistencia(&self, m: u64, n: u64) -> V6Result<Vec<Hash>> {
+        let prova = self.caminho_de_consistencia(m, n)?;
+        if !prova.is_empty() {
+            let (antes, agora) = (self.raiz(m)?, self.raiz(n)?);
+            self.exigir(
+                raizes_pela_consistencia(m, n, Some(antes), &prova) == Some((antes, agora)),
+            )?;
+        }
+        Ok(prova)
+    }
+
+    fn caminho_de_consistencia(&self, m: u64, n: u64) -> V6Result<Vec<Hash>> {
         self.sa()?;
         self.caber(n)?;
         if m > n {
@@ -448,6 +544,49 @@ impl Arvore {
             Some(m) if m < self.folhas => self.ler(0, m)? == folha(record_hash),
             _ => false,
         })
+    }
+
+    /// Junta uma folha relida do log a `picos` e guarda em `trocas` os nós, dela
+    /// para cima, que no ficheiro são outros.
+    pub(super) fn comparar_nos(
+        &self,
+        picos: &mut Picos,
+        record_hash: &Hash,
+        trocas: &mut Vec<(u64, Hash)>,
+    ) -> V6Result<()> {
+        self.sa()?;
+        let mut ver = |l: u32, k: u64, h: &Hash| {
+            if self.ler(l, k)? != *h {
+                let ultima = ((k + 1) << l) - 1;
+                trocas.push((nos_de(ultima) + u64::from(l), *h));
+            }
+            Ok(())
+        };
+        ver(0, picos.n, &folha(record_hash))?;
+        picos.acrescentar(record_hash, ver)
+    }
+
+    /// Põe os nós certos no lugar dos estragados. `picos` são os do log inteiro:
+    /// se a raiz deles não for a que está em memória, é o log que mudou, e não há
+    /// nada para refazer.
+    pub(super) fn corrigir(&mut self, picos: &Picos, trocas: &[(u64, Hash)]) -> V6Result<bool> {
+        self.sa()?;
+        if picos.n != self.folhas || picos.raiz() != raiz_dos_picos(&self.picos) {
+            return Ok(false);
+        }
+        for (pos, h) in trocas {
+            match pos.checked_sub(self.escritos) {
+                Some(i) => self.pendentes[i as usize] = *h,
+                None => {
+                    self.ficheiro.seek(SeekFrom::Start(CABECALHO + pos * 32))?;
+                    self.ficheiro.write_all(h)?;
+                }
+            }
+        }
+        self.ficheiro.sync_data()?;
+        self.estragada
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        Ok(true)
     }
 
     /// Junta uma folha relida do log a `picos` e diz se os nós que ela fecha são
@@ -490,12 +629,16 @@ impl Picos {
     }
 
     pub fn raiz(&self) -> Hash {
-        let juntar = |direita: Hash, esquerda: &Hash| no(esquerda, &direita);
-        let mut v = self.picos.iter().rev();
-        match v.next() {
-            Some(ultimo) => v.fold(*ultimo, juntar),
-            None => raiz_vazia(),
-        }
+        raiz_dos_picos(&self.picos)
+    }
+}
+
+fn raiz_dos_picos(picos: &[Hash]) -> Hash {
+    let juntar = |direita: Hash, esquerda: &Hash| no(esquerda, &direita);
+    let mut v = picos.iter().rev();
+    match v.next() {
+        Some(ultimo) => v.fold(*ultimo, juntar),
+        None => raiz_vazia(),
     }
 }
 
@@ -529,7 +672,7 @@ impl Checkpoint {
 }
 
 fn ler_ckpt(dir: &Path) -> V6Result<Option<(Lsn, u64, Hash)>> {
-    let b = match std::fs::read(dir.join(FICHEIRO_CKPT)) {
+    let b = match heraclitus_core::mundo::fs::read(dir.join(FICHEIRO_CKPT)) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
@@ -549,11 +692,14 @@ fn ler_ckpt(dir: &Path) -> V6Result<Option<(Lsn, u64, Hash)>> {
 
 #[cfg(unix)]
 fn ler_em(f: &File, pos: u64, destino: &mut [u8]) -> std::io::Result<()> {
-    std::os::unix::fs::FileExt::read_exact_at(f, destino, pos)
+    #[allow(unused_imports)]
+    use std::os::unix::fs::FileExt;
+    f.read_exact_at(destino, pos)
 }
 
 #[cfg(windows)]
 fn ler_em(f: &File, pos: u64, destino: &mut [u8]) -> std::io::Result<()> {
+    #[allow(unused_imports)]
     use std::os::windows::fs::FileExt;
     let mut lido = 0;
     while lido < destino.len() {

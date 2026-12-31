@@ -12,6 +12,8 @@ const INTERVALO: Duration = Duration::from_secs(30);
 /// primeira vez) fica para quem chamar [`V6Log::adiantar_arvore`].
 pub(super) const ADIANTAR_NO_ARRANQUE: usize = 500_000;
 const PASSO: usize = 8192;
+/// Até aqui, uma árvore estragada refaz-se enquanto quem pediu a prova espera.
+const REPARAR_NA_HORA: u64 = 500_000;
 
 /// Um registo como está no log: cifrado, se a base cifra.
 #[derive(Debug, Clone)]
@@ -139,6 +141,11 @@ impl V6Log {
             .map_err(|_| HeraclitusError::StorageEngine("árvore envenenada".into()))
     }
 
+    /// Guarda já a árvore, em vez de esperar pelo fio de fundo.
+    pub fn guardar_a_arvore(&self) -> Result<(), HeraclitusError> {
+        guardar(&self.state, &self.arvore)
+    }
+
     /// Acrescenta à árvore até `max` registos que já estão no log e devolve
     /// quantos ainda faltam. Só tem trabalho numa base que ainda não a tinha.
     pub fn adiantar_arvore(&self, max: usize) -> Result<u64, HeraclitusError> {
@@ -169,33 +176,107 @@ impl V6Log {
         }
     }
 
+    /// Relê o log inteiro e corrige no ficheiro da árvore os nós que não são os
+    /// dele. Devolve quantos eram. Um erro quer dizer que são os registos que
+    /// mudaram, ou que não se lêem: nesse caso a árvore fica como estava.
+    pub fn reparar_a_arvore(&self) -> Result<u64, HeraclitusError> {
+        let mut picos = crate::v6::arvore::Picos::default();
+        let mut trocas = Vec::new();
+        let mut proximo = self.arvore()?.base();
+        loop {
+            // Sem a tranca do log não há gravações novas entre a última leitura e
+            // a correcção.
+            let state = self.lock_state()?;
+            let mut arvore = self.arvore()?;
+            if proximo == arvore.proximo_lsn() {
+                if !arvore.corrigir(&picos, &trocas)? {
+                    return Err(corrupt(
+                        "árvore de histórico",
+                        "os registos que estão no log não são os que foram gravados",
+                    ));
+                }
+                let n = trocas.len() as u64;
+                if n > 0 {
+                    tracing::warn!(
+                        nos = n,
+                        "nós estragados da árvore de histórico, refeitos do log"
+                    );
+                }
+                return Ok(n);
+            }
+            let ate = arvore.proximo_lsn();
+            drop((arvore, state));
+            let (hashes, _) = self.varrer(proximo, ate, PASSO, |lsn, hlc, p| {
+                persisted_hasher(lsn, hlc, p)
+            })?;
+            let arvore = self.arvore()?;
+            for (lsn, hash) in &hashes {
+                if *lsn != proximo {
+                    return Err(corrupt("árvore de histórico", "faltam registos no log"));
+                }
+                arvore.comparar_nos(&mut picos, hash, &mut trocas)?;
+                proximo += 1;
+            }
+            if hashes.is_empty() {
+                return Err(corrupt("árvore de histórico", "faltam registos no log"));
+            }
+        }
+    }
+
+    /// Há nós da árvore por refazer, numa base grande demais para o fazer na hora.
+    pub fn arvore_por_reparar(&self) -> bool {
+        self.arvore.lock().is_ok_and(|a| a.estragada())
+    }
+
+    /// Faz `f` com a árvore; se ela tiver nós estragados, refá-los e repete.
+    fn com_a_arvore<T>(
+        &self,
+        f: impl Fn(&Arvore) -> Result<T, HeraclitusError>,
+    ) -> Result<T, HeraclitusError> {
+        {
+            let arvore = self.arvore()?;
+            let r = f(&arvore);
+            if r.is_ok() || !arvore.estragada() {
+                return r;
+            }
+            if arvore.tamanho() > REPARAR_NA_HORA {
+                return Err(HeraclitusError::NotReady(
+                    "a árvore de histórico está a ser reparada".into(),
+                ));
+            }
+        }
+        self.reparar_a_arvore()?;
+        f(&*self.arvore()?)
+    }
+
     /// O estado que se pode assinar: tudo o que já está confirmado no disco.
     pub fn estado_duravel(&self) -> Result<Estado, HeraclitusError> {
         let duravel = self.lock_state()?.duravel;
-        let arvore = self.arvore()?;
-        if arvore.proximo_lsn() < duravel {
-            arvore.raiz(0)?;
-            return Err(HeraclitusError::NotReady(format!(
-                "a árvore de histórico ainda está a ser construída: {} de {duravel} registos",
-                arvore.proximo_lsn()
-            )));
-        }
-        let tamanho = duravel - arvore.base();
-        Ok(Estado {
-            base: arvore.base(),
-            tamanho,
-            raiz: arvore.raiz(tamanho)?,
+        self.com_a_arvore(|arvore| {
+            if arvore.proximo_lsn() < duravel {
+                arvore.raiz(0)?;
+                return Err(HeraclitusError::NotReady(format!(
+                    "a árvore de histórico ainda está a ser construída: {} de {duravel} registos",
+                    arvore.proximo_lsn()
+                )));
+            }
+            let tamanho = duravel - arvore.base();
+            Ok(Estado {
+                base: arvore.base(),
+                tamanho,
+                raiz: arvore.raiz(tamanho)?,
+            })
         })
     }
 
     /// A raiz quando o log tinha `n` registos.
     pub fn raiz_com(&self, n: u64) -> Result<Hash, HeraclitusError> {
-        self.arvore()?.raiz(n)
+        self.com_a_arvore(|a| a.raiz(n))
     }
 
     /// A prova de que o estado com `n` registos continua o que tinha `m`.
     pub fn prova_de_consistencia(&self, m: u64, n: u64) -> Result<Vec<Hash>, HeraclitusError> {
-        self.arvore()?.consistencia(m, n)
+        self.com_a_arvore(|a| a.consistencia(m, n))
     }
 
     /// Lê e prova os registos pedidos contra `estado`. Relê-os do disco: a prova
@@ -209,17 +290,19 @@ impl V6Log {
                 let indice = lsn.checked_sub(estado.base).ok_or_else(|| {
                     HeraclitusError::Query(format!("o LSN {lsn} é anterior à árvore"))
                 })?;
-                let arvore = self.arvore()?;
-                if !arvore.confere(lsn, &hash_canonico(&registo.canonico))? {
-                    return Err(corrupt(
-                        "árvore de histórico",
-                        format!("o registo {lsn} não é o que foi gravado"),
-                    ));
-                }
-                Ok(Provado {
-                    registo,
-                    caminho: arvore.inclusao(indice, estado.tamanho)?,
-                })
+                let hash = hash_canonico(&registo.canonico);
+                // Se a folha está certa e o registo não é o dela, mudou o registo.
+                let caminho = self.com_a_arvore(|a| {
+                    let caminho = a.inclusao(indice, estado.tamanho)?;
+                    if !a.confere(lsn, &hash)? {
+                        return Err(corrupt(
+                            "árvore de histórico",
+                            format!("o registo {lsn} não é o que foi gravado"),
+                        ));
+                    }
+                    Ok(caminho)
+                })?;
+                Ok(Provado { registo, caminho })
             })
             .collect()
     }

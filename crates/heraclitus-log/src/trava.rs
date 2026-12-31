@@ -12,10 +12,11 @@
 //! preciso apagar nada à mão. O ficheiro fica no disco e não tem conteúdo; a
 //! presença dele não significa nada, só a trava sobre ele.
 
+use heraclitus_core::mundo::fs::{File, TryLockError};
+use heraclitus_core::mundo::relogio::Instant;
 use heraclitus_core::HeraclitusError;
-use std::fs::{File, TryLockError};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Nome do ficheiro de trava, dentro da raiz do log.
 pub const FICHEIRO_DE_TRAVA: &str = ".heraclitus.lock";

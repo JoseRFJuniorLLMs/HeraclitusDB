@@ -15,6 +15,7 @@
 //! - Varredura de passada única sob `BufReader` (recovery O(N) em I/O).
 //! - Canais crossbeam uniformes no worker (sem mistura de runtimes).
 
+use heraclitus_core::mundo::fs::Caminho as _;
 pub mod cpm;
 pub mod format;
 pub mod io_backend; // SPEC-0073 §7: contrato de I/O do log (PortableFileIo default)
@@ -35,16 +36,17 @@ pub use store::{AnyLog, EpisodeLog, PrunedScanStats};
 use crate::io_backend::{LogIoBackend, PortableFileIo};
 use arc_swap::ArcSwap;
 use format::{Decoded, SegmentFooter, SegmentHeader, HEADER_LEN};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
+use heraclitus_core::mundo::relogio::Instant;
 use heraclitus_core::{
     Episode, EventId, EventKind, FsyncPolicy, HeraclitusError, Hlc, Lsn, ProductPoint, SegmentId,
 };
 use heraclitus_crypto::KeyStore;
-use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+
 use tokio::sync::broadcast;
 
 const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
@@ -211,7 +213,7 @@ fn segment_path(dir: &Path, id: SegmentId) -> PathBuf {
 /// seleccionar o backend errado não pode criar um segmento v1--v5 ao lado de
 /// `segments/`/`manifests/` nem alterar bytes existentes.
 fn reject_v6_root(dir: &Path) -> Result<(), HeraclitusError> {
-    if dir.join("segments").is_dir() || dir.join("manifests").is_dir() {
+    if dir.join("segments").e_pasta() || dir.join("manifests").e_pasta() {
         return Err(HeraclitusError::Corruption {
             context: "hrkl legacy open".into(),
             detail: "HRKL v6 layout found; select storage_format=v6 or run an explicit migration"
@@ -512,7 +514,10 @@ pub(crate) fn encode_storage_payload_v6(
                 .map_err(|e| HeraclitusError::Crypto(format!("Keystore Isolation Fault: {e:?}")))?;
             let stored_content =
                 heraclitus_crypto::seal_record(&key, &episode.content, &content_ctx(episode));
-            let sal: [u8; 16] = rand::random();
+            let mut sal = [0u8; 16];
+            if !heraclitus_core::mundo::acaso::encher(&mut sal) {
+                sal = rand::random();
+            }
             let mut public_attrs = episode
                 .attrs
                 .iter()
@@ -1067,11 +1072,13 @@ fn ler_exato_em(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Resul
         let n = {
             #[cfg(windows)]
             {
+                #[allow(unused_imports)]
                 use std::os::windows::fs::FileExt;
                 f.seek_read(buf, offset)?
             }
             #[cfg(unix)]
             {
+                #[allow(unused_imports)]
                 use std::os::unix::fs::FileExt;
                 f.read_at(buf, offset)?
             }
@@ -1145,16 +1152,16 @@ impl Log {
         keystore: Option<Arc<KeyStore>>,
     ) -> Result<Self, HeraclitusError> {
         let dir = dir.into();
-        if dir.exists() {
+        if dir.existe() {
             reject_v6_root(&dir)?;
         }
-        std::fs::create_dir_all(&dir)?;
+        heraclitus_core::ficheiros::criar_pastas(&dir)?;
         let trava = Arc::new(trava::TravaDoLog::adquirir(&dir)?);
 
         check_and_recover_truncate_intent(&dir)?;
 
         let hlc = Arc::new(Hlc::new());
-        let mut ids: Vec<SegmentId> = std::fs::read_dir(&dir)?
+        let mut ids: Vec<SegmentId> = heraclitus_core::mundo::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
@@ -2632,7 +2639,7 @@ impl Log {
         // antes de se voltar a tentar — por isso o `Arc` é exclusivo quando
         // se volta a carimbar e o `make_mut` não copia.
         let devolver;
-        let prazo = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let prazo = Instant::now() + std::time::Duration::from_secs(10);
         let mut pendente = Some((Arc::new(episode), tx));
         loop {
             let Some((mut ep, resp_tx)) = pendente.take() else {
@@ -2674,7 +2681,7 @@ impl Log {
             else {
                 unreachable!("o comando devolvido é o mesmo que foi enviado");
             };
-            if std::time::Instant::now() >= prazo {
+            if Instant::now() >= prazo {
                 return Err(HeraclitusError::StorageEngine(format!(
                     "Timeout de canal: pipeline saturado ({ctx})"
                 )));
@@ -2892,14 +2899,14 @@ fn roll_segment(
 /// versão com truncate.
 fn check_and_recover_truncate_intent(dir: &Path) -> Result<(), HeraclitusError> {
     let intent_path = dir.join("truncate.intent");
-    if intent_path.exists() {
+    if intent_path.existe() {
         let mut f = File::open(&intent_path)?;
         let mut buf = [0u8; 16];
         if f.read_exact(&mut buf).is_ok() {
             let seg_id = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0u8; 8]));
             let valid_len = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0u8; 8]));
             let seg_p = segment_path(dir, seg_id);
-            if seg_p.exists() {
+            if seg_p.existe() {
                 // `set_len` em bruto era um bug de recuperação: ele também
                 // ESTENDE. Um segmento criado e morto antes de o cabeçalho lá
                 // chegar é um ficheiro de zero bytes, e o `valid_len` de um
@@ -2931,12 +2938,12 @@ fn check_and_recover_truncate_intent(dir: &Path) -> Result<(), HeraclitusError> 
                     }
                     let victim = u64::from_le_bytes(idb);
                     if victim != seg_id {
-                        let _ = std::fs::remove_file(segment_path(dir, victim));
+                        let _ = heraclitus_core::mundo::fs::remove_file(segment_path(dir, victim));
                     }
                 }
             }
         }
-        let _ = std::fs::remove_file(&intent_path);
+        let _ = heraclitus_core::mundo::fs::remove_file(&intent_path);
         sync_parent_dir(dir)?;
     }
     Ok(())
