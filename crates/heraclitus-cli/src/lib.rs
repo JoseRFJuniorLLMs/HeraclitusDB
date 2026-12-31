@@ -266,7 +266,7 @@ fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
 
 pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
     let raiz = match raiz_do_log(dir)? {
-        RaizDoLog::V6(raiz) => return verify_raiz_v6(&raiz),
+        RaizDoLog::V6(raiz) => return ler_raiz_v6(&raiz)?.ok_or_else(|| sem_registos(&raiz)),
         RaizDoLog::Legado(raiz) => raiz,
     };
     let log = Log::open(&raiz, segmento(), FsyncPolicy::Always)?;
@@ -330,10 +330,11 @@ pub fn trocar_chave_de_estado(
 }
 
 /// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
-fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+/// `None` se não tem registo nenhum.
+fn ler_raiz_v6(raiz: &std::path::Path) -> Result<Option<String>, heraclitus_core::HeraclitusError> {
     let a = auditar_raiz(raiz)?;
     if a.registos() == 0 {
-        return Err(sem_registos(raiz));
+        return Ok(None);
     }
     let mut out = format!(
         "HRKL v6: conferência completa de {}\nregistos lidos: {}\n",
@@ -359,7 +360,7 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
     }
     out += "Isto prova coerência interna. Uma reescrita total da base só se detecta contra selos \
             guardados fora dela: use `verify-receipts --receipts <pasta>`.";
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// O catálogo de um log cujos registos acabaram de ser conferidos contra ele.
@@ -429,7 +430,13 @@ pub fn verify_target_with_level(
             bancos.sort();
             for b in bancos.iter().filter(|b| b.join("log").is_dir()) {
                 let nome = b.file_name().unwrap_or_default().to_string_lossy();
-                texto += &format!("\n\nbanco '{nome}'\n{}", verify(b)?);
+                // Um banco acabado de criar ainda não tem nada, e isso não é um defeito.
+                let lido = match raiz_do_log(b)? {
+                    RaizDoLog::V6(raiz) => ler_raiz_v6(&raiz)?,
+                    RaizDoLog::Legado(_) => Some(verify(b)?),
+                };
+                let lido = lido.unwrap_or_else(|| "sem registos".into());
+                texto += &format!("\n\nbanco '{nome}'\n{lido}");
             }
         }
         return Ok(texto);
