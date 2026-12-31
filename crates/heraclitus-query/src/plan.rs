@@ -1169,7 +1169,7 @@ fn topk_por_vetores_residentes(
         if kind != DistKind::Hyp || p.hyp.len() != q.len() {
             return eval_dist_point(kind, q, p);
         }
-        if corte.get().is_some_and(|c| c.longe(norma)) {
+        if corte.get().is_some_and(|c| c.longe(q, &p.hyp, norma)) {
             return Some(LONGE_DEMAIS);
         }
         let d = eval_dist_point(kind, q, p);
@@ -1188,35 +1188,48 @@ fn topk_por_vetores_residentes(
     let mut de = lo;
     while de < hi {
         let ate = de.saturating_add(ATALHO_VETORIAL_JANELA).min(hi);
-        let Some(mut residentes) = be.resident_vector_keys(de, ate, &medir)? else {
+        let Some(residentes) = be.resident_vector_keys(de, ate, &medir)? else {
             return Ok(None);
         };
-        residentes.retain(|(l, _)| (de..ate).contains(l));
-        residentes.sort_unstable_by_key(|(l, _)| *l);
-        if residentes.windows(2).any(|par| par[0].0 == par[1].0) {
-            // Dois vetores para o mesmo LSN: o índice não descreve o log.
-            return Ok(None);
-        }
         let janela = (ate - de) as usize;
-        if janela - residentes.len() > janela / 2 {
+        if residentes.len() < janela.div_ceil(2) {
             return Ok(None);
         }
-        let mut lacunas = Vec::new();
-        let mut cursor = de;
-        for &(l, _) in &residentes {
-            if l > cursor {
-                lacunas.push((cursor, l));
+        // Um bit por LSN da janela, para saber quais faltam sem ordenar.
+        let mut ha = vec![0u64; janela.div_ceil(64)];
+        for (l, d) in residentes {
+            let i = match l.checked_sub(de) {
+                Some(i) if l < ate => i as usize,
+                _ => continue,
+            };
+            if ha[i / 64] & (1 << (i % 64)) != 0 {
+                // Dois vetores para o mesmo LSN: o índice não descreve o log.
+                return Ok(None);
             }
-            cursor = l + 1;
+            ha[i / 64] |= 1 << (i % 64);
+            let d = chave(d);
+            // Os que ficam longe demais têm sempre `orcamento + 1` à frente.
+            if d != LONGE_DEMAIS {
+                entradas.push((d, l));
+            }
         }
-        if cursor < ate {
-            lacunas.push((cursor, ate));
+        let mut lacunas: Vec<(Lsn, Lsn)> = Vec::new();
+        for (n, palavra) in ha.iter().enumerate() {
+            let mut faltam = !palavra;
+            while faltam != 0 {
+                let l = de + (n * 64) as u64 + u64::from(faltam.trailing_zeros());
+                faltam &= faltam - 1;
+                match lacunas.last_mut() {
+                    _ if l >= ate => break,
+                    Some((_, fim)) if *fim == l => *fim = l + 1,
+                    _ => lacunas.push((l, l + 1)),
+                }
+            }
+            if trocos + lacunas.len() > ATALHO_VETORIAL_MAX_TROCOS {
+                return Ok(None);
+            }
         }
         trocos += lacunas.len();
-        if trocos > ATALHO_VETORIAL_MAX_TROCOS {
-            return Ok(None);
-        }
-        entradas.extend(residentes.into_iter().map(|(l, d)| (chave(d), l)));
         for (inicio, fim) in lacunas {
             let mut a = inicio;
             while a < fim {
