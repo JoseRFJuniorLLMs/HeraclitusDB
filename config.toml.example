@@ -59,7 +59,7 @@ rest_cors_origins = []
 # Em alternativa, aqui mesmo; `access_credentials = []` é não haver nenhuma.
 access_credentials = []
 # Um só token, com todos os poderes: para experimentar. HERACLITUS_AUTH_TOKEN
-# auth_token = "ponha aqui 32 ou mais caracteres ao acaso"
+# auth_token = "defina-o-seu-token-aqui"
 # Um só utilizador do HTTP, com todos os poderes.       HERACLITUS_REST_AUTH_FILE
 # rest_basic_auth = "utilizador:senha"
 # Deixa apagar um titular pelo HTTP. É irreversível.
