@@ -44,6 +44,46 @@ pub struct Client {
     authorization: Option<MetadataValue<Ascii>>,
 }
 
+/// Os argumentos com que um programa de linha de comando diz a que servidor se liga.
+#[cfg(feature = "clap")]
+#[derive(Debug, Clone, clap::Args)]
+pub struct Servidor {
+    /// O servidor, como http://127.0.0.1:7474 ou https://base.exemplo:7474.
+    #[arg(long)]
+    pub server: String,
+    /// Ficheiro com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
+    #[arg(long)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Autoridade que assinou o certificado do servidor, em PEM.
+    #[arg(long)]
+    pub ca: Option<std::path::PathBuf>,
+    /// O nome no certificado, se não for o do endereço.
+    #[arg(long)]
+    pub tls_name: Option<String>,
+}
+
+#[cfg(feature = "clap")]
+impl Servidor {
+    /// Relê os ficheiros de cada vez: trocar o token não obriga a reiniciar.
+    pub async fn ligar(&self) -> Result<Client, String> {
+        let ler = |p: &std::path::PathBuf| {
+            std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let token = match &self.token_file {
+            Some(f) => Some(ler(f)?),
+            None => std::env::var("HERACLITUS_TOKEN").ok(),
+        };
+        let ca = self.ca.as_ref().map(ler).transpose()?;
+        Client::open(
+            &self.server,
+            ca.map(String::into_bytes),
+            self.tls_name.as_deref(),
+            token.as_deref(),
+        )
+        .await
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendResult {
     pub lsn: u64,

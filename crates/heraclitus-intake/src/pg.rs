@@ -6,13 +6,13 @@
 //! seguinte, por mais baixo que seja o número dela.
 
 use crate::envio::{Falha, Grupo, Origem, MAX_LOTE};
+use heraclitus_pg::tokio_postgres::{self, Client};
+use heraclitus_pg::{porque, Endereco};
 use heraclitus_proto::json::Evento;
 use serde::Serialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio_postgres::{Client, Config};
 
 /// Impede dois processos de lerem a mesma tabela de saída.
 const TRANCA: i64 = 0x4845_5241_434c_4954; // "HERACLIT"
@@ -187,71 +187,25 @@ fn iso(d: String) -> String {
 }
 
 pub struct Saida {
-    config: Config,
-    ca: Option<Vec<u8>>,
+    endereco: Endereco,
     mapa: Mapa,
     intervalo: Duration,
     ligada: Option<Client>,
 }
 
 impl Saida {
-    pub fn nova(
-        dsn: &str,
-        ca: Option<Vec<u8>>,
-        mapa: Mapa,
-        intervalo: Duration,
-    ) -> Result<Self, String> {
-        let mut config: Config = dsn.parse().map_err(|_| {
-            // A mensagem do analisador podia repetir a palavra-passe.
-            "a ligação ao PostgreSQL não é válida: use postgresql://utilizador@servidor/base"
-                .to_string()
-        })?;
-        config
-            .application_name("heraclitus-intake")
-            .connect_timeout(Duration::from_secs(10))
-            .keepalives_idle(Duration::from_secs(30));
-        Ok(Self {
-            config,
-            ca,
+    pub fn nova(endereco: Endereco, mapa: Mapa, intervalo: Duration) -> Self {
+        Self {
+            endereco,
             mapa,
             intervalo,
             ligada: None,
-        })
+        }
     }
 
     async fn ligar(&self) -> Result<Client, Falha> {
         let passa = |e: tokio_postgres::Error| Falha::Passageira(porque(&e));
-        let mut raizes = rustls::RootCertStore::empty();
-        match &self.ca {
-            Some(pem) => {
-                use rustls::pki_types::{pem::PemObject, CertificateDer};
-                for c in CertificateDer::pem_slice_iter(pem) {
-                    let c = c.map_err(|e| Falha::Fatal(format!("--pg-ca: {e:?}")))?;
-                    raizes
-                        .add(c)
-                        .map_err(|e| Falha::Fatal(format!("--pg-ca: {e}")))?;
-                }
-            }
-            None => {
-                raizes.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            }
-        }
-        let provedor = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provedor)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Falha::Fatal(e.to_string()))?
-            .with_root_certificates(raizes)
-            .with_no_client_auth();
-        let (c, ligacao) = self
-            .config
-            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
-            .await
-            .map_err(passa)?;
-        tokio::spawn(async move {
-            if let Err(e) = ligacao.await {
-                tracing::warn!(motivo = %porque(&e), "a ligação ao PostgreSQL caiu");
-            }
-        });
+        let c = self.endereco.ligar().await.map_err(passa)?;
         let tranca = c
             .query_one("select pg_try_advisory_lock($1)", &[&TRANCA])
             .await
@@ -324,16 +278,6 @@ impl Saida {
 
 fn cru(s: Option<String>) -> Option<Box<RawValue>> {
     s.and_then(|s| RawValue::from_string(s).ok())
-}
-
-fn porque(e: &tokio_postgres::Error) -> String {
-    match e.as_db_error() {
-        Some(d) => format!("{}: {}", d.code().code(), d.message()),
-        None => {
-            let causa = std::error::Error::source(e).map(|c| format!(": {c}"));
-            format!("{e}{}", causa.unwrap_or_default())
-        }
-    }
 }
 
 impl Origem for Saida {

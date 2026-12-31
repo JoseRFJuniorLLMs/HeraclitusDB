@@ -1,0 +1,18 @@
+[package]
+name = "heraclitus-pg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "A ligação a um PostgreSQL, com TLS, para os programas que levam eventos de e para o HeraclitusDB"
+
+[dependencies]
+# O protocolo do PostgreSQL e o TLS dele. Só o heraclitus-intake e o
+# heraclitus-delivery os levam: o servidor continua sem saber que o PostgreSQL existe.
+tokio-postgres = "0.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tokio = { workspace = true }
+tracing = { workspace = true }

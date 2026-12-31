@@ -8,7 +8,7 @@ authors.workspace = true
 description = "Testemunha do HeraclitusDB: outra instituição confere que o histórico só cresceu e assina o estado"
 
 [dependencies]
-heraclitus-client = { workspace = true }
+heraclitus-client = { workspace = true, features = ["clap"] }
 heraclitus-core = { workspace = true }
 heraclitus-crypto = { workspace = true }
 heraclitus-http = { workspace = true }

@@ -11,6 +11,11 @@ heraclitus-proto = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+clap = { workspace = true, optional = true }
+
+[features]
+# `Servidor`: os argumentos com que um programa diz a que servidor se liga.
+clap = ["dep:clap"]
 
 [dev-dependencies]
 heraclitus-proof = { workspace = true }

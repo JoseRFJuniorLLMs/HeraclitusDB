@@ -90,6 +90,15 @@ impl Endereco {
         self.tls
     }
 
+    /// Está neste computador: o que se lhe manda não passa pela rede.
+    pub fn local(&self) -> bool {
+        self.host == "localhost"
+            || self
+                .host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
     fn autoridade(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.porto)

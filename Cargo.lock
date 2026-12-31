@@ -3454,6 +3454,7 @@ version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "clap",
  "heraclitus-core",
  "heraclitus-crypto",
  "heraclitus-log",
@@ -3534,6 +3535,30 @@ dependencies = [
  "tempfile",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "heraclitus-delivery"
+version = "4.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-http",
+ "heraclitus-log",
+ "heraclitus-pg",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "rand 0.8.7",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3686,18 +3711,15 @@ dependencies = [
  "heraclitus-client",
  "heraclitus-core",
  "heraclitus-log",
+ "heraclitus-pg",
  "heraclitus-proof",
  "heraclitus-proto",
  "heraclitus-server",
  "ring",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
  "tracing",
  "tracing-subscriber",
  "ulid",
@@ -3753,6 +3775,18 @@ dependencies = [
  "heraclitus-log",
  "heraclitus-manifold",
  "tempfile",
+]
+
+[[package]]
+name = "heraclitus-pg"
+version = "4.0.0"
+dependencies = [
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
 ]
 
 [[package]]
