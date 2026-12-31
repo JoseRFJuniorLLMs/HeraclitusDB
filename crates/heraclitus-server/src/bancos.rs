@@ -168,6 +168,7 @@ impl Bancos {
             config.rest_cors_origins.clone(),
             config.rest_allow_erasure,
             Some(autenticador.clone()),
+            Arc::downgrade(self),
         );
         let rotas = if config.panel {
             rotas.merge(painel::rotas(config.fuso()?.0))

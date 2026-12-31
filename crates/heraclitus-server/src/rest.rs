@@ -83,7 +83,15 @@ pub fn router(
     cors_origins: Vec<String>,
     allow_erasure: bool,
 ) -> Router {
-    router_with_sentinel(engine, None, basic_auth, cors_origins, allow_erasure, None)
+    router_with_sentinel(
+        engine,
+        None,
+        basic_auth,
+        cors_origins,
+        allow_erasure,
+        None,
+        Default::default(),
+    )
 }
 
 /// Build the REST surface with an optional live Sentinel handle.  The legacy
@@ -97,6 +105,7 @@ pub fn router_with_sentinel(
     cors_origins: Vec<String>,
     allow_erasure: bool,
     autenticador: Option<Arc<Authenticator>>,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 ) -> Router {
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -126,7 +135,11 @@ pub fn router_with_sentinel(
         .route("/hvm/upsert", axum::routing::post(hvm_upsert))
         .route("/hvm/delete", axum::routing::post(hvm_delete))
         .route("/hvm/checkpoint", axum::routing::post(hvm_checkpoint));
-    let routes = routes.merge(v1::rotas(engine.clone()));
+    let mut servico = crate::grpc::Service::new(engine.clone()).com_bancos(bancos);
+    if let Some(a) = &autenticador {
+        servico = servico.com_autenticador(a.clone());
+    }
+    let routes = routes.merge(v1::rotas(engine.clone(), servico));
     #[cfg(feature = "soc")]
     let routes = soc::rotas(routes);
     // SPEC-016 (feature `analytics`): data plane Flight — o log inteiro como um
@@ -224,7 +237,9 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
     match segmentos.as_slice() {
         ["healthz"] => None,
         // O serviço por trás de `/v1` volta a exigir o papel que cada pedido pede.
+        ["v1", "events"] if !escrita => Some(AccessRole::Reader),
         ["v1", "events"] => Some(AccessRole::Writer),
+        ["v1", "admin"] => Some(AccessRole::Auditor),
         ["v1", "files", _, "content"] => Some(AccessRole::Reader),
         ["v1", "files", ..] => Some(AccessRole::Writer),
         ["v1", "query" | "prove" | "state"] => Some(AccessRole::Reader),
@@ -2478,6 +2493,7 @@ mod rbac_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2741,6 +2757,7 @@ mod meta_auditoria_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
