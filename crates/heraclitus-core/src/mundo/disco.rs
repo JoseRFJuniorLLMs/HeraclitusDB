@@ -117,9 +117,10 @@ struct Estado {
 #[derive(Clone)]
 pub struct Disco(Arc<(u64, Mutex<Estado>)>);
 
-fn discos() -> &'static RwLock<BTreeMap<u64, std::sync::Weak<(u64, Mutex<Estado>)>>> {
-    static D: OnceLock<RwLock<BTreeMap<u64, std::sync::Weak<(u64, Mutex<Estado>)>>>> =
-        OnceLock::new();
+type Discos = RwLock<BTreeMap<u64, std::sync::Weak<(u64, Mutex<Estado>)>>>;
+
+fn discos() -> &'static Discos {
+    static D: OnceLock<Discos> = OnceLock::new();
     D.get_or_init(Default::default)
 }
 
