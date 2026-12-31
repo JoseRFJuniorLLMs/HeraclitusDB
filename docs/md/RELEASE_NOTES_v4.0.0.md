@@ -59,6 +59,9 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - Em Windows, a cópia com o banco ligado podia falhar se apanhasse um arquivo a ser substituído.
 - Uma queda no meio da troca da chave de assinatura podia dar alarme falso nos auditores.
 - A busca por texto ficava várias vezes mais lenta com gravações ao mesmo tempo.
+- Um corte de energia logo depois de criar uma base podia levar os primeiros registros, já confirmados, e um corte ao criar ou fechar um segmento podia impedir o servidor de voltar.
+- Em cluster, um nó que caísse em certos momentos não voltava sozinho, um nó atrasado podia ficar repetindo a cópia sem terminar, e perder o líder no meio de uma gravação dizia que ela não tinha entrado quando podia ter entrado.
+- O servidor não parava enquanto alguém estivesse lendo os registros ao vivo.
 - O número de arquivos abertos crescia com o tamanho da base.
 - A busca por distância entre vetores (`ORDER BY DIST_HYP(...)`) recusava bases com mais de 250 mil registros, e ficou mais rápida.
 - `connect(..., root_certificates=...)`, no cliente Python, ligava sem TLS se faltasse `tls=True`.
