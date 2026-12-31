@@ -531,6 +531,9 @@ pub struct HeraclitusConfig {
     pub scrub_interval_secs: u64,
     /// O tecto de registos que o vigia relê por segundo.
     pub scrub_records_per_sec: u64,
+    /// O vigia refaz o que o disco estragou, com outra geração do mesmo segmento ou
+    /// com os registos de outro nó do cluster. O ficheiro estragado não se apaga.
+    pub scrub_repair: bool,
     /// O que cada cliente pode ocupar.
     pub client_limits: ClientLimits,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
@@ -976,6 +979,7 @@ impl Default for HeraclitusConfig {
             v6_seal_interval_secs: 3_600,
             scrub_interval_secs: 86_400,
             scrub_records_per_sec: 20_000,
+            scrub_repair: true,
             client_limits: ClientLimits::default(),
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
@@ -1533,6 +1537,7 @@ impl HeraclitusConfig {
             &mut self.v6_seal_interval_secs,
         )?;
         env_num("HERACLITUS_SCRUB_INTERVAL", &mut self.scrub_interval_secs)?;
+        env_bool("HERACLITUS_SCRUB_REPAIR", &mut self.scrub_repair)?;
         env_num(
             "HERACLITUS_SCRUB_RECORDS_PER_SEC",
             &mut self.scrub_records_per_sec,

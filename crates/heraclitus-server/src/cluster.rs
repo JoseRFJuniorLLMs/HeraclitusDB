@@ -16,11 +16,12 @@
 use crate::engine::{Engine, ReplRouter};
 use heraclitus_core::condicao::Condicao;
 use heraclitus_core::{Episode, HeraclitusError, Lsn, RaftTransport, ReplicationConfig};
+use heraclitus_log::v6::{Fontes, Trazer};
 use heraclitus_raft::consensus::{
     self, episode_bytes, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
 };
 use heraclitus_raft::durable::FileRaftLog;
-use heraclitus_raft::grpc::{spawn_node_grpc_on_tls, GrpcTlsConfig};
+use heraclitus_raft::grpc::{spawn_node_grpc_on_tls, GrpcTlsConfig, OutrosNos};
 use heraclitus_raft::net::spawn_node_tcp_on;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -45,7 +46,12 @@ pub struct ReplicationHandle {
     submit: tokio::sync::mpsc::Sender<Submit>,
     raft: HeraclitusRaft,
     node_id: NodeId,
+    /// Só com o transporte gRPC, que pode ter mTLS.
+    outros: Option<(OutrosNos, tokio::runtime::Handle)>,
 }
+
+/// Quanto se espera por uma resposta com registos.
+const PRAZO_REGISTOS: Duration = Duration::from_secs(30);
 
 impl ReplRouter for ReplicationHandle {
     fn append(&self, episode: Episode) -> Result<Lsn, HeraclitusError> {
@@ -69,6 +75,17 @@ impl ReplRouter for ReplicationHandle {
             "role": role,
             "leader": leader,
         })
+    }
+
+    fn outras_copias(&self) -> Fontes<'static> {
+        let Some((outros, rt)) = &self.outros else {
+            return Vec::new();
+        };
+        let um = |addr: String| -> Box<Trazer<'static>> {
+            let (outros, rt) = (outros.clone(), rt.clone());
+            Box::new(move |de, ate| rt.block_on(outros.registos(&addr, de, ate, PRAZO_REGISTOS)))
+        };
+        outros.enderecos().into_iter().map(um).collect()
     }
 }
 
@@ -189,7 +206,7 @@ pub async fn spawn(
 
     // Transporte: TCP (referência) ou gRPC/tonic (superfície unificada do
     // servidor). Ambos correm os mesmos RPCs de raft sobre os mesmos tipos serde.
-    let (node, server_handle) = match cfg.transport {
+    let (node, server_handle, outros) = match cfg.transport {
         RaftTransport::Tcp => {
             let t = spawn_node_tcp_on(
                 cfg.node_id,
@@ -203,7 +220,7 @@ pub async fn spawn(
             .map_err(|e| {
                 HeraclitusError::Config(format!("nó raft TCP em {}: {e}", cfg.raft_addr))
             })?;
-            (t.node, t.server)
+            (t.node, t.server, None)
         }
         RaftTransport::Grpc => {
             let tls = match (&cfg.tls_cert_path, &cfg.tls_key_path, &cfg.tls_ca_path) {
@@ -239,7 +256,8 @@ pub async fn spawn(
             .map_err(|e| {
                 HeraclitusError::Config(format!("nó raft gRPC em {}: {e}", cfg.raft_addr))
             })?;
-            (g.node, g.server)
+            let rt = tokio::runtime::Handle::current();
+            (g.node, g.server, Some((g.outros, rt)))
         }
     };
 
@@ -304,6 +322,7 @@ pub async fn spawn(
         submit: tx,
         raft: node.raft.clone(),
         node_id: cfg.node_id,
+        outros,
     });
     Ok((
         handle,
@@ -507,7 +526,7 @@ mod tests {
                 fsync: FsyncPolicy::Always,
                 // Segmentos pequenos: queremos que role e sele durante o teste,
                 // para haver mesmo o que empacotar e o que ancorar.
-                segment_max_bytes: 4096,
+                segment_max_bytes: 1200,
                 replication: Some(ReplicationConfig {
                     node_id: id,
                     raft_addr: addrs[id as usize].clone(),
@@ -769,6 +788,7 @@ mod tests {
                     ultimo,
                     alcance: Vec::new(),
                 }),
+                autoria: None,
             }
         };
         let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
@@ -1117,6 +1137,95 @@ mod tests {
             assert_eq!(v.as_array().unwrap().len(), 6, "nó {i} indexou (gRPC)");
         }
 
+        for t in tasks {
+            t.abort();
+        }
+    }
+
+    /// Um disco devolve outro byte, e o vigia desse nó refaz o segmento com os registos
+    /// dos outros, sem parar.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn o_vigia_refaz_o_que_o_disco_estragou_com_o_dos_outros_nos() {
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let peers: BTreeMap<u64, String> = (0..3).map(|i| (i as u64, addrs[i].clone())).collect();
+        let mut engines: Vec<Arc<Engine>> = Vec::new();
+        let mut tasks: Vec<ClusterTasks> = Vec::new();
+        let mut dirs = Vec::new();
+        for id in 0..3u64 {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = HeraclitusConfig {
+                data_dir: dir.path().to_path_buf(),
+                segment_max_bytes: 1200,
+                fsync: FsyncPolicy::Shared,
+                replication: Some(ReplicationConfig {
+                    node_id: id,
+                    raft_addr: addrs[id as usize].clone(),
+                    peers: peers.clone(),
+                    bootstrap: id == 0,
+                    transport: RaftTransport::Grpc,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let engine = Arc::new(Engine::open(&cfg).unwrap());
+            let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+                .await
+                .unwrap();
+            engine.set_replication(handle);
+            engines.push(engine);
+            tasks.push(t);
+            dirs.push(dir);
+        }
+        for i in 0..60 {
+            write_via_cluster(&engines, obs("alice", &format!("registo {i}"))).await;
+        }
+        let iguais = |n: u64| engines.iter().all(|e| e.log.head() == n);
+        for _ in 0..100 {
+            if iguais(60) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(iguais(60));
+        let brutos = |e: &Engine| e.log.registos_brutos(0, 60).unwrap();
+        let certo = brutos(&engines[0]);
+
+        // Dois nós com estragos diferentes, um deles também no segmento aberto.
+        let mut estragados = 0;
+        for (no, salto) in [(1, 2), (2, 3)] {
+            let pasta = dirs[no].path().join("log/segments");
+            let mut f: Vec<_> = std::fs::read_dir(pasta)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .collect();
+            f.sort();
+            for f in f.iter().skip(no - 1).step_by(salto) {
+                let mut b = std::fs::read(f).unwrap();
+                let meio = b.len() / 2;
+                b[meio] ^= 1;
+                std::fs::write(f, b).unwrap();
+                estragados += 1;
+            }
+        }
+        assert!(estragados > 4);
+        for no in [1, 2] {
+            let engine = engines[no].clone();
+            let r = tokio::task::spawn_blocking(move || {
+                crate::vigia::uma_volta(&engine, true);
+                engine.vigia().resumo()
+            });
+            let r = r.await.unwrap();
+            assert!(r.repairs > 0 && r.failures >= r.repairs, "{r:?}");
+            assert_eq!(brutos(&engines[no]), certo, "nó {no}");
+        }
+        // A volta seguinte já não encontra nada.
+        let engine = engines[1].clone();
+        let antes = engine.vigia().resumo();
+        let depois = tokio::task::spawn_blocking(move || {
+            crate::vigia::uma_volta(&engine, false);
+            engine.vigia().resumo()
+        });
+        assert_eq!(depois.await.unwrap().failures, antes.failures);
         for t in tasks {
             t.abort();
         }

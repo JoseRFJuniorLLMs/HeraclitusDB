@@ -33,6 +33,32 @@ pub struct RegistoBruto {
 /// Vai buscar a outra cópia os registos `[de, ate)`. Tem de os trazer todos ou falhar.
 pub type Trazer<'a> = dyn FnMut(Lsn, Lsn) -> Result<Vec<RegistoBruto>, HeraclitusError> + 'a;
 
+/// De onde se podem trazer registos.
+pub type Fontes<'a> = Vec<Box<Trazer<'a>>>;
+
+/// Primeiro só com o que há cá, depois com cada cópia por si, porque uma delas pode
+/// mentir, e no fim com todas: cada uma pode ter perdido registos diferentes.
+fn com_cada<T>(
+    fontes: &mut Fontes<'_>,
+    mut f: impl FnMut(&mut Trazer<'_>) -> Result<T, HeraclitusError>,
+) -> Result<T, HeraclitusError> {
+    let mut r = f(&mut |_, _| Err(HeraclitusError::Query("nenhuma cópia o tem".into())));
+    for fonte in fontes.iter_mut() {
+        if r.is_ok() {
+            return r;
+        }
+        r = f(fonte);
+    }
+    if r.is_err() && fontes.len() > 1 {
+        r = f(&mut |de, ate| {
+            let mut v = fontes.iter_mut().filter_map(|t| t(de, ate).ok());
+            let v = v.find(|v| v.iter().map(|r| r.lsn).eq(de..ate));
+            v.ok_or_else(|| HeraclitusError::Query("nenhuma cópia os tem todos".into()))
+        });
+    }
+    r
+}
+
 /// Um segmento que voltou a estar inteiro.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reparo {
@@ -366,7 +392,7 @@ impl V6Log {
     pub fn reparar_segmento(
         &self,
         lsn: Lsn,
-        trazer: &mut Trazer<'_>,
+        fontes: &mut Fontes<'_>,
     ) -> Result<Option<Reparo>, HeraclitusError> {
         let _obras = self
             .packing_lock
@@ -379,7 +405,7 @@ impl V6Log {
         };
         let manifesto = self.manifest();
         let Some(desc) = procurar(&manifesto) else {
-            return self.reparar_o_aberto(lsn, trazer);
+            return com_cada(fontes, |trazer| self.reparar_o_aberto(lsn, trazer));
         };
         let obra = Obra {
             root: &self.root,
@@ -388,7 +414,7 @@ impl V6Log {
             profile: PackingProfile::Balanced,
             desc: &desc,
         };
-        let Some(feito) = obra.reparar(trazer)? else {
+        let Some(feito) = com_cada(fontes, |trazer| obra.reparar(trazer))? else {
             return Ok(None);
         };
         let mut state = self.lock_state()?;
@@ -550,62 +576,33 @@ pub fn reparar_parado(root: &Path, copias: &[PathBuf]) -> Result<Vec<Tentativa>,
             profile: PackingProfile::Balanced,
             desc: &desc,
         };
-        // Cada cópia por si: se os registos de uma não dão a raiz, tenta-se a seguinte.
-        let mut resultado = Err(corrupt(
-            CTX,
-            "não há outra cópia de onde trazer os registos",
-        ));
-        let mut estragado = true;
-        let mut tentar = |trazer: &mut Trazer<'_>| match obra.reparar(trazer) {
-            Ok(None) => {
-                estragado = false;
-                true
-            }
+        let mut de_ficheiros: Fontes<'_> = fontes
+            .iter_mut()
+            .map(|f| -> Box<Trazer<'_>> { Box::new(|de, ate| Ok(f.ler(de, ate))) })
+            .collect();
+        let resultado = com_cada(&mut de_ficheiros, |trazer| obra.reparar(trazer));
+        let resultado = match resultado {
+            Ok(None) => continue,
             Ok(Some(feito)) => {
                 let mut novo = manifesto.clone();
                 // Sem relógio de servidor: a hora só serve para o prazo da limpeza.
                 let agora = novo.segments_v2.iter().map(|s| s.max_hlc).max();
-                resultado = feito
+                let r = feito
                     .publicar(&mut novo, desc.segment_id, agora.unwrap_or(0))
                     .and_then(|r| store.commit(&mut novo).map(|_| r));
-                if resultado.is_ok() {
+                if r.is_ok() {
                     manifesto = novo;
                 }
-                true
+                r
             }
-            Err(e) => {
-                resultado = Err(e);
-                false
-            }
+            Err(e) => Err(e),
         };
-        let sem_fonte = |_: Lsn, _: Lsn| -> Result<Vec<RegistoBruto>, HeraclitusError> {
-            Err(HeraclitusError::Query("nenhuma cópia o tem".into()))
-        };
-        let mut pronto = tentar(&mut { sem_fonte });
-        for f in &mut fontes {
-            pronto = pronto || tentar(&mut |de, ate| Ok(f.ler(de, ate)));
-        }
-        // Estragos diferentes em cada cópia: juntas podem ter tudo.
-        if !pronto && fontes.len() > 1 {
-            tentar(&mut |de, ate| {
-                let mut v = Vec::new();
-                for f in &mut fontes {
-                    v = f.ler(de, ate);
-                    if v.iter().map(|r| r.lsn).eq(de..ate) {
-                        break;
-                    }
-                }
-                Ok(v)
-            });
-        }
-        if estragado {
-            tentativas.push(Tentativa {
-                segmento: desc.segment_id,
-                de: desc.first_lsn,
-                ate: desc.last_lsn + 1,
-                resultado,
-            });
-        }
+        tentativas.push(Tentativa {
+            segmento: desc.segment_id,
+            de: desc.first_lsn,
+            ate: desc.last_lsn + 1,
+            resultado,
+        });
     }
     tentativas.extend(reparar_o_aberto_parado(root, &mut fontes)?);
     Ok(tentativas)
@@ -720,8 +717,8 @@ mod tests {
         std::fs::write(f, b).unwrap();
     }
 
-    fn sem_ninguem(_: Lsn, _: Lsn) -> Result<Vec<RegistoBruto>, HeraclitusError> {
-        Err(HeraclitusError::Query("ninguém".into()))
+    fn de(b: &V6Log) -> Fontes<'_> {
+        vec![Box::new(|de, ate| b.registos_brutos(de, ate))]
     }
 
     #[test]
@@ -736,7 +733,7 @@ mod tests {
             if empacotado {
                 a.pack_pending(PackingProfile::Balanced).unwrap();
             }
-            assert_eq!(a.reparar_segmento(0, &mut sem_ninguem).unwrap(), None);
+            assert_eq!(a.reparar_segmento(0, &mut vec![]).unwrap(), None);
             let segmentos = a.manifest().segments_v2;
             assert!(segmentos.len() > 3);
             for (i, s) in segmentos.iter().enumerate() {
@@ -745,26 +742,27 @@ mod tests {
                 }
                 // Sem outra cópia diz-se o que falta, e nada muda.
                 let antes = a.manifest();
-                let e = a.reparar_segmento(s.first_lsn, &mut sem_ninguem);
+                let e = a.reparar_segmento(s.first_lsn, &mut vec![]);
                 assert!(e.unwrap_err().to_string().contains("não há quem dê"));
                 // Com uma que mente também não.
-                let mut mente = |de, ate| {
+                let mente = |de, ate| {
                     let mut v = b.registos_brutos(de, ate)?;
                     for r in &mut v {
                         r.payload = b"mentira".to_vec();
                     }
                     Ok(v)
                 };
-                assert!(a.reparar_segmento(s.first_lsn, &mut mente).is_err());
+                let mut fontes: Fontes<'_> = vec![Box::new(mente)];
+                assert!(a.reparar_segmento(s.first_lsn, &mut fontes).is_err());
                 assert_eq!(a.manifest(), antes);
 
-                let r = a
-                    .reparar_segmento(s.last_lsn, &mut |de, ate| b.registos_brutos(de, ate))
-                    .unwrap()
-                    .unwrap();
+                // Mas a que vem a seguir já serve.
+                fontes.extend(de(&b));
+                let r = a.reparar_segmento(s.last_lsn, &mut fontes);
+                let r = r.unwrap().unwrap();
                 assert_eq!((r.de, r.ate), (s.first_lsn, s.last_lsn + 1));
                 assert!(r.trazidos >= 1 && r.trazidos <= s.record_count);
-                assert_eq!(a.reparar_segmento(r.de, &mut sem_ninguem).unwrap(), None);
+                assert_eq!(a.reparar_segmento(r.de, &mut vec![]).unwrap(), None);
             }
             assert_eq!(tudo(&a), certo);
             a.verify_sealed(IntegrityLevel::Logical).unwrap();
@@ -811,10 +809,10 @@ mod tests {
         let f = std::fs::read_dir(da.join("segments")).unwrap().next();
         estragar(&f.unwrap().unwrap().path(), 0.5);
         assert!(a.scan(0, 10).map_or(true, |v| v.len() < 10));
-        let r = a.reparar_segmento(9, &mut |de, ate| b.registos_brutos(de, ate));
+        let r = a.reparar_segmento(9, &mut de(&b));
         assert_eq!(r.unwrap().unwrap().trazidos, 1);
         assert_eq!(tudo(&a), certo);
-        assert_eq!(a.reparar_segmento(9, &mut sem_ninguem).unwrap(), None);
+        assert_eq!(a.reparar_segmento(9, &mut vec![]).unwrap(), None);
         encher(&a, 5);
         drop(a);
         // Parado: a árvore de histórico diz se o registo é o que foi gravado.
@@ -883,5 +881,66 @@ mod tests {
         a.verify_sealed(IntegrityLevel::Logical).unwrap();
         // Com a base aberta não se mexe.
         assert!(reparar_parado(&da, &[]).is_err());
+    }
+
+    /// Estragos ao acaso nas duas cópias: ou volta tudo tal e qual, ou diz-se que não.
+    /// Nunca passa um registo que não seja o que foi gravado.
+    #[test]
+    fn estragos_ao_acaso_nas_duas_copias() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, db) = (t.path().join("a"), t.path().join("b"));
+        let a = abrir(&da);
+        encher(&a, 90);
+        a.pack_pending(PackingProfile::Balanced).unwrap();
+        let certo = tudo(&a);
+        drop(a);
+        super::super::super::copia::copiar(&da, &db, None).unwrap();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut acaso = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let (mut inteiros, mut perdidos) = (0, 0);
+        for volta in 0..60 {
+            let (va, vb) = (t.path().join("va"), t.path().join("vb"));
+            for (de, para, n) in [(&da, &va, 1 + volta / 6), (&db, &vb, volta / 6)] {
+                let _ = std::fs::remove_dir_all(para);
+                super::super::super::copia::copiar(de, para, None).unwrap();
+                let f = std::fs::read_dir(para.join("segments")).unwrap();
+                let mut f: Vec<_> = f.map(|f| f.unwrap().path()).collect();
+                f.sort();
+                for _ in 0..n {
+                    let f = &f[acaso(f.len())];
+                    let mut b = std::fs::read(f).unwrap();
+                    let (de, quantos) = (acaso(b.len()), 1 + acaso(600));
+                    for i in 0..quantos.min(b.len() - de) {
+                        b[de + i] = acaso(256) as u8;
+                    }
+                    std::fs::write(f, b).unwrap();
+                }
+            }
+            let r = reparar_parado(&va, std::slice::from_ref(&vb)).unwrap_or_default();
+            let Ok(a) = V6Log::open(&va, 4096, FsyncPolicy::Always) else {
+                perdidos += 1;
+                continue;
+            };
+            let v = a.registos_brutos(0, certo.len() as u64);
+            match v {
+                Ok(v) if v.len() == certo.len() => {
+                    assert!(v == certo, "volta {volta}: {r:?}");
+                    inteiros += 1;
+                }
+                _ => {
+                    assert!(
+                        r.iter().any(|t| t.resultado.is_err()),
+                        "volta {volta}: {r:?}"
+                    );
+                    perdidos += 1;
+                }
+            }
+        }
+        assert!(inteiros > 20 && perdidos > 0, "{inteiros} {perdidos}");
     }
 }

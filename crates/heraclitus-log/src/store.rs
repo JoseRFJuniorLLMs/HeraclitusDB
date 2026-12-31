@@ -457,6 +457,18 @@ impl AnyLog {
         }
     }
 
+    /// Os registos `[de, ate)` como estão no disco, para os dar a outro nó.
+    pub fn registos_brutos(
+        &self,
+        de: Lsn,
+        ate: Lsn,
+    ) -> Result<Vec<crate::v6::RegistoBruto>, HeraclitusError> {
+        match self {
+            Self::V6(log) => log.registos_brutos(de, ate),
+            Self::Legacy(_) => Err(HeraclitusError::Config("só no formato HRKL v6".into())),
+        }
+    }
+
     pub fn head(&self) -> Lsn {
         EpisodeLog::head(self)
     }

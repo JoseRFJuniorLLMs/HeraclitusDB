@@ -10,6 +10,9 @@ service RaftTransport {
   rpc AppendEntries(RaftEnvelope) returns (RaftEnvelope);
   rpc Vote(RaftEnvelope) returns (RaftEnvelope);
   rpc InstallSnapshot(RaftEnvelope) returns (RaftEnvelope);
+  // Registos do log, para outro nó refazer um segmento que o disco dele estragou.
+  // Só com mTLS, ou no mesmo computador.
+  rpc Records(RaftEnvelope) returns (RaftEnvelope);
 }
 
 // Envelope opaco: `payload` é o bincode do pedido/resposta de raft.

@@ -16,6 +16,8 @@
 use crate::consensus::{
     ConsensusNode, EpisodeStateMachine, HeraclitusRaft, MemRaftLog, NodeId, TypeConfig,
 };
+use heraclitus_core::{HeraclitusError, Lsn};
+use heraclitus_log::v6::RegistoBruto;
 use heraclitus_log::AnyLog;
 use heraclitus_proto::raft_v1::{
     raft_transport_client::RaftTransportClient,
@@ -53,6 +55,8 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, std::io::Er
 /// Serviço tonic que despacha os RPCs de raft para o `Raft` local.
 pub struct RaftTransportSvc {
     raft: HeraclitusRaft,
+    log: Arc<AnyLog>,
+    cifrado: bool,
 }
 
 #[tonic::async_trait]
@@ -85,6 +89,72 @@ impl RaftTransport for RaftTransportSvc {
         let resp = self.raft.install_snapshot(req).await;
         let payload = encode(&resp).map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(RaftEnvelope { payload }))
+    }
+
+    async fn records(
+        &self,
+        request: Request<RaftEnvelope>,
+    ) -> Result<Response<RaftEnvelope>, Status> {
+        // Os outros RPCs não mostram o que está gravado. Este mostra, e sem mTLS
+        // qualquer um que chegasse a este porto o lia.
+        let local = request.remote_addr().is_some_and(|a| a.ip().is_loopback());
+        if !self.cifrado && !local {
+            return Err(Status::permission_denied(
+                "os registos só se dão a outro nó com mTLS",
+            ));
+        }
+        let (de, ate): (Lsn, Lsn) = decode(&request.into_inner().payload)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let log = self.log.clone();
+        let registos = tokio::task::spawn_blocking(move || log.registos_brutos(de, ate))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::data_loss(e.to_string()))?;
+        let payload = encode(&registos).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(RaftEnvelope { payload }))
+    }
+}
+
+/// Os outros nós do cluster, para lhes pedir registos.
+#[derive(Clone)]
+pub struct OutrosNos {
+    raft: HeraclitusRaft,
+    id: NodeId,
+    tls: Option<GrpcTlsConfig>,
+}
+
+impl OutrosNos {
+    /// Os endereços deles, segundo o consenso.
+    pub fn enderecos(&self) -> Vec<String> {
+        let m = self.raft.metrics().borrow().membership_config.clone();
+        m.nodes()
+            .filter(|(id, _)| **id != self.id)
+            .map(|(_, n)| n.addr.clone())
+            .collect()
+    }
+
+    pub async fn registos(
+        &self,
+        addr: &str,
+        de: Lsn,
+        ate: Lsn,
+        prazo: std::time::Duration,
+    ) -> Result<Vec<RegistoBruto>, HeraclitusError> {
+        let mut c = GrpcConnection {
+            batimento: prazo,
+            target: self.id,
+            addr: addr.into(),
+            tls: self.tls.clone(),
+            canal: None,
+        };
+        let payload = encode(&(de, ate))?;
+        let resposta = c
+            .rpc(prazo, |mut c| async move {
+                c.records(Request::new(RaftEnvelope { payload })).await
+            })
+            .await
+            .map_err(|e| HeraclitusError::Query(format!("{addr}: {e}")))?;
+        Ok(decode(&resposta)?)
     }
 }
 
@@ -307,6 +377,7 @@ impl RaftNetwork<TypeConfig> for GrpcConnection {
 /// da task servidora (aborta-se no shutdown).
 pub struct GrpcNode {
     pub node: ConsensusNode,
+    pub outros: OutrosNos,
     pub addr: String,
     pub server: tokio::task::JoinHandle<()>,
 }
@@ -349,7 +420,16 @@ where
         batimento: std::time::Duration::from_millis(config.heartbeat_interval),
     };
     let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
-    let svc = RaftTransportSvc { raft: raft.clone() };
+    let svc = RaftTransportSvc {
+        raft: raft.clone(),
+        log: log.clone(),
+        cifrado: tls.is_some(),
+    };
+    let outros = OutrosNos {
+        raft: raft.clone(),
+        id,
+        tls: tls.clone(),
+    };
     // Um erro de `accept()` (ex.: EMFILE por exaustão de FDs sob carga) NÃO deve
     // terminar o serve — senão o nó cairia do cluster até restart, sem sinal. O
     // TCP puro (`net::serve`) já recua e continua; aqui saltamos o erro no stream.
@@ -378,6 +458,7 @@ where
     });
     Ok(GrpcNode {
         node: ConsensusNode { id, raft, log },
+        outros,
         addr,
         server,
     })
@@ -535,5 +616,39 @@ mod tests {
         for n in nodes {
             n.server.abort();
         }
+    }
+
+    /// Sem mTLS, os registos não se mostram a outra máquina.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn os_registos_so_se_dao_com_mtls_ou_ca_dentro() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(
+            AnyLog::open(
+                heraclitus_core::StorageFormat::V6,
+                dir.path(),
+                1 << 20,
+                FsyncPolicy::Always,
+            )
+            .unwrap(),
+        );
+        log.append(ep(1)).unwrap();
+        let no = spawn_node_grpc(0, log, cfg(), "0.0.0.0:0").await.unwrap();
+        let porto = no.addr.rsplit_once(':').unwrap().1.to_string();
+        let pedir = |ip: String| {
+            let outros = no.outros.clone();
+            let addr = format!("{ip}:{porto}");
+            async move { outros.registos(&addr, 0, 1, Duration::from_secs(5)).await }
+        };
+        assert_eq!(pedir("127.0.0.1".into()).await.unwrap().len(), 1);
+        // O endereço desta máquina para fora, se tiver um.
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if s.connect("192.0.2.1:9").is_ok() {
+            let ip = s.local_addr().unwrap().ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                let e = pedir(ip.to_string()).await.unwrap_err().to_string();
+                assert!(e.contains("mTLS"), "{e}");
+            }
+        }
+        no.server.abort();
     }
 }

@@ -9,6 +9,7 @@ use heraclitus_core::{
 };
 use heraclitus_crypto::KeyStore;
 use heraclitus_index_attr::{AberturaCheckpoint, AttrIndex};
+use heraclitus_log::v6::Reparo;
 
 fn validar_namespace_do_indice(
     episode: &heraclitus_core::Episode,
@@ -472,6 +473,10 @@ pub trait ReplRouter: Send + Sync {
     ) -> Result<Option<Lsn>, HeraclitusError>;
     /// Estado do nó no cluster (papel, líder atual, membros) para `/state`.
     fn status(&self) -> serde_json::Value;
+    /// Os outros nós, para lhes pedir registos que este perdeu. Bloqueiam quem os usa.
+    fn outras_copias(&self) -> heraclitus_log::v6::Fontes<'static> {
+        Vec::new()
+    }
 }
 
 /// O hash com que um reenvio se reconhece.
@@ -1294,19 +1299,32 @@ impl Engine {
 
     /// Deixa na base o que o vigia encontrou. Num seguidor de um cluster não se
     /// consegue: a falha é do disco dele, e fica no log do processo e nas métricas.
-    pub(crate) fn avisar_integridade(&self, de: Lsn, ate: Lsn, motivo: &str) {
+    pub(crate) fn avisar_integridade(&self, de: Lsn, ate: Lsn, ok: bool, motivo: &str) {
         let mut e = Episode::new(
             "heraclitus-audit",
             EventKind::Custom(INTEGRITY_ALERT_KIND.into()),
             motivo.as_bytes().to_vec(),
         );
         e.attrs.insert("audit".into(), "integrity".into());
-        e.attrs.insert("ok".into(), "false".into());
+        e.attrs.insert("ok".into(), ok.to_string());
         e.attrs.insert("from_lsn".into(), de.to_string());
         e.attrs.insert("to_lsn".into(), ate.to_string());
         if let Err(erro) = self.append_internal(e) {
-            tracing::warn!(%erro, "a falha de integridade não ficou registada na base");
+            tracing::warn!(%erro, "o que o vigia viu não ficou registado na base");
         }
+    }
+
+    /// Refaz o segmento onde está `lsn`. `None`: afinal estava bom.
+    pub(crate) fn reparar(&self, lsn: Lsn) -> Result<Option<Reparo>, HeraclitusError> {
+        let log = self
+            .log
+            .v6_arc()
+            .ok_or_else(|| HeraclitusError::Config("só no formato HRKL v6".into()))?;
+        let mut fontes = match self.replication.get() {
+            Some(r) => r.outras_copias(),
+            None => Vec::new(),
+        };
+        log.reparar_segmento(lsn, &mut fontes)
     }
 
     /// Registra operação administrativa com garantia transacional síncrona (fail-closed).

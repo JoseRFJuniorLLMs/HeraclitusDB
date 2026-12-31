@@ -149,6 +149,45 @@ pub fn raiz_do_log(dir: &std::path::Path) -> Result<RaizDoLog, heraclitus_core::
     )))
 }
 
+/// `heraclitus repair`: refaz os segmentos estragados de uma base parada.
+pub fn reparar(
+    dir: &std::path::Path,
+    copias: &[std::path::PathBuf],
+) -> Result<String, heraclitus_core::HeraclitusError> {
+    let raiz = |d: &std::path::Path| match raiz_do_log(d)? {
+        RaizDoLog::V6(r) => Ok(r),
+        RaizDoLog::Legado(p) => Err(heraclitus_core::HeraclitusError::Config(format!(
+            "{} é um log v1–v5; este comando só trata o HRKL v6",
+            p.display()
+        ))),
+    };
+    let copias = copias
+        .iter()
+        // Numa cópia de segurança a base está em `data`.
+        .map(|c| raiz(&c.join("data")).or_else(|_| raiz(c)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let feitos = heraclitus_log::v6::reparar_parado(&raiz(dir)?, &copias)?;
+    if feitos.is_empty() {
+        return Ok("nenhum segmento estragado".into());
+    }
+    let mut linhas = Vec::new();
+    for t in &feitos {
+        let onde = format!("segmento {}, LSN {} a {}", t.segmento, t.de, t.ate - 1);
+        linhas.push(match &t.resultado {
+            Ok(r) => format!(
+                "{onde}: reparado, {} registos vieram de outra cópia",
+                r.trazidos
+            ),
+            Err(e) => format!("{onde}: POR REPARAR: {e}"),
+        });
+    }
+    let texto = linhas.join("\n");
+    match feitos.iter().all(|t| t.resultado.is_ok()) {
+        true => Ok(texto),
+        false => Err(heraclitus_core::HeraclitusError::StorageEngine(texto)),
+    }
+}
+
 /// `heraclitus recover-tail`: relata o dano no fim do log e, só com `aceitar`,
 /// continua sem ele.
 pub fn recuperar_cauda(
