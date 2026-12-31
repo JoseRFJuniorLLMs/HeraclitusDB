@@ -1,3 +1,4 @@
+use heraclitus_core::config::LogFormat;
 use heraclitus_core::HeraclitusConfig;
 
 // SPEC-0073 §20 — allocator global do EXECUTAVEL servidor.
@@ -50,9 +51,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // both the boot sequence and the runtime tracing logs render with colour
     // instead of raw `←[2m…` escapes in the classic conhost.
     heraclitus_server::boot::enable_ansi();
-    tracing_subscriber::fmt::init();
     let config_path = std::env::args().nth(1).map(std::path::PathBuf::from);
     let config = HeraclitusConfig::load(config_path.as_deref())?;
+    iniciar_log(config.log_format);
     // SPEC-0074 §22 — `[agent_black_box]` e `[agent_gateway]` vivem no mesmo
     // ficheiro, mas são lidos com os tipos do `heraclitus-agent` (ver o
     // cabeçalho de `agent_plane` para a razão de não estarem no core).
@@ -95,5 +96,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         heraclitus_server::serve(config, heraclitus_platform::wait_for_shutdown_signal()).await?;
         Ok(())
+    }
+}
+
+/// `RUST_LOG` escolhe o que se escreve (`info` por omissão, `heraclitus_raft=debug`...).
+fn iniciar_log(formato: LogFormat) {
+    use std::io::IsTerminal;
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
+    let tudo = Targets::new().with_default(LevelFilter::INFO);
+    let pedido = std::env::var("RUST_LOG").ok().and_then(|v| v.parse().ok());
+    let log = tracing_subscriber::registry().with(pedido.unwrap_or(tudo));
+    match formato {
+        LogFormat::Json => {
+            let linha = tracing_subscriber::fmt::layer().json();
+            log.with(linha.flatten_event(true)).init();
+        }
+        LogFormat::Text => {
+            // Num ficheiro ou no journal, as cores são lixo.
+            let cores = std::io::stdout().is_terminal();
+            log.with(tracing_subscriber::fmt::layer().with_ansi(cores))
+                .init();
+        }
     }
 }

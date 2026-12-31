@@ -47,6 +47,9 @@ rest_addr = "127.0.0.1:7475"
 # tls_client_ca_path = "/etc/heraclitusdb/tls/clientes.crt"
 # A página em http://<rest_addr>/painel. Só lê.                HERACLITUS_PANEL
 panel = false
+# O log do servidor: "text", para ler, ou "json", para o Loki, o Elasticsearch e
+# afins.                                                  HERACLITUS_LOG_FORMAT
+log_format = "text"
 # Sites que podem chamar o HTTP a partir de um navegador.
 #                                                    HERACLITUS_REST_CORS_ORIGINS
 rest_cors_origins = []

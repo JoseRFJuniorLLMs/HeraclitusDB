@@ -182,7 +182,34 @@ pub struct DoBanco {
     submit: tokio::task::JoinHandle<()>,
 }
 
+/// Como está o consenso de um banco, visto deste nó.
+fn medidas(nome: &str, raft: &HeraclitusRaft, para: &mut String) {
+    use std::fmt::Write;
+    let m = raft.metrics().borrow().clone();
+    let ultimo = m.last_log_index.unwrap_or(0);
+    let mut por = |serie: &str, extra: &str, v: u64| {
+        let _ = writeln!(
+            para,
+            "heraclitus_raft_{serie}{{database=\"{nome}\"{extra}}} {v}"
+        );
+    };
+    por("leader", "", (m.current_leader == Some(m.id)).into());
+    por("has_leader", "", m.current_leader.is_some().into());
+    por("term", "", m.current_term);
+    por("last_log_index", "", ultimo);
+    por("applied_index", "", m.last_applied.map_or(0, |l| l.index));
+    // Só o líder sabe onde vão os outros.
+    for (no, ate) in m.replication.iter().flatten() {
+        let falta = ultimo.saturating_sub(ate.map_or(0, |l| l.index));
+        por("follower_lag", &format!(",node=\"{no}\""), falta);
+    }
+}
+
 impl DoBanco {
+    pub fn medidas(&self, para: &mut String) {
+        medidas(&self.nome, &self.raft, para);
+    }
+
     /// Sai do grupo e espera que o consenso largue o log.
     pub async fn sair(self) {
         self.grupos.tirar(&self.nome);
@@ -194,6 +221,10 @@ impl DoBanco {
 }
 
 impl No {
+    pub fn medidas(&self, nome: &str, para: &mut String) {
+        medidas(nome, &self.principal, para);
+    }
+
     /// Junta um banco ao cluster, com o grupo de consenso dele na mesma porta.
     pub async fn entrar(
         &self,
