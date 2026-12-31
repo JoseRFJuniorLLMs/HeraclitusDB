@@ -28,6 +28,7 @@ use heraclitus_raft::consensus::{
     EpisodeStateMachine, Fotografado, HeraclitusRaft, NodeId, SubmitOutcome, TypeConfig,
 };
 use heraclitus_raft::durable::FileRaftLog;
+use heraclitus_raft::entrega::ComEntrega;
 use heraclitus_raft::simulacao::No;
 use openraft::error::{Fatal, Unreachable};
 use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError};
@@ -65,6 +66,9 @@ struct FalhasDeRede {
     /// Um atraso muito maior do que os outros: a mensagem chega fora de ordem.
     engasgar: f64,
     atraso_ms: u64,
+    /// Bytes por milissegundo que passam entre dois nós, se a rede é lenta. Não é uma
+    /// falha: continua assim na calma.
+    largura: Option<u64>,
 }
 
 struct Fios {
@@ -98,7 +102,7 @@ impl Rede {
         })))
     }
 
-    fn sortear(&self) -> Viagem {
+    fn sortear(&self, bytes: usize) -> Viagem {
         let mut f = self.0.lock().unwrap();
         f.mensagens += 1;
         let p = f.falhas;
@@ -114,8 +118,9 @@ impl Rede {
                 ))
             }
         };
+        let peso = p.largura.map_or(0, |l| 1000 * bytes as u64 / l);
         Viagem {
-            ida: atraso(a),
+            ida: atraso(a).map(|t| t + Duration::from_micros(peso)),
             volta: atraso(a),
             repetida: a.chance(p.repetir).then(|| ms(a.entre(0, 2_000))),
             sabe_logo: a.chance(0.5),
@@ -136,6 +141,7 @@ impl Rede {
         &self,
         de: NodeId,
         para: NodeId,
+        bytes: usize,
         pedido: P,
         entregar: fn(HeraclitusRaft, P) -> F,
     ) -> Result<T, RPCError<NodeId, BasicNode, RaftError<NodeId, E>>>
@@ -145,7 +151,7 @@ impl Rede {
         E: std::error::Error + Send + 'static,
         F: Future<Output = Result<T, RaftError<NodeId, E>>> + Send + 'static,
     {
-        let v = self.sortear();
+        let v = self.sortear(bytes);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Some(depois) = v.repetida {
             let (rede, pedido) = (self.clone(), pedido.clone());
@@ -214,38 +220,31 @@ struct Ligacao {
 }
 
 impl RaftNetworkFactory<TypeConfig> for RedeDoNo {
-    type Network = Ligacao;
+    type Network = ComEntrega<Ligacao>;
 
-    async fn new_client(&mut self, target: NodeId, _: &BasicNode) -> Ligacao {
-        Ligacao {
+    async fn new_client(&mut self, target: NodeId, _: &BasicNode) -> Self::Network {
+        let fio = Ligacao {
             de: self.0,
             para: target,
             rede: self.1.clone(),
-        }
+        };
+        ComEntrega::new(fio, ms(50))
     }
 }
 
 impl RaftNetwork<TypeConfig> for Ligacao {
-    async fn full_snapshot(
-        &mut self,
-        vote: openraft::Vote<NodeId>,
-        snapshot: openraft::storage::Snapshot<TypeConfig>,
-        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
-        option: RPCOption,
-    ) -> Result<
-        openraft::raft::SnapshotResponse<NodeId>,
-        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
-    > {
-        heraclitus_raft::fotografia::enviar(self, vote, snapshot, cancel, option, ms(50)).await
-    }
-
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        let tamanho = |e: &openraft::Entry<TypeConfig>| match &e.payload {
+            openraft::EntryPayload::Normal(d) => d.len(),
+            _ => 0,
+        };
+        let bytes = rpc.entries.iter().map(tamanho).sum();
         self.rede
-            .levar(self.de, self.para, rpc, |r, p| async move {
+            .levar(self.de, self.para, bytes, rpc, |r, p| async move {
                 r.append_entries(p).await
             })
             .await
@@ -260,7 +259,7 @@ impl RaftNetwork<TypeConfig> for Ligacao {
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
         self.rede
-            .levar(self.de, self.para, rpc, |r, p| async move {
+            .levar(self.de, self.para, 0, rpc, |r, p| async move {
                 r.install_snapshot(p).await
             })
             .await
@@ -275,6 +274,7 @@ impl RaftNetwork<TypeConfig> for Ligacao {
             .levar(
                 self.de,
                 self.para,
+                0,
                 rpc,
                 |r, p| async move { r.vote(p).await },
             )
@@ -421,6 +421,7 @@ impl Plano {
                     0.0
                 },
                 atraso_ms: a.entre(1, 40),
+                largura: a.chance(0.3).then(|| a.entre(5, 60)),
             },
             relogio_louco: a.chance(0.4),
             pesos,
@@ -1067,6 +1068,7 @@ impl Cluster {
             f.cortes.clear();
             f.falhas = FalhasDeRede {
                 atraso_ms: 2,
+                largura: f.falhas.largura,
                 ..FalhasDeRede::default()
             };
         }
@@ -1098,7 +1100,15 @@ impl Cluster {
                     && cabecas.iter().all(|c| *c == cabecas[0])
                     && cabecas[0] >= Some(confirmado)
                 {
-                    break;
+                    if self.clientes.is_empty() {
+                        break;
+                    }
+                    // Os clientes que ainda esperam têm direito à sua resposta, e o que
+                    // ela confirmar também tem de chegar a todos.
+                    for c in std::mem::take(&mut self.clientes) {
+                        let _ = c.await;
+                    }
+                    continue;
                 }
             } else {
                 escrito_em = Some(confirmado);
@@ -1128,10 +1138,6 @@ impl Cluster {
                 )));
             }
             sleep(ms(self.acaso.entre(20, 200))).await;
-        }
-        // Os clientes que ainda esperam têm direito à sua resposta.
-        for c in std::mem::take(&mut self.clientes) {
-            let _ = c.await;
         }
         self.vigiar().await
     }

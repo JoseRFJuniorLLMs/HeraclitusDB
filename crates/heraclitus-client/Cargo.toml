@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Rust SDK: thin async client over the gRPC surface"
 
 [dependencies]
+sha2 = { workspace = true }
 heraclitus-proto = { workspace = true }
 tonic = { workspace = true }
 tokio = { workspace = true }

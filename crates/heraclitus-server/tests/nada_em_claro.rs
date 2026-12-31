@@ -43,6 +43,10 @@ fn legiveis(dir: &Path) -> Vec<String> {
                 pilha.push(p);
                 continue;
             }
+            // Em Windows a trava não se lê enquanto a base está aberta.
+            if p.ends_with(".heraclitus.lock") {
+                continue;
+            }
             let b = std::fs::read(&p).unwrap().to_ascii_lowercase();
             for s in SEGREDOS {
                 let s = s.to_ascii_lowercase();

@@ -46,7 +46,7 @@ $copia = @(Get-ChildItem "$t\copias" -Directory)[0].FullName
 & $cli backup verify $copia; if ($LASTEXITCODE -ne 0) { throw 'backup verify' }
 $chaves = @(Get-ChildItem "$t\chaves" -Directory)
 $chaves = if ($chaves.Count -gt 0 -and (Test-Path (Join-Path $chaves[0].FullName 'manifest.json'))) { $chaves[0].FullName } else { "$t\chaves" }
-& $cli backup restore $copia --to "$t\nova" --keys $chaves; if ($LASTEXITCODE -ne 0) { throw 'backup restore' }
+& $cli backup restore $copia --to "$t\nova" --keys $chaves --erasures-from "$base\data\keys"; if ($LASTEXITCODE -ne 0) { throw 'backup restore' }
 Write-Host 'ok: cópia com o serviço ligado, conferida e restaurada'
 
 & $instalar -Remover

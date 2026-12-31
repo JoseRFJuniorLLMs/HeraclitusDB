@@ -117,11 +117,13 @@ impl Busca {
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint) -> Option<f64>,
+        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> heraclitus_query::backend::ResidentVectorKeys {
         let idx = self.vector.read().unwrap();
         let mut out = Vec::with_capacity(idx.len().min(to.saturating_sub(from) as usize));
-        idx.for_each_point_in(from, to, |lsn, ponto| out.push((lsn, key(ponto))));
+        idx.for_each_point_in(from, to, |lsn, ponto, norma| {
+            out.push((lsn, key(ponto, norma)))
+        });
         out
     }
 

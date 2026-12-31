@@ -553,44 +553,49 @@ mod tests {
     /// Três servidores, cada um com os seus bancos, tal como `serve` os põe a andar.
     async fn servidores(transport: RaftTransport, dirs: &[tempfile::TempDir]) -> Vec<Servidor> {
         let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
-        let peers: BTreeMap<u64, String> = (0..3).map(|i| (i as u64, addrs[i].clone())).collect();
         let mut todos = Vec::new();
         for (id, dir) in dirs.iter().enumerate() {
-            let cfg = HeraclitusConfig {
-                data_dir: dir.path().to_path_buf(),
-                replication: Some(ReplicationConfig {
-                    node_id: id as u64,
-                    raft_addr: addrs[id].clone(),
-                    peers: peers.clone(),
-                    bootstrap: id == 0,
-                    transport,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            let engine = Arc::new(Engine::open(&cfg).unwrap());
-            let (handle, tasks) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
-                .await
-                .unwrap();
-            engine.set_replication(handle);
-            let auth = Arc::new(crate::auth::Authenticator::from_config(&cfg).unwrap());
-            let (parar, a_parar) = tokio::sync::watch::channel(false);
-            let no = Some(tasks.no());
-            let bancos = Bancos::novos(&cfg, engine, auth, None, a_parar, no).unwrap();
-            let registo = bancos.seguir_o_registo();
-            todos.push(Servidor {
-                bancos,
-                _parar: parar,
-                tasks,
-                registo,
-            });
+            todos.push(servidor(transport, &addrs, id, dir).await);
         }
         todos
     }
 
+    async fn servidor(
+        transport: RaftTransport,
+        addrs: &[String],
+        id: usize,
+        dir: &tempfile::TempDir,
+    ) -> Servidor {
+        let peers: BTreeMap<u64, String> = (0..3).map(|i| (i as u64, addrs[i].clone())).collect();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().to_path_buf(),
+            replication: Some(ReplicationConfig {
+                node_id: id as u64,
+                raft_addr: addrs[id].clone(),
+                peers,
+                bootstrap: id == 0,
+                transport,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let (handle, tasks) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+            .await
+            .unwrap();
+        engine.set_replication(handle);
+        let auth = Arc::new(crate::auth::Authenticator::from_config(&cfg).unwrap());
+        let bancos = Bancos::novos(&cfg, engine, auth, None, Some(tasks.no())).unwrap();
+        let registo = bancos.seguir_o_registo();
+        Servidor {
+            bancos,
+            tasks,
+            registo,
+        }
+    }
+
     struct Servidor {
         bancos: Arc<Bancos>,
-        _parar: tokio::sync::watch::Sender<bool>,
         tasks: ClusterTasks,
         registo: tokio::task::JoinHandle<()>,
     }
@@ -683,6 +688,69 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn os_bancos_replicam_cada_um_por_si_em_grpc() {
         os_bancos_replicam_cada_um_por_si(RaftTransport::Grpc).await;
+    }
+
+    /// Um ficheiro grande entra com um dos três desligado, e chega-lhe quando volta:
+    /// são mais bytes do que cabem numa mensagem entre servidores.
+    async fn um_ficheiro_grande_chega_a_quem_estava_desligado(transport: RaftTransport) {
+        use crate::engine::partes::tests::{conclusao, quem};
+        const PARTES: u32 = 6;
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let mut todos = vec![
+            servidor(transport, &addrs, 0, &dirs[0]).await,
+            servidor(transport, &addrs, 1, &dirs[1]).await,
+        ];
+        let ana = quem("ana", vec![]);
+        let da_parte = |n: u32| vec![n as u8; 4 << 20];
+        let mut tudo = Vec::new();
+        for n in 1..=PARTES {
+            tudo.extend(da_parte(n));
+            let (ana, dados) = (ana.clone(), da_parte(n));
+            no_lider(&todos, move |e| {
+                e.gravar_parte(&ana, "e", "titular", n, dados.clone())
+                    .map(|g| g.lsn)
+            })
+            .await;
+        }
+        let (dona, tudo) = (ana.clone(), Arc::new(tudo));
+        let certo = tudo.clone();
+        no_lider(&todos, move |e| {
+            e.concluir_ficheiro(&dona, conclusao("e", PARTES, &certo))
+                .map(|g| g.lsn)
+        })
+        .await;
+        todos.push(servidor(transport, &addrs, 2, &dirs[2]).await);
+        let motores: Vec<_> = todos.iter().map(|s| s.bancos.principal().clone()).collect();
+        ate("o ficheiro chegar aos três", || {
+            motores
+                .iter()
+                .all(|e| e.log.head() == u64::from(PARTES) + 1)
+        })
+        .await;
+        for e in &motores {
+            let f = e.ficheiro(&ana, u64::from(PARTES)).unwrap().unwrap();
+            let mut lido = Vec::with_capacity(tudo.len());
+            for i in 0..PARTES as usize {
+                lido.extend(e.ler_parte(&f, i).unwrap());
+            }
+            assert!(lido == *tudo);
+        }
+        for s in todos {
+            s.registo.abort();
+            s.bancos.fechar_todos().await;
+            s.tasks.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn um_ficheiro_grande_chega_a_quem_estava_desligado_em_tcp() {
+        um_ficheiro_grande_chega_a_quem_estava_desligado(RaftTransport::Tcp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn um_ficheiro_grande_chega_a_quem_estava_desligado_em_grpc() {
+        um_ficheiro_grande_chega_a_quem_estava_desligado(RaftTransport::Grpc).await;
     }
 
     /// Follow-on do routing do H-VM pelo consenso: as escritas H-VM passam agora
@@ -1064,6 +1132,7 @@ mod tests {
                     alcance: Vec::new(),
                 }),
                 autoria: None,
+                ficheiro: None,
             }
         };
         let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
@@ -1171,9 +1240,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         let (engine, tarefas) = nos.pop().unwrap();
         tarefas.abort();
-        // Também tem um punho do consenso, que segura o log.
-        drop(tarefas);
-        drop(engine);
+        // As tarefas também seguram o consenso, e ele o log.
+        drop((engine, tarefas));
         tokio::time::sleep(Duration::from_millis(300)).await;
         std::fs::write(&meta, antigo).unwrap();
         let outra = {

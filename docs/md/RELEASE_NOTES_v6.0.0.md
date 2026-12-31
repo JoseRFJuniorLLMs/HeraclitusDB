@@ -42,6 +42,7 @@ não quiser nada disto atualiza e continua como estava.
 
 ## O que muda ao atualizar
 
+- A plataforma testada e entregue é Linux, em x86-64. Esta versão não traz pacote para outros sistemas.
 - O pacote traz mais quatro programas. Nenhum se inicia sozinho.
 - O vigia do disco passa a tentar consertar o que encontra. `scrub_repair = false` faz com que só avise.
 - Em um cluster com `transport = "grpc"`, os nós passam a aceitar uns dos outros pedidos de registros, só com

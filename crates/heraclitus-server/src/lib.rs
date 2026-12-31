@@ -165,11 +165,6 @@ async fn serve_inner(
     // (sem `load`); os gates de segurança precisam valer nos dois caminhos.
     config.validate_security()?;
     exigir_no_binario(&config)?;
-    let (avisar, a_parar) = tokio::sync::watch::channel(false);
-    let shutdown = async move {
-        shutdown.await;
-        let _ = avisar.send(true);
-    };
     // O provider do rustls escolhe-se aqui e não por omissão: com dois na árvore
     // (basta uma feature opcional trazer o segundo) o TLS do tonic entra em
     // pânico. `Err` é já haver um instalado por quem embebe o servidor.
@@ -484,7 +479,6 @@ async fn serve_inner(
         engine.clone(),
         authenticator.clone(),
         sentinel_runtime.clone(),
-        a_parar,
         #[cfg(feature = "replication")]
         cluster_tasks.as_ref().map(|c| c.no()),
     )?;
@@ -630,11 +624,24 @@ async fn serve_inner(
     }
     boot.ready(&grpc_local.to_string(), &rest_addr.to_string());
     let _ = heraclitus_platform::notify_ready();
-    grpc_server
+    let parar = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (de_saida, pediram) = (bancos.clone(), parar.clone());
+    let servir = grpc_server
         .add_service(bancos::PorBanco(bancos.clone()))
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await
-        .map_err(|e| HeraclitusError::Config(format!("grpc serve: {e}")))?;
+        .serve_with_incoming_shutdown(incoming, async move {
+            shutdown.await;
+            de_saida.despedir();
+            pediram.notify_one();
+        });
+    tokio::select! {
+        r = servir => r.map_err(|e| HeraclitusError::Config(format!("grpc serve: {e}")))?,
+        // Quem está a receber uma resposta tem tempo para a acabar, mas não todo o que
+        // quiser.
+        _ = async {
+            parar.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        } => tracing::warn!("houve ligações que não acabaram a tempo; o servidor pára na mesma"),
+    }
     #[cfg(feature = "agent")]
     {
         // Sinalizar a paragem ANTES de abortar: as superfícies do agente têm

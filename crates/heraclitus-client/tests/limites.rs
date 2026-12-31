@@ -66,8 +66,15 @@ async fn ritmo_por_credencial_no_grpc_e_no_rest() {
         .parse()
         .unwrap();
     assert!(ms <= 200, "{ms}");
-    // É a mesma conta no REST; a da Bia é outra.
-    let (codigo, texto) = pedir(&s.rest, "ana").await.unwrap();
+    // É a mesma conta no REST; a da Bia é outra. Se a conta fosse nova, os
+    // primeiros dez passavam; assim, só o que se ganhou entretanto.
+    let mut r = pedir(&s.rest, "ana").await.unwrap();
+    for _ in 0..4 {
+        if r.0 != 429 {
+            r = pedir(&s.rest, "ana").await.unwrap();
+        }
+    }
+    let (codigo, texto) = r;
     assert_eq!(codigo, 429, "{texto}");
     assert!(texto.to_lowercase().contains("retry-after: 1"), "{texto}");
     assert!(texto.contains("too_many_requests"));

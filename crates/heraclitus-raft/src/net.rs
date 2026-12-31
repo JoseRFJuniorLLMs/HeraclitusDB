@@ -23,6 +23,7 @@
 use crate::consensus::{
     ConsensusNode, EpisodeStateMachine, HeraclitusRaft, MemRaftLog, NodeId, TypeConfig,
 };
+use crate::entrega::ComEntrega;
 use heraclitus_log::AnyLog;
 use openraft::error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable};
 use openraft::network::RPCOption;
@@ -207,20 +208,20 @@ pub fn serve(listener: TcpListener, grupos: Grupos) -> tokio::task::JoinHandle<(
 #[derive(Clone, Default)]
 pub struct TcpNetworkFactory {
     grupo: Arc<str>,
-    /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
+    /// De quanto em quanto tempo dar sinal de vida durante um envio demorado.
     batimento: std::time::Duration,
 }
 
 impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
-    type Network = TcpConnection;
+    type Network = ComEntrega<TcpConnection>;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> TcpConnection {
-        TcpConnection {
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        let fio = TcpConnection {
             target,
             addr: node.addr.clone(),
             grupo: self.grupo.clone(),
-            batimento: self.batimento,
-        }
+        };
+        ComEntrega::new(fio, self.batimento)
     }
 }
 
@@ -231,7 +232,6 @@ pub struct TcpConnection {
     target: NodeId,
     addr: String,
     grupo: Arc<str>,
-    batimento: std::time::Duration,
 }
 
 impl TcpConnection {
@@ -283,20 +283,6 @@ impl TcpConnection {
 }
 
 impl RaftNetwork<TypeConfig> for TcpConnection {
-    async fn full_snapshot(
-        &mut self,
-        vote: openraft::Vote<NodeId>,
-        snapshot: openraft::storage::Snapshot<TypeConfig>,
-        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
-        option: RPCOption,
-    ) -> Result<
-        openraft::raft::SnapshotResponse<NodeId>,
-        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
-    > {
-        let batimento = self.batimento;
-        crate::fotografia::enviar(self, vote, snapshot, cancel, option, batimento).await
-    }
-
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -481,7 +467,6 @@ mod tests {
             target: 2,
             addr,
             grupo: "".into(),
-            batimento: Duration::from_millis(50),
         };
         let pedido = VoteRequest::new(openraft::Vote::new(1, 1), None);
         let inicio = std::time::Instant::now();

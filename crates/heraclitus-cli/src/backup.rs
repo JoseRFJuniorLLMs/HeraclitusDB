@@ -696,7 +696,9 @@ type Ficheiros = BTreeMap<String, (u64, String)>;
 
 fn copiar(de: &Path, para: &Path, rel: &Path, feitos: &mut Ficheiros) -> Res<()> {
     let mut um = |rel: &Path| -> Res<()> {
-        if rel.file_name().is_some_and(|n| n == FICHEIRO_DE_TRAVA) {
+        // Um `.tmp` ainda está a ser escrito e muda de nome a seguir.
+        let e_tmp = rel.extension().is_some_and(|e| e == "tmp");
+        if e_tmp || rel.file_name().is_some_and(|n| n == FICHEIRO_DE_TRAVA) {
             return Ok(());
         }
         let (origem, alvo) = (de.join(rel), para.join(rel));
@@ -726,7 +728,12 @@ fn percorrer(raiz: &Path, rel: &Path, f: &mut dyn FnMut(&Path) -> Res<()>) -> Re
     for nome in nomes(&aqui)? {
         let rel = rel.join(nome);
         let p = raiz.join(&rel);
-        let tipo = em(&p, p.symlink_metadata())?.file_type();
+        let tipo = match p.symlink_metadata() {
+            Ok(m) => m.file_type(),
+            // Com o banco ligado, um `.tmp` já pode ter o nome definitivo.
+            Err(_) if p.extension().is_some_and(|e| e == "tmp") => continue,
+            Err(e) => return em(&p, Err(e)),
+        };
         if tipo.is_symlink() {
             return Err(format!("{} é uma ligação simbólica", p.display()));
         } else if tipo.is_dir() {

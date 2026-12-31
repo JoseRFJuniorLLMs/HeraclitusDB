@@ -164,7 +164,7 @@ impl LogAnalytics {
 
         let mut cur = 0u64;
         while cur < to {
-            let batch = log.scan_capped(cur, to, 16)?;
+            let batch = log.scan_leve(cur, to, 16)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };

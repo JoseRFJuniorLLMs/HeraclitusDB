@@ -228,6 +228,7 @@ impl rand::RngCore for Sorte {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
+        // Fora de um nó simulado (os testes normais) sorteia o sistema.
         if !mundo::acaso::encher(dest) {
             assert!(!HA_NOS.load(Ordering::SeqCst), "sorteio fora de um nó");
             rand::thread_rng().fill_bytes(dest);

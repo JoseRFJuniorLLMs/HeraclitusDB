@@ -11,6 +11,9 @@ use heraclitus_manifold::ProductMetric;
 use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 
+/// Quantos dos eventos mais recentes a procura por texto percorre.
+const CAUDA_DO_TEXTO: usize = 4096;
+
 pub struct Memtable {
     cap: usize,
     byte_cap: usize,
@@ -160,13 +163,16 @@ impl Memtable {
         hits
     }
 
-    /// Naive term-frequency text scan over the tail (merged with the BM25
-    /// view at query time).
+    /// Naive term-frequency text scan over the newest [`CAUDA_DO_TEXTO`] entries
+    /// (merged with the BM25 view at query time). Tudo o que está aqui já está
+    /// indexado: percorrer a memtable inteira, dezenas de MB por consulta, só
+    /// encontrava outra vez o que o BM25 já dá.
     pub fn text_search(&self, query: &str, k: usize) -> Vec<ScoredHit> {
         let terms: Vec<String> = tokenize(query);
         let entries = self.entries.read().unwrap();
         let mut hits: Vec<ScoredHit> = entries
             .iter()
+            .skip(entries.len().saturating_sub(CAUDA_DO_TEXTO))
             .filter_map(|(lsn, e)| {
                 let text = String::from_utf8_lossy(&e.content).to_lowercase();
                 let tf: usize = terms.iter().map(|t| text.matches(t.as_str()).count()).sum();
@@ -282,6 +288,18 @@ mod tests {
         let text_hits = mt.text_search("river", 1);
         assert_eq!(text_hits[0].id, id);
         assert!(t0.elapsed().as_millis() < 10, "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn o_texto_procura_se_so_na_cauda_recente() {
+        let mt = Memtable::new(CAUDA_DO_TEXTO * 2);
+        for lsn in 0..CAUDA_DO_TEXTO as Lsn + 1 {
+            let texto = if lsn < 2 { "antigo" } else { "recente" };
+            mt.apply(lsn, ep_with_emb(texto, vec![0.1]));
+        }
+        let lsns = |q| -> Vec<Lsn> { mt.text_search(q, 9999).iter().map(|h| h.lsn).collect() };
+        assert_eq!(lsns("antigo"), [1]);
+        assert_eq!(lsns("recente").len(), CAUDA_DO_TEXTO - 1);
     }
 
     #[test]

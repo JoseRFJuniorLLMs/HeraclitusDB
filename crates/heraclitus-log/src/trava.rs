@@ -30,7 +30,14 @@ const INTERVALO: Duration = Duration::from_millis(50);
 /// Posse exclusiva de um directório de log. Largar este valor liberta-o.
 #[derive(Debug)]
 pub struct TravaDoLog {
-    _ficheiro: File,
+    ficheiro: File,
+}
+
+/// Em Windows, fechar o ficheiro liberta a trava só quando o sistema tiver vagar.
+impl Drop for TravaDoLog {
+    fn drop(&mut self) {
+        let _ = self.ficheiro.unlock();
+    }
 }
 
 impl TravaDoLog {
@@ -50,11 +57,7 @@ impl TravaDoLog {
         let limite = Instant::now() + ESPERA_MAXIMA;
         loop {
             match ficheiro.try_lock() {
-                Ok(()) => {
-                    return Ok(Self {
-                        _ficheiro: ficheiro,
-                    })
-                }
+                Ok(()) => return Ok(Self { ficheiro }),
                 Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= limite {
                         return Err(HeraclitusError::StorageEngine(format!(

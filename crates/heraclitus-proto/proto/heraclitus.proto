@@ -32,6 +32,53 @@ service Heraclitus {
   rpc Subscribe (SubscribeRequest) returns (stream EventMessage);
   rpc Snapshot (SnapshotRequest) returns (SnapshotResponse);
   rpc Admin (AdminRequest) returns (AdminResponse);
+  // A file too large for one request, sent in parts of up to 8 MiB. Parts may
+  // arrive in any order and are safe to repeat; an interrupted upload goes on from
+  // what ListParts says is already there.
+  rpc PutPart (PutPartRequest) returns (PutPartResponse);
+  rpc ListParts (ListPartsRequest) returns (ListPartsResponse);
+  // Checks every part against the size and the SHA-256 and appends the record of
+  // the file. Nobody sees the file before this.
+  rpc CompleteFile (CompleteFileRequest) returns (AppendResponse);
+  rpc ReadFile (ReadFileRequest) returns (stream FileChunk);
+}
+
+message PutPartRequest {
+  string upload_id = 1; // chosen by the client, up to 128 bytes; private to it
+  string agent_id = 2;  // the same as in the record of the file
+  uint32 number = 3;    // from 1
+  bytes data = 4;
+}
+message PutPartResponse {
+  uint64 lsn = 1;
+  bool deduplicated = 2;
+}
+message ListPartsRequest { string upload_id = 1; }
+message ListPartsResponse { repeated uint32 numbers = 1; }
+message CompleteFileRequest {
+  string upload_id = 1;
+  // Everything but `content` and `idempotency_key`. Empty kind = "File".
+  AppendRequest record = 2;
+  uint32 parts = 3;
+  uint64 size = 4;
+  string sha256 = 5; // of the whole file, in hexadecimal
+  string name = 6;
+  string media_type = 7;
+}
+message ReadFileRequest {
+  uint64 lsn = 1;    // of the record of the file
+  uint64 offset = 2;
+  uint64 length = 3; // 0 = to the end
+}
+message FileInfo {
+  string name = 1;
+  string media_type = 2;
+  uint64 size = 3;
+  string sha256 = 4;
+}
+message FileChunk {
+  bytes data = 1;
+  FileInfo info = 2; // only in the first message
 }
 
 message AppendRequest {

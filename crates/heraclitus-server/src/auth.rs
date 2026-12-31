@@ -3,8 +3,8 @@ use heraclitus_core::config::{BANCO_PRINCIPAL, TODOS_OS_BANCOS};
 use heraclitus_core::{
     AccessCredential, AccessRole, AccessScope, HeraclitusConfig, HeraclitusError,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
+use tokio::sync::watch;
 use tonic::{Request, Status};
 
 #[derive(Debug, Clone)]
@@ -59,8 +59,8 @@ type Credenciais = Arc<Vec<(Principal, [u8; 32])>>;
 pub struct Authenticator {
     geral: Arc<Geral>,
     banco: Option<Arc<str>>,
-    /// O banco saiu do ar: quem ainda lá estava tem de sair.
-    fechado: AtomicBool,
+    /// `true` quando o banco vai sair do ar: quem ainda lá está tem de sair.
+    fechado: watch::Sender<bool>,
 }
 
 struct Geral {
@@ -150,7 +150,7 @@ impl Authenticator {
         Ok(Self {
             geral: Arc::new(geral),
             banco: None,
-            fechado: AtomicBool::new(false),
+            fechado: watch::Sender::new(false),
         })
     }
 
@@ -159,13 +159,17 @@ impl Authenticator {
         Self {
             geral: self.geral.clone(),
             banco: Some(nome.into()),
-            fechado: AtomicBool::new(false),
+            fechado: watch::Sender::new(false),
         }
     }
 
     /// O banco vai fechar: as subscrições abertas acabam.
     pub fn fechar(&self) {
-        self.fechado.store(true, Ordering::Release);
+        self.fechado.send_replace(true);
+    }
+
+    pub fn a_fechar(&self) -> watch::Receiver<bool> {
+        self.fechado.subscribe()
     }
 
     /// Troca as do ficheiro de credenciais. Uma lista vazia recusa-se: deixava o
@@ -221,9 +225,6 @@ impl Authenticator {
     /// `true` se a credencial com que `p` entrou ainda existe e ainda lhe dá
     /// `papel`. Para as ligações longas, que só se autenticam ao abrir.
     pub fn ainda_vale(&self, p: &Principal, papel: AccessRole) -> bool {
-        if self.fechado.load(Ordering::Acquire) {
-            return false;
-        }
         !self.geral.auth_required
             || self.actuais().iter().any(|(actual, digest)| {
                 Some(*digest) == p.credencial
@@ -274,7 +275,7 @@ impl Authenticator {
         let geral = Self {
             geral: self.geral.clone(),
             banco: None,
-            fechado: AtomicBool::new(false),
+            fechado: watch::Sender::new(false),
         };
         self.banco.is_some() && geral.resolver(segredo).is_some()
     }

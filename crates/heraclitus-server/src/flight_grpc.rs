@@ -160,7 +160,7 @@ impl FlightService for HeraclitusFlight {
                 let mut pending = Vec::new();
                 let mut bytes = 0;
                 while cursor < to && !tx.is_closed() {
-                    let rows = log.scan_capped(cursor, to, 16).map_err(|e| {
+                    let rows = log.scan_leve(cursor, to, 16).map_err(|e| {
                         arrow_flight::error::FlightError::ExternalError(Box::new(e))
                     })?;
                     if rows.is_empty() {

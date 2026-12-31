@@ -151,6 +151,46 @@ fn administra_se_pela_linha_de_comando_e_a_copia_leva_todos_os_bancos() {
     assert!(!s.mandar(&["retention", "list"], true).contains("curto"));
     na_saude("preview");
     assert!(na_saude("run").contains("apagados do disco: 0"));
+
+    // Um ficheiro grande vai e volta, e repetir o comando não o grava outra vez.
+    let grande: Vec<u8> = (0..1_500_000u32).flat_map(u32::to_le_bytes).collect();
+    std::fs::write(p("grande.bin"), &grande).unwrap();
+    let em = |n: &str| p(n).to_str().unwrap().to_owned();
+    let recibo = em("recibo.json");
+    let caminho = em("grande.bin");
+    let mandar = |extra: &[&str]| {
+        let mut args = vec![
+            "file",
+            "--database",
+            "saude",
+            "send",
+            &caminho,
+            "--agent",
+            "ana",
+        ];
+        args.extend(extra);
+        s.mandar(&args, true)
+    };
+    let t = mandar(&["--attr", "doc_id=7", "--receipt-to", &recibo]);
+    let lsn = t.trim().rsplit(' ').next().unwrap().to_string();
+    assert!(mandar(&["--attr", "doc_id=7"]).contains("já estava"));
+    let volta = em("volta.bin");
+    let buscar = ["file", "--database", "saude", "get", &lsn, "--to", &volta];
+    s.mandar(&buscar, true);
+    assert!(std::fs::read(&volta).unwrap() == grande);
+    s.mandar(&buscar, false);
+    assert!(std::fs::read_to_string(&recibo)
+        .unwrap()
+        .contains("heraclitus"));
+    if let Some(d) = std::env::var_os("GUARDAR_RECIBO") {
+        for (de, para) in [
+            ("recibo.json", "recibo.json"),
+            ("grande.bin", "grande.bin"),
+            ("dados/bancos/saude/signing/state.pub", "state.pub"),
+        ] {
+            std::fs::copy(p(de), Path::new(&d).join(para)).unwrap();
+        }
+    }
     s.parar();
 
     // A cópia, com um banco suspenso e tudo.

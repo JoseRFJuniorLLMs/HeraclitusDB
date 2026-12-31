@@ -14,6 +14,7 @@
 //! O planeador de queries usa `lookup` para resolver `WHERE n.<campo> = "v"` sem
 //! varrer a janela (ver heraclitus-query::plan).
 
+use heraclitus_core::partes::{parte, PARTE_ATTR};
 use heraclitus_core::retencao::{descartado, Intervalos};
 use heraclitus_core::{CanonicalKeyCodec, Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_views::View;
@@ -1442,6 +1443,18 @@ impl View for AttrIndex {
         *self.dirty.get_mut() = true;
         // Do que a retenção descartou não há nada a procurar.
         if descartado(event) {
+            self.inner.watermark = self.inner.watermark.max(lsn);
+            self.inner.applied = true;
+            return;
+        }
+        // De uma parte só se procura a que envio pertence e se já lá está.
+        if parte(event) {
+            if let Some(chave) = chave_de_idempotencia(event) {
+                self.inner.upsert_exact(IDEMPOTENCY_KEY_FIELD, chave, lsn);
+            }
+            if let Some(envio) = event.attrs.get(PARTE_ATTR) {
+                self.inner.upsert_exact(PARTE_ATTR, envio, lsn);
+            }
             self.inner.watermark = self.inner.watermark.max(lsn);
             self.inner.applied = true;
             return;

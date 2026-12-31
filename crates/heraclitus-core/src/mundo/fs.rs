@@ -207,13 +207,13 @@ impl From<real::File> for File {
     }
 }
 
-/// Um ficheiro simulado não tem descritor. O -1 faz o sistema recusar a operação, em vez
-/// de ela ir parar ao ficheiro de outro.
+/// Só para quem fala directamente com o sistema. Um ficheiro simulado não tem
+/// descritor, e o que se pedir com este dá erro.
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for File {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
         match &self.0 {
-            DeFicheiro::Real(r) => r.as_raw_fd(),
+            DeFicheiro::Real(f) => f.as_raw_fd(),
             DeFicheiro::Simulado { .. } => -1,
         }
     }
@@ -569,10 +569,10 @@ pub fn remove_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
-type Partes = Vec<String>;
+type NoMesmoDisco = (Disco, Vec<String>, Vec<String>);
 
 /// Um caminho de verdade e um simulado não se misturam.
-fn dois(de: &Path, para: &Path) -> io::Result<Option<(Disco, Partes, Partes)>> {
+fn dois(de: &Path, para: &Path) -> io::Result<Option<NoMesmoDisco>> {
     match (onde(de)?, onde(para)?) {
         (None, None) => Ok(None),
         (Some((d, a)), Some((_, b))) => Ok(Some((d, a, b))),

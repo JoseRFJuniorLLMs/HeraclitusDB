@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use heraclitus_core::partes::parte;
 use heraclitus_core::runtime::{
     DatabaseManifest, DerivedArtifactRef, PhysicalLayout, SegmentDescriptorV2,
 };
@@ -78,7 +79,7 @@ const RAW_GENERATION: u32 = 0;
 /// HRKI nunca pode produzir. [`V6Log::build_pending_hrki`] recusa, por isso,
 /// publicar tal sidecar no manifest.
 const BUILTINS_PODADOS_EM_CLARO: [&str; 2] = ["agent_id", "session_id"];
-type SharedPackedReader = Arc<super::packed::PackedSegmentReader<super::packed::FileSource>>;
+type SharedPackedReader = Arc<super::packed::PackedSegmentReader<super::packed::PathSource>>;
 
 /// Offsets dos registos de cada RAW selado, guardados no seal até ao pack.
 ///
@@ -1443,8 +1444,11 @@ impl V6Log {
         if let Some(reader) = cache.get(path) {
             return Ok(Arc::clone(reader));
         }
-        let reader = Arc::new(open_packed(path, HARD_MAX_BLOCK_BYTES)?);
-        // Metadata and open descriptors have an explicit bound. Generations
+        let reader = Arc::new(super::packed::PackedSegmentReader::open(
+            super::packed::PathSource::new(path)?,
+            HARD_MAX_BLOCK_BYTES,
+        )?);
+        // Metadata has an explicit bound, and no descriptor stays open. Generations
         // are immutable; a read pins its selected generation independently.
         if cache.len() >= 32 {
             cache.clear();
@@ -1579,7 +1583,7 @@ impl V6Log {
         &self,
         from: Lsn,
         to: Lsn,
-        max: usize,
+        max: impl Into<Tecto>,
     ) -> Result<(Vec<(Lsn, Episode)>, ScanCounters), HeraclitusError> {
         self.varrer(from, to, max, |_, _, payload| {
             let mut episode =
@@ -1590,14 +1594,53 @@ impl V6Log {
         })
     }
 
+    /// Como [`Self::scan_capped`], mas pára também depois de ler `bytes`. Dá sempre
+    /// pelo menos um registo, se o houver.
+    pub fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        let tecto = Tecto {
+            registos: max,
+            bytes,
+        };
+        self.varrer_com_contadores(from, to, tecto)
+            .map(|(linhas, _)| linhas)
+    }
+
+    /// Como [`Self::scan_capped`], com as partes de ficheiros sem conteúdo: quem
+    /// percorre o log à procura de outra coisa não tem de as ter em memória.
+    pub fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        self.varrer(from, to, max, |_, _, payload| {
+            let mut e =
+                crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, payload)?
+                    .episode;
+            crate::decrypt_storage_episode_in_place(&mut e, self.keystore.as_deref())?;
+            if parte(&e) {
+                e.content = Vec::new();
+            }
+            Ok(e)
+        })
+        .map(|(linhas, _)| linhas)
+    }
+
     /// Varre `[from, to)` entregando a `ler` o `(lsn, hlc, payload)` persistido.
     fn varrer<T>(
         &self,
         from: Lsn,
         to: Lsn,
-        max: usize,
+        max: impl Into<Tecto>,
         ler: impl Fn(Lsn, u64, &[u8]) -> Result<T, HeraclitusError>,
     ) -> Result<(Vec<(Lsn, T)>, ScanCounters), HeraclitusError> {
+        let max = max.into();
         // Auditoria 2026-09-05, A55: com um instantâneo único, a corrida que
         // sobra é a inversa — o ficheiro da cauda pode ter sido RENOMEADO por
         // um `seal` antes de chegarmos ao I/O. Isso não é erro nem buraco: é o
@@ -1625,9 +1668,18 @@ impl V6Log {
         &self,
         from: Lsn,
         to: Lsn,
-        max: usize,
+        tecto: Tecto,
         ler: &impl Fn(Lsn, u64, &[u8]) -> Result<T, HeraclitusError>,
     ) -> Result<(Vec<(Lsn, T)>, ScanCounters), TentativaFalhou> {
+        let mut max = tecto.registos;
+        // Passado o tecto de bytes, os registos que já lá estão são os que cabem.
+        let mut bytes = 0usize;
+        let mut contar = |max: &mut usize, lidos: usize, n: usize| {
+            bytes = bytes.saturating_add(n);
+            if bytes >= tecto.bytes {
+                *max = lidos;
+            }
+        };
         if max == 0 {
             return Ok((Vec::new(), ScanCounters::default()));
         }
@@ -1692,6 +1744,7 @@ impl V6Log {
                             return Ok(ControloVarredura::Continuar);
                         }
                         out.push((lsn, ler(lsn, hlc, payload)?));
+                        contar(&mut max, out.len(), payload.len());
                         Ok(if out.len() >= max {
                             ControloVarredura::Parar
                         } else {
@@ -1717,6 +1770,7 @@ impl V6Log {
                     let rows = reader.scan_lsn_range(seg_from, seg_to - 1, &mut counters)?;
                     for (lsn, hlc, payload) in rows {
                         out.push((lsn, ler(lsn, hlc, &payload)?));
+                        contar(&mut max, out.len(), payload.len());
                         if out.len() >= max {
                             break;
                         }
@@ -1754,6 +1808,7 @@ impl V6Log {
                                 return Ok(ControloVarredura::Continuar);
                             }
                             out.push((lsn, ler(lsn, hlc, payload)?));
+                            contar(&mut max, out.len(), payload.len());
                             Ok(if out.len() >= max {
                                 ControloVarredura::Parar
                             } else {
@@ -3058,13 +3113,16 @@ impl V6Log {
             }
             let mut episode =
                 crate::decode_episode_payload(crate::format::FORMAT_VERSION, payload)?;
-            crate::decrypt_storage_episode_in_place(&mut episode, self.keystore.as_deref())?;
             let matches = match field {
                 "agent_id" => episode.agent_id == value,
                 "session_id" => episode.session_id == value,
                 _ => false,
             };
             if matches {
+                crate::decrypt_storage_episode_in_place(&mut episode, self.keystore.as_deref())?;
+                if parte(&episode) {
+                    episode.content = Vec::new();
+                }
                 out.push((lsn, episode));
             }
         }
@@ -3185,7 +3243,18 @@ impl V6Log {
             .zip(episodios)
             .map(|(lsn, episode)| {
                 let episode = Arc::new(episode);
-                let _ = self.tail_tx.send((lsn, Arc::clone(&episode)));
+                // Quem segue a cauda não precisa do conteúdo das partes, e o canal
+                // guardava-o em memória até o mais lento o ler.
+                let aviso = if parte(&episode) {
+                    let e = Episode {
+                        content: Vec::new(),
+                        ..(*episode).clone()
+                    };
+                    Arc::new(e)
+                } else {
+                    Arc::clone(&episode)
+                };
+                let _ = self.tail_tx.send((lsn, aviso));
                 (lsn, episode)
             })
             .collect())
@@ -3543,6 +3612,22 @@ fn exigir_janela_completa(
             pista.map(|p| format!(" ({p})")).unwrap_or_default()
         ),
     })
+}
+
+/// Quanto uma varredura pode devolver de uma vez.
+#[derive(Debug, Clone, Copy)]
+struct Tecto {
+    registos: usize,
+    bytes: usize,
+}
+
+impl From<usize> for Tecto {
+    fn from(registos: usize) -> Self {
+        Self {
+            registos,
+            bytes: usize::MAX,
+        }
+    }
 }
 
 /// Porque e que uma tentativa de leitura nao produziu o registo.
@@ -5102,6 +5187,9 @@ mod tests {
             (0..5).collect::<Vec<Lsn>>(),
             "a janela só toca segmentos selados: o rolo não lhe pode mexer"
         );
+        // O gancho que sobrou segura o log. Largado só com o fio, em Windows, o
+        // log pararia os seus fios dentro da saída deste, e o processo prendia.
+        GANCHO_POS_INSTANTANEO.with(|celula| celula.borrow_mut().take());
     }
 
     #[test]
