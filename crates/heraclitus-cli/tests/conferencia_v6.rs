@@ -55,6 +55,8 @@ fn fotografia(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if c.is_dir() {
                 out.insert(c.clone(), Vec::new());
                 fila.push(c);
+            } else if c.file_name().is_some_and(|n| n == ".heraclitus.lock") {
+                // Em Windows, enquanto a base está aberta, nem se consegue ler.
             } else {
                 out.insert(c.clone(), std::fs::read(&c).unwrap());
             }

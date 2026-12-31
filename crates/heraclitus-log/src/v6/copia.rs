@@ -13,6 +13,7 @@ use super::error::{corrupt, V6Result};
 use super::header::{FileHeaderV6, FILE_HEADER_LEN};
 use super::manifest::ManifestStore;
 use super::raw::{is_crash_stub, percorrer_raw_segmento, ControloVarredura};
+use heraclitus_core::ficheiros::insistir;
 use heraclitus_core::runtime::SegmentDescriptorV2;
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -150,7 +151,7 @@ fn uma_volta(
     let store = ManifestStore::open_read_only(raiz.join("manifests"))?;
     let mut ficheiros = BTreeSet::new();
     let (mut proximo_id, mut head) = (0, 0);
-    match std::fs::read_to_string(store.current_path()) {
+    match insistir(|| std::fs::read_to_string(store.current_path())) {
         Ok(current) => {
             let nome = current.lines().next().unwrap_or_default().trim();
             let carregado = store.load()?;
@@ -242,7 +243,7 @@ fn limpar(destino: &Path, ficheiros: &BTreeSet<String>) -> V6Result<()> {
 
 /// Copia e sincroniza. `false` se a origem já não existe.
 fn passar(de: &Path, para: &Path) -> V6Result<bool> {
-    let mut origem = match File::open(de) {
+    let mut origem = match insistir(|| File::open(de)) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
