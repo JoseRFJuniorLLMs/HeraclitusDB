@@ -9,10 +9,10 @@
 //! O estado confiado só avança com prova. Depois de um alarme fica onde estava, e
 //! a resposta que o causou fica guardada ao lado, assinada pelo servidor.
 
-pub mod aviso;
+pub use heraclitus_http::aviso;
 
 use heraclitus_client::{tonic, Client};
-use heraclitus_proof::{avancar, ChavePublica, Confiado, Erro, Estado};
+use heraclitus_proof::{avancar, ChavePublica, Confiado, Erro, Estado, Testemunhas};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -62,6 +62,13 @@ pub struct Caderno {
     caminho: PathBuf,
     chave: ChavePublica,
     confiado: Option<Confiado>,
+    testemunhas: Option<Vigiadas>,
+}
+
+/// As testemunhas que se exigem, e há quanto tempo podem ter visto o estado.
+struct Vigiadas {
+    quem: Testemunhas,
+    max_idade: u64,
 }
 
 impl Caderno {
@@ -81,7 +88,14 @@ impl Caderno {
             caminho: caminho.into(),
             chave,
             confiado,
+            testemunhas: None,
         })
+    }
+
+    /// Passa a aceitar só estados que estas testemunhas tenham visto há menos de
+    /// `max_idade` segundos.
+    pub fn exigir(&mut self, quem: Testemunhas, max_idade: u64) {
+        self.testemunhas = Some(Vigiadas { quem, max_idade });
     }
 
     fn ler(s: &str, chave: &ChavePublica) -> Result<Confiado, String> {
@@ -118,7 +132,7 @@ impl Caderno {
             state: novo.nota.clone(),
             checked_at: agora(),
         };
-        trocar_ficheiro(&self.caminho, &serde_json::to_vec_pretty(&d)?)?;
+        heraclitus_core::ficheiros::trocar(&self.caminho, &serde_json::to_vec_pretty(&d)?)?;
         self.confiado = Some(novo);
         Ok(())
     }
@@ -134,7 +148,7 @@ impl Caderno {
             "trusted_key": self.confiado.as_ref().map(|c| c.chave.texto()),
             "server_answer": resposta,
         });
-        trocar_ficheiro(&destino, corpo.to_string().as_bytes())
+        heraclitus_core::ficheiros::trocar(&destino, corpo.to_string().as_bytes())
             .map_err(|e| tracing::error!(error = %e, "a prova do alarme não ficou guardada"))
             .ok()
             .map(|()| destino)
@@ -143,18 +157,45 @@ impl Caderno {
     /// Uma volta completa.
     pub async fn volta(&mut self, cliente: &mut Client) -> Volta {
         let de = self.tamanho();
-        let resposta = match cliente.signed_state(de).await {
-            Ok(r) => r,
-            Err(e) => return Volta::SemResposta(recusa(&e)),
+        let resposta = match &self.testemunhas {
+            Some(_) => cliente.witnessed_state(de).await,
+            None => cliente.signed_state(de).await,
         };
-        self.receber(&resposta)
+        match resposta {
+            Ok(r) => self.receber(&r),
+            Err(e) => Volta::SemResposta(recusa(&e)),
+        }
+    }
+
+    /// Confere as testemunhas de um estado. `Some` é estarem lá, mas há demasiado
+    /// tempo.
+    fn testemunhado(&self, novo: &Confiado) -> Result<Option<String>, Erro> {
+        let Some(v) = &self.testemunhas else {
+            return Ok(None);
+        };
+        let mut horas: Vec<u64> = v
+            .quem
+            .conferir(&novo.nota)?
+            .into_iter()
+            .map(|t| t.hora)
+            .collect();
+        horas.sort_unstable_by(|a, b| b.cmp(a));
+        // A hora a que já tinham assinado as que bastam.
+        let ha = agora().saturating_sub(horas[v.quem.minimo() - 1]);
+        Ok((ha > v.max_idade).then(|| {
+            format!("o último estado com testemunhas que o servidor mostra tem {ha} segundos")
+        }))
     }
 
     /// O que fazer com uma resposta do servidor.
     pub fn receber(&mut self, resposta: &str) -> Volta {
         let de = self.tamanho();
-        match avancar(&self.chave, self.confiado.as_ref(), resposta) {
-            Ok(novo) => {
+        let novo = avancar(&self.chave, self.confiado.as_ref(), resposta);
+        match novo.and_then(|n| Ok((self.testemunhado(&n)?, n))) {
+            // Continua o que se conhece, mas já não é de agora: pode haver outro mais
+            // novo que não nos mostram.
+            Ok((Some(m), _)) => Volta::SemResposta(m),
+            Ok((None, novo)) => {
                 let para = novo.estado.tamanho;
                 let primeira = self.confiado.is_none();
                 if let Err(e) = self.guardar(novo) {
@@ -217,26 +258,4 @@ pub async fn comparar(
             prova: None,
         }),
     })
-}
-
-fn trocar_ficheiro(destino: &Path, corpo: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut nome = destino.file_name().unwrap_or_default().to_os_string();
-    nome.push(".tmp");
-    let tmp = destino.with_file_name(nome);
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(corpo)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, destino)?;
-    #[cfg(unix)]
-    if let Some(d) = destino.parent() {
-        let d = if d.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            d
-        };
-        std::fs::File::open(d)?.sync_all()?;
-    }
-    Ok(())
 }

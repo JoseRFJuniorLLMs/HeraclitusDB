@@ -361,7 +361,7 @@ impl Engine {
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;
-        self.pacote(lsns, &estado, &*notario.assinar(&estado)?)
+        self.pacote(lsns, &estado, &notario.assinar(&estado)?)
     }
 
     /// O pacote com estes registos, provados contra `estado`, que é o de `nota`.
@@ -408,7 +408,7 @@ impl Engine {
         let log = self.log.so_v6()?;
         log.flush()?;
         let estado = log.estado_duravel()?;
-        self.continuacao(conhecido, &estado, &*notario.assinar(&estado)?)
+        self.continuacao(conhecido, &estado, &notario.assinar(&estado)?)
     }
 
     pub(super) fn continuacao(

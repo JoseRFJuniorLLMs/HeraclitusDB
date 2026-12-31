@@ -3347,15 +3347,14 @@ dependencies = [
  "heraclitus-cli",
  "heraclitus-client",
  "heraclitus-core",
+ "heraclitus-http",
  "heraclitus-log",
  "heraclitus-proof",
  "heraclitus-server",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
@@ -3530,6 +3529,19 @@ dependencies = [
  "heraclitus-manifold",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "heraclitus-http"
+version = "4.0.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls-native-certs",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -3924,6 +3936,32 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "heraclitus-witness"
+version = "4.0.0"
+dependencies = [
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-auditor",
+ "heraclitus-cli",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-crypto",
+ "heraclitus-http",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

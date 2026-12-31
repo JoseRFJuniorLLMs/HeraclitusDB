@@ -205,7 +205,7 @@ async fn a_vigiar_avisa_pelo_webhook_e_sai() {
         t.write_all(resposta.as_bytes()).await.unwrap();
     }
     assert!(pedido.starts_with("POST /aviso HTTP/1.1\r\n"), "{pedido}");
-    assert!(pedido.contains("Authorization: Bearer segredo-do-webhook\r\n"));
+    assert!(pedido.contains("authorization: Bearer segredo-do-webhook\r\n"));
     let corpo = pedido.split_once("\r\n\r\n").unwrap().1;
     let v: serde_json::Value = serde_json::from_str(corpo).unwrap();
     assert_eq!(

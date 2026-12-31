@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use heraclitus_auditor::aviso::Destino;
 use heraclitus_auditor::{agora, comparar, Caderno, Volta};
 use heraclitus_client::Client;
-use heraclitus_proof::ChavePublica;
+use heraclitus_proof::{nota::ler_testemunhas, ChavePublica, Testemunhas};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ enum Cmd {
     Watch {
         #[command(flatten)]
         ligacao: Ligacao,
+        #[command(flatten)]
+        exigidas: Exigidas,
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
@@ -49,6 +51,8 @@ enum Cmd {
     Check {
         #[command(flatten)]
         ligacao: Ligacao,
+        #[command(flatten)]
+        exigidas: Exigidas,
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
@@ -62,6 +66,34 @@ enum Cmd {
         /// O estado assinado que a outra pessoa tem.
         note: PathBuf,
     },
+}
+
+#[derive(Args)]
+struct Exigidas {
+    /// Só aceita estados que estas testemunhas tenham assinado: um ficheiro com uma
+    /// chave por linha, das que elas entregaram.
+    #[arg(long)]
+    witnesses: Option<PathBuf>,
+    /// Quantas delas bastam. Sem isto, todas.
+    #[arg(long, requires = "witnesses")]
+    need: Option<usize>,
+    /// Segundos que pode ter o último estado com testemunhas.
+    #[arg(long, default_value_t = 600)]
+    max_age: u64,
+}
+
+impl Exigidas {
+    fn aplicar(&self, caderno: &mut Caderno) -> Result<(), String> {
+        let Some(f) = &self.witnesses else {
+            return Ok(());
+        };
+        let no_ficheiro = |e| format!("{}: {e}", f.display());
+        let lista = ler_testemunhas(&ler(f)?).map_err(no_ficheiro)?;
+        let chaves = lista.into_iter().map(|(_, k)| k).collect();
+        let quem = Testemunhas::novas(chaves, self.need).map_err(no_ficheiro)?;
+        caderno.exigir(quem, self.max_age);
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -167,8 +199,13 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             };
             Ok(dizer(&v))
         }
-        Cmd::Check { ligacao, state } => {
+        Cmd::Check {
+            ligacao,
+            exigidas,
+            state,
+        } => {
             let mut caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            exigidas.aplicar(&mut caderno)?;
             let v = match ligacao.ligar().await {
                 Ok(mut c) => caderno.volta(&mut c).await,
                 Err(e) => Volta::SemResposta(e),
@@ -177,6 +214,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Watch {
             ligacao,
+            exigidas,
             state,
             interval,
             silence,
@@ -187,7 +225,8 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             let destino = webhook
                 .map(|u| Destino::ler(u.trim(), token.map(|t| t.trim().to_string())))
                 .transpose()?;
-            let caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            let mut caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            exigidas.aplicar(&mut caderno)?;
             let ronda = vigiar(
                 ligacao,
                 caderno,
