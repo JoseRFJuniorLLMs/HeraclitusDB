@@ -75,7 +75,8 @@ impl ChaveDeEstado {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let chave = Self::de_pkcs8(&pkcs8, nome, trocas)?;
+        let mut chave = Self::de_pkcs8(&pkcs8, nome, Vec::new())?;
+        chave.trocas = que_levam_a(&chave.publica(), trocas);
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
         if std::fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
@@ -115,7 +116,7 @@ impl ChaveDeEstado {
         let mut trocas = antiga.trocas.clone();
         trocas.push(nota);
         // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais
-        // na lista, que ninguém segue, e nunca uma chave nova sem explicação.
+        // na lista, que se ignora ao abrir, e nunca uma chave nova sem explicação.
         let destino = dir.join(FICHEIRO_TROCAS);
         let lista = dir.join("rotations.json.tmp");
         // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
@@ -181,6 +182,25 @@ impl ChaveDeEstado {
         );
         format!("{texto}\n{}", self.linha(&texto))
     }
+}
+
+/// As trocas que acabam na chave `publica`. Uma que ficou a meio, com a nota
+/// escrita e a chave por trocar, levaria os auditores para uma chave que ninguém
+/// tem.
+fn que_levam_a(publica: &str, trocas: Vec<String>) -> Vec<String> {
+    let mut alvo = publica.to_string();
+    let mut v: Vec<String> = Vec::new();
+    for t in trocas.into_iter().rev() {
+        let mut l = t.lines().skip(1);
+        if let (Some(antiga), Some(nova)) = (l.next(), l.next()) {
+            if nova == alvo {
+                alvo = antiga.into();
+                v.push(t);
+            }
+        }
+    }
+    v.reverse();
+    v
 }
 
 /// Cria um par em `caminho`, só legível por quem corre o servidor.
@@ -281,5 +301,24 @@ mod tests {
         assert_eq!(k.publica(), c);
         assert_eq!(k.trocas().len(), 2);
         assert!(k.trocas()[1].contains(&b) && k.trocas()[1].contains(&c));
+    }
+
+    #[test]
+    fn uma_troca_a_meio_nao_engana_os_auditores() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |f: &str| d.path().join(f);
+        ChaveDeEstado::trocar(d.path(), "n", "2026-01-01T00:00:00Z").unwrap();
+        let antes = std::fs::read(p(FICHEIRO_CHAVE)).unwrap();
+        ChaveDeEstado::trocar(d.path(), "n", "2026-01-02T00:00:00Z").unwrap();
+        // O corte: a nota já está na lista e a chave ainda é a anterior.
+        std::fs::write(p(FICHEIRO_CHAVE), antes).unwrap();
+        let k = ChaveDeEstado::abrir_ou_criar(d.path(), "n").unwrap();
+        assert_eq!(k.trocas().len(), 1);
+        assert!(k.trocas()[0].lines().nth(2) == Some(&k.publica()));
+        // E a troca seguinte parte da chave que ficou.
+        let (de, para) = ChaveDeEstado::trocar(d.path(), "n", "2026-01-03T00:00:00Z").unwrap();
+        assert_eq!(de, k.publica());
+        let k = ChaveDeEstado::abrir_ou_criar(d.path(), "n").unwrap();
+        assert_eq!((k.trocas().len(), k.publica()), (2, para));
     }
 }
