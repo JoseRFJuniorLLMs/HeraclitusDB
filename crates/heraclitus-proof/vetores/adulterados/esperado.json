@@ -215,5 +215,25 @@
   "testemunhas": "testemunhas.txt",
   "saida": 1,
   "diz": "não está assinado pela chave"
+ },
+ {
+  "ficheiro": "adulterados/assinado-sem-a-declaracao.json",
+  "chave": "chave-assinado.txt",
+  "registadores": "registadores.txt",
+  "saida": 1,
+  "diz": "falta no pacote"
+ },
+ {
+  "ficheiro": "adulterados/assinado-sem-a-inscricao.json",
+  "chave": "chave-assinado.txt",
+  "saida": 1,
+  "diz": "falta no pacote"
+ },
+ {
+  "ficheiro": "assinado.json",
+  "chave": "chave-assinado.txt",
+  "registadores": "chave-assinado.txt",
+  "saida": 1,
+  "diz": "ninguém em quem confie"
  }
 ]

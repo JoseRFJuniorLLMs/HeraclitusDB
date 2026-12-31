@@ -69,7 +69,7 @@ impl ChavePublica {
         [h[0], h[1], h[2], h[3]]
     }
 
-    fn id_hex(&self) -> String {
+    pub fn id_hex(&self) -> String {
         crate::hex(&self.id())
     }
 
@@ -111,10 +111,22 @@ fn assinatura_de(linhas: &str, chave: &ChavePublica) -> Result<Option<Vec<u8>>, 
     Ok(None)
 }
 
-fn conferir_ed25519(chave: &ChavePublica, texto: &[u8], assinatura: &[u8]) -> Result<bool, Erro> {
+pub(crate) fn conferir_ed25519(
+    chave: &ChavePublica,
+    texto: &[u8],
+    assinatura: &[u8],
+) -> Result<bool, Erro> {
     let s = Signature::from_slice(assinatura)
         .map_err(|_| Erro::Formato("assinatura com tamanho errado".into()))?;
     Ok(chave.chave.verify_strict(texto, &s).is_ok())
+}
+
+/// Se uma destas linhas é a assinatura de `chave` sobre `texto`.
+pub(crate) fn assinou(chave: &ChavePublica, texto: &str, linhas: &str) -> Result<bool, Erro> {
+    match assinatura_de(linhas, chave)? {
+        Some(a) => conferir_ed25519(chave, texto.as_bytes(), &a),
+        None => Ok(false),
+    }
 }
 
 /// Confere a assinatura de `nota` por `chave` e devolve o texto assinado.

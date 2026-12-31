@@ -1,10 +1,12 @@
 //! `heraclitus-verify`: confere um pacote de evidência sem a base e sem rede.
 
+use heraclitus_proof::autoria::{Acto, Declaracao};
 use heraclitus_proof::nota::ler_testemunhas;
 use heraclitus_proof::prova::Evidencia;
 use heraclitus_proof::registo::{data_do_hlc, data_ms, ulid, Registo};
 use heraclitus_proof::{
-    avancar, conferir, ChavePublica, Conteudo, Erro, Estado, Testemunhas, Testemunho,
+    avancar, conferir, conferir_autoria, Autoria, ChavePublica, Conteudo, Erro, Estado,
+    Testemunhas, Testemunho,
 };
 use std::process::ExitCode;
 
@@ -24,6 +26,12 @@ OPÇÕES
                   Exige que esta testemunha tenha assinado o estado. Pode repetir-se,
                   ou ser @ficheiro com uma por linha.
   --need <n>      Quantas das testemunhas bastam. Sem isto, todas.
+  --registrar <chave>
+                  A chave de quem inscreve autores: confirma de quem é a chave que
+                  assinou cada registo. Pode repetir-se, ou ser @ficheiro com uma por
+                  linha.
+  --author-database <nome>
+                  O nome da base que os autores assinam, se não for o da chave dela.
   --json          Resultado em JSON.
 
 CÓDIGO DE SAÍDA
@@ -55,6 +63,7 @@ fn correr() -> Result<String, Erro> {
     let uso = || Erro::Formato(format!("argumentos inválidos\n\n{USO}"));
     let (mut livres, mut chave, mut json) = (Vec::new(), None, false);
     let (mut testemunhas, mut minimo) = (Vec::new(), None);
+    let (mut registadores, mut base_dos_autores) = (Vec::new(), None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -75,6 +84,25 @@ fn correr() -> Result<String, Erro> {
                 let n = args.next().and_then(|n| n.parse().ok());
                 minimo = Some(n.ok_or_else(uso)?);
             }
+            "--registrar" => {
+                let a = args.next().ok_or_else(uso)?;
+                let texto = match a.strip_prefix('@') {
+                    Some(f) => ler(f)?,
+                    None => a,
+                };
+                let antes = registadores.len();
+                for l in texto.lines().map(str::trim) {
+                    if !l.is_empty() && !l.starts_with('#') {
+                        registadores.push(ChavePublica::ler(l)?);
+                    }
+                }
+                if registadores.len() == antes {
+                    return Err(Erro::Formato(
+                        "a lista de quem inscreve autores está vazia".into(),
+                    ));
+                }
+            }
+            "--author-database" => base_dos_autores = Some(args.next().ok_or_else(uso)?),
             "--json" => json = true,
             "-h" | "--help" => return Ok(USO.into()),
             "-V" | "--version" => {
@@ -140,10 +168,13 @@ fn correr() -> Result<String, Erro> {
                 .map_err(|e| Erro::Formato(e.to_string()))?
                 .state;
             let viram = quem_viu(&nota)?;
+            let base = base_dos_autores.as_deref().unwrap_or(&estado.origem);
+            let autores = conferir_autoria(&registos, base, &registadores)?;
             if json {
                 let r: Vec<_> = registos
                     .iter()
-                    .map(|c| {
+                    .zip(&autores)
+                    .map(|(c, autor)| {
                         serde_json::json!({
                             "lsn": c.registo.lsn,
                             "event_id": ulid(&c.registo.id),
@@ -154,6 +185,7 @@ fn correr() -> Result<String, Erro> {
                                 Conteudo::Fechado => "sealed",
                             },
                             "record": c.legivel().map(em_json),
+                            "author": autor.as_ref().map(em_json_autor),
                         })
                     })
                     .collect();
@@ -172,7 +204,7 @@ fn correr() -> Result<String, Erro> {
                 estado.origem, estado.hora, estado.tamanho
             );
             s.push_str(&em_texto_testemunhos(&viram));
-            for c in &registos {
+            for (c, autor) in registos.iter().zip(&autores) {
                 s.push_str(&format!(
                     "\nRegisto {} ({})\n  gravado em   {}\n",
                     c.registo.lsn,
@@ -180,7 +212,13 @@ fn correr() -> Result<String, Erro> {
                     data_do_hlc(c.registo.hlc),
                 ));
                 match c.legivel() {
-                    Some(r) => mostrar(&mut s, r),
+                    Some(r) => match Declaracao::de(c.registo.lsn, r)? {
+                        Some(d) => mostrar_declaracao(&mut s, &d),
+                        None => {
+                            mostrar(&mut s, r);
+                            mostrar_autor(&mut s, autor.as_ref(), !registadores.is_empty());
+                        }
+                    },
                     None => {
                         s.push_str("  conteúdo     cifrado; prova-se que existe, não o que diz\n")
                     }
@@ -251,6 +289,55 @@ fn mostrar(s: &mut String, r: &Registo) {
     for (k, v) in publicos(r) {
         linha(k, v);
     }
+}
+
+fn mostrar_autor(s: &mut String, autor: Option<&Autoria>, exigido: bool) {
+    let Some(a) = autor else {
+        if exigido {
+            s.push_str("  assinado por ninguém\n");
+        }
+        return;
+    };
+    let id = a.chave.id_hex();
+    s.push_str(&format!(
+        "  assinado por {} em {}, com a chave {id}\n",
+        limpo(&a.autor),
+        data_ms(a.assinado_em)
+    ));
+    s.push_str(&match &a.inscrita_por {
+        Some(q) => format!("               a chave foi inscrita por {q}\n"),
+        None => "               ninguém confirmou de quem é a chave; use --registrar\n".into(),
+    });
+    if let Some(d) = a.duvidosa_desde {
+        s.push_str(&format!(
+            "  DUVIDOSO     a chave foi cancelada depois, por desconfiança desde {}\n",
+            data_ms(d)
+        ));
+    }
+}
+
+fn em_json_autor(a: &Autoria) -> serde_json::Value {
+    serde_json::json!({
+        "name": a.autor,
+        "key": a.chave.texto(),
+        "signed_at": data_ms(a.assinado_em),
+        "enrolled_by": a.inscrita_por,
+        "doubtful_since": a.duvidosa_desde.map(data_ms),
+    })
+}
+
+fn mostrar_declaracao(s: &mut String, d: &Declaracao) {
+    let id = d.chave.id_hex();
+    let que = match &d.acto {
+        Acto::Inscrever => format!("passa a ter a chave {id}"),
+        Acto::Trocar { antiga } => format!("troca a chave {} pela {id}", antiga.id_hex()),
+        Acto::Cancelar { desde: None } => format!("deixa de ter a chave {id}"),
+        Acto::Cancelar { desde: Some(d) } => {
+            let desde = data_ms(*d);
+            format!("deixa de ter a chave {id}, por desconfiança desde {desde}")
+        }
+    };
+    s.push_str(&format!("  autor        {} {que}\n", limpo(d.autor())));
 }
 
 fn publicos(r: &Registo) -> impl Iterator<Item = (&String, &String)> {

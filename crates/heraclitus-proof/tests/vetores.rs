@@ -59,6 +59,33 @@ fn as_provas_boas_passam() {
 }
 
 #[test]
+fn quem_assinou_o_registo() {
+    let verify = |f, mais: &[&str]| verify_com("chave-assinado.txt", None, f, mais);
+    let registo = ["--registrar", "@registadores.txt"];
+    for (ficheiro, duvidoso) in [("assinado.json", false), ("assinado-duvidoso.json", true)] {
+        let (codigo, t) = verify(ficheiro, &registo);
+        assert_eq!(codigo, 0, "{t}");
+        assert!(t.contains("assinado por maria.silva em 2026"), "{t}");
+        assert!(t.contains("inscrita por orgao.exemplo/registro"), "{t}");
+        assert_eq!(t.contains("DUVIDOSO"), duvidoso, "{t}");
+        // Sem dizer em quem se confia, confere-se a assinatura e avisa-se.
+        let (codigo, t) = verify(ficheiro, &[]);
+        assert_eq!(codigo, 0, "{t}");
+        assert!(t.contains("ninguém confirmou de quem é a chave"), "{t}");
+        let (codigo, t) = verify(ficheiro, &["--author-database", "outra/base"]);
+        assert_eq!(codigo, 1, "{t}");
+        assert!(t.contains("é para a base"), "{t}");
+    }
+    let (_, t) = verify("assinado.json", &["--json", registo[0], registo[1]]);
+    let j: serde_json::Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(j["records"][0]["author"]["name"], "maria.silva");
+    assert_eq!(
+        j["records"][0]["author"]["enrolled_by"],
+        "orgao.exemplo/registro"
+    );
+}
+
+#[test]
 fn as_testemunhas_exigidas_tem_de_la_estar() {
     let verify =
         |mais: &[&str]| verify_com("chave-testemunhado.txt", None, "testemunhado.json", mais);
@@ -132,15 +159,19 @@ fn nenhuma_prova_estragada_passa() {
         chave: String,
         estado_antigo: Option<String>,
         testemunhas: Option<String>,
+        registadores: Option<String>,
         saida: i32,
         diz: String,
     }
     let lista = std::fs::read_to_string(pasta().join("adulterados/esperado.json")).unwrap();
     let casos: Vec<Caso> = serde_json::from_str(&lista).unwrap();
-    assert!(casos.len() >= 34);
+    assert!(casos.len() >= 37);
     for c in casos {
         let exigidas = c.testemunhas.map(|t| format!("@{t}"));
-        let mais: Vec<&str> = exigidas.iter().flat_map(|t| ["--witness", t]).collect();
+        let registadores = c.registadores.map(|t| format!("@{t}"));
+        let mais: Vec<&str> = (exigidas.iter().flat_map(|t| ["--witness", t]))
+            .chain(registadores.iter().flat_map(|t| ["--registrar", t]))
+            .collect();
         let (codigo, texto) = verify_com(&c.chave, c.estado_antigo.as_deref(), &c.ficheiro, &mais);
         assert_eq!(codigo, c.saida, "{}: {texto}", c.ficheiro);
         assert!(texto.contains(&c.diz), "{}: {texto}", c.ficheiro);
