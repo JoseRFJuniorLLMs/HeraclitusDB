@@ -290,8 +290,19 @@ impl Client {
 
     /// Um pacote de evidência com estes registos, para o `heraclitus-verify`.
     pub async fn prove(&mut self, lsns: &[u64]) -> Result<String, tonic::Status> {
+        self.provar(lsns, false).await
+    }
+
+    /// Como [`Client::prove`], contra o último estado que as testemunhas assinaram.
+    /// `Unavailable` enquanto elas não virem um destes registos.
+    pub async fn prove_witnessed(&mut self, lsns: &[u64]) -> Result<String, tonic::Status> {
+        self.provar(lsns, true).await
+    }
+
+    async fn provar(&mut self, lsns: &[u64], witnessed: bool) -> Result<String, tonic::Status> {
         let request = self.req(pb::ProveRequest {
             lsns: lsns.to_vec(),
+            witnessed,
         });
         Ok(self.inner.prove(request).await?.into_inner().json)
     }
@@ -299,8 +310,38 @@ impl Client {
     /// O estado assinado de agora, com a prova de que continua o que tinha
     /// `known_size` registos (0 = nenhum).
     pub async fn signed_state(&mut self, known_size: u64) -> Result<String, tonic::Status> {
-        let request = self.req(pb::SignedStateRequest { known_size });
+        self.estado(known_size, false).await
+    }
+
+    /// Como [`Client::signed_state`], do último estado que as testemunhas assinaram.
+    pub async fn witnessed_state(&mut self, known_size: u64) -> Result<String, tonic::Status> {
+        self.estado(known_size, true).await
+    }
+
+    async fn estado(&mut self, known_size: u64, witnessed: bool) -> Result<String, tonic::Status> {
+        let request = self.req(pb::SignedStateRequest {
+            known_size,
+            witnessed,
+        });
         Ok(self.inner.signed_state(request).await?.into_inner().json)
+    }
+
+    /// A prova de que o log com `to_size` registos continua o que tinha `from_size`.
+    pub async fn consistency(
+        &mut self,
+        from_size: u64,
+        to_size: u64,
+    ) -> Result<Vec<Vec<u8>>, tonic::Status> {
+        let request = self.req(pb::ConsistencyRequest { from_size, to_size });
+        Ok(self.inner.consistency(request).await?.into_inner().proof)
+    }
+
+    /// Entrega ao servidor um estado dele, já com as assinaturas das testemunhas.
+    /// Pede uma credencial de Auditor.
+    pub async fn submit_witnessed_state(&mut self, note: &str) -> Result<u64, tonic::Status> {
+        let request = self.req(pb::WitnessedState { note: note.into() });
+        let r = self.inner.submit_witnessed_state(request).await?;
+        Ok(r.into_inner().size)
     }
 
     /// Execute a GQL statement (supports EXPLAIN / AS OF / RECALL / NEAREST).

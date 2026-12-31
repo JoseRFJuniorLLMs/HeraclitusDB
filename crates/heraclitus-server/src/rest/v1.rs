@@ -160,20 +160,23 @@ async fn consultar(
 #[serde(deny_unknown_fields)]
 struct Prova {
     lsns: Vec<u64>,
+    #[serde(default)]
+    witnessed: bool,
 }
 
-/// `POST /v1/prove` com `{"lsns": [1, 2]}`: o pacote de evidência.
+/// `POST /v1/prove` com `{"lsns": [1, 2]}`: o pacote de evidência. Com
+/// `"witnessed": true`, contra o último estado que as testemunhas assinaram.
 async fn provar(
     State(engine): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
     corpo: Result<Json<Prova>, JsonRejection>,
 ) -> Response {
-    let Json(Prova { lsns }) = match corpo {
+    let Json(Prova { lsns, witnessed }) = match corpo {
         Ok(c) => c,
         Err(e) => return mau(e.body_text()),
     };
     match Grpc::new(engine)
-        .prove(pedido(principal, pb::ProveRequest { lsns }))
+        .prove(pedido(principal, pb::ProveRequest { lsns, witnessed }))
         .await
     {
         Ok(r) => json_cru(r.into_inner().json),
@@ -185,17 +188,26 @@ async fn provar(
 struct Conhecido {
     #[serde(default)]
     known_size: u64,
+    #[serde(default)]
+    witnessed: bool,
 }
 
 /// `GET /v1/state?known_size=N`: o estado assinado, e a prova de que continua o
-/// que tinha N registos.
+/// que tinha N registos. Com `witnessed=true`, o último com testemunhas.
 async fn estado(
     State(engine): State<Arc<Engine>>,
     Extension(principal): Extension<Principal>,
-    axum::extract::Query(Conhecido { known_size }): axum::extract::Query<Conhecido>,
+    axum::extract::Query(Conhecido {
+        known_size,
+        witnessed,
+    }): axum::extract::Query<Conhecido>,
 ) -> Response {
+    let pergunta = pb::SignedStateRequest {
+        known_size,
+        witnessed,
+    };
     match Grpc::new(engine)
-        .signed_state(pedido(principal, pb::SignedStateRequest { known_size }))
+        .signed_state(pedido(principal, pergunta))
         .await
     {
         Ok(r) => json_cru(r.into_inner().json),

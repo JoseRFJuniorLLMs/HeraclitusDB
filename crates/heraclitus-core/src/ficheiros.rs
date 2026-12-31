@@ -22,3 +22,23 @@ pub fn substituir(de: impl AsRef<Path>, para: impl AsRef<Path>) -> io::Result<()
     }
     std::fs::rename(de, para)
 }
+
+/// Troca o conteúdo de `destino` por `corpo`: quem abrir o ficheiro, mesmo depois
+/// de uma queda, encontra o antigo ou o novo, inteiros.
+pub fn trocar(destino: &Path, corpo: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut nome = destino.file_name().unwrap_or_default().to_os_string();
+    nome.push(".tmp");
+    let tmp = destino.with_file_name(nome);
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(corpo)?;
+    f.sync_all()?;
+    drop(f);
+    substituir(&tmp, destino)?;
+    #[cfg(unix)]
+    {
+        let pasta = destino.parent().filter(|p| !p.as_os_str().is_empty());
+        std::fs::File::open(pasta.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
+}

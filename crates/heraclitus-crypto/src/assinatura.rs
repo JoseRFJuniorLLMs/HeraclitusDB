@@ -9,18 +9,156 @@
 //! A chave privada não é a da cifra, não sai do servidor e não vai nos backups.
 
 use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FICHEIRO_CHAVE: &str = "state.key";
 const FICHEIRO_PUBLICA: &str = "state.pub";
 const FICHEIRO_TROCAS: &str = "rotations.json";
 const TROCA: &str = "heraclitusdb key rotation v1";
 
-pub struct ChaveDeEstado {
+/// Quem tem a chave privada e assina com ela (Ed25519): um ficheiro deste
+/// computador, ou um equipamento de onde ela não sai.
+pub trait Assinante: Send + Sync {
+    fn publica(&self) -> [u8; 32];
+    fn assinar(&self, mensagem: &[u8]) -> io::Result<[u8; 64]>;
+}
+
+struct EmFicheiro(Ed25519KeyPair);
+
+impl EmFicheiro {
+    fn de_pkcs8(pkcs8: &[u8]) -> io::Result<Self> {
+        Ed25519KeyPair::from_pkcs8(pkcs8).map(Self).map_err(mau)
+    }
+}
+
+impl Assinante for EmFicheiro {
+    fn publica(&self) -> [u8; 32] {
+        let mut k = [0; 32];
+        k.copy_from_slice(self.0.public_key().as_ref());
+        k
+    }
+    fn assinar(&self, mensagem: &[u8]) -> io::Result<[u8; 64]> {
+        let mut s = [0; 64];
+        s.copy_from_slice(self.0.sign(mensagem).as_ref());
+        Ok(s)
+    }
+}
+
+/// Abre a chave privada em `caminho`.
+pub fn abrir_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
+    Ok(Arc::new(EmFicheiro::de_pkcs8(&std::fs::read(caminho)?)?))
+}
+
+/// Cria uma chave privada em `caminho`, que não pode existir, só legível por quem
+/// corre o programa.
+pub fn criar_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
+    if caminho.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} já existe", caminho.display()),
+        ));
+    }
+    Ok(Arc::new(EmFicheiro::de_pkcs8(&gerar(caminho)?)?))
+}
+
+/// O que uma chave assina. Entra na identificação dela: a mesma chave noutro
+/// papel tem outro nome público.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Papel {
+    /// O estado de uma base (`signed-note`, tipo 1).
+    Base = 1,
+    /// Ter visto o estado de outra base (`tlog-cosignature`, tipo 4).
+    Testemunha = 4,
+}
+
+/// Uma chave com o nome por que os outros a conhecem.
+#[derive(Clone)]
+pub struct ChaveComNome {
     nome: String,
-    par: Ed25519KeyPair,
+    papel: Papel,
+    quem: Arc<dyn Assinante>,
+}
+
+impl ChaveComNome {
+    pub fn nova(nome: &str, papel: Papel, quem: Arc<dyn Assinante>) -> io::Result<Self> {
+        if nome.is_empty()
+            || nome.len() > 255
+            || nome.contains(|c: char| c.is_whitespace() || c.is_control() || c == '+')
+        {
+            return Err(mau("nome inválido"));
+        }
+        Ok(Self {
+            nome: nome.into(),
+            papel,
+            quem,
+        })
+    }
+
+    fn dados(&self) -> Vec<u8> {
+        let mut d = vec![self.papel as u8];
+        d.extend_from_slice(&self.quem.publica());
+        d
+    }
+
+    fn id(&self) -> [u8; 4] {
+        let mut m = format!("{}\n", self.nome).into_bytes();
+        m.extend_from_slice(&self.dados());
+        let h = ring::digest::digest(&ring::digest::SHA256, &m);
+        let h = h.as_ref();
+        [h[0], h[1], h[2], h[3]]
+    }
+
+    /// `nome+identificação+base64(papel || chave)`: o que se entrega a quem confere.
+    pub fn publica(&self) -> String {
+        let id: String = self.id().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}+{id}+{}", self.nome, base64(&self.dados()))
+    }
+
+    fn linha(&self, antes: &[u8], mensagem: &[u8]) -> io::Result<String> {
+        let mut s = self.id().to_vec();
+        s.extend_from_slice(antes);
+        s.extend_from_slice(&self.quem.assinar(mensagem)?);
+        Ok(format!("— {} {}\n", self.nome, base64(&s)))
+    }
+
+    /// A linha com que esta chave assina o texto de uma nota.
+    fn assinar(&self, texto: &str) -> io::Result<String> {
+        self.linha(&[], texto.as_bytes())
+    }
+
+    /// A linha com que uma testemunha diz que viu este estado a esta hora
+    /// (segundos desde 1970).
+    pub fn testemunhar(&self, texto: &str, hora: u64) -> io::Result<String> {
+        if self.papel != Papel::Testemunha {
+            return Err(mau("esta chave não é de uma testemunha"));
+        }
+        let mensagem = format!("cosignature/v1\ntime {hora}\n{texto}");
+        self.linha(&hora.to_be_bytes(), mensagem.as_bytes())
+    }
+
+    /// Se uma destas linhas é a assinatura desta chave sobre `texto`.
+    fn assinou(&self, texto: &str, linhas: &str) -> bool {
+        let inicio = format!("— {} ", self.nome);
+        linhas.lines().any(|l| {
+            l.strip_prefix(&inicio)
+                .and_then(de_base64)
+                .and_then(|d| Some((*d.first_chunk::<4>()?, d[4..].to_vec())))
+                .is_some_and(|(id, s)| {
+                    id == self.id()
+                        && UnparsedPublicKey::new(&ED25519, self.quem.publica())
+                            .verify(texto.as_bytes(), &s)
+                            .is_ok()
+                })
+        })
+    }
+}
+
+pub struct ChaveDeEstado {
+    chave: ChaveComNome,
     trocas: Vec<String>,
 }
 
@@ -48,13 +186,30 @@ pub fn base64(b: &[u8]) -> String {
         .collect()
 }
 
+fn de_base64(s: &str) -> Option<Vec<u8>> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sem = s.trim_end_matches('=');
+    let mut v = Vec::with_capacity(sem.len() * 3 / 4);
+    let (mut resto, mut bits) = (0u32, 0);
+    for c in sem.bytes() {
+        resto = resto << 6 | A.iter().position(|a| *a == c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            v.push((resto >> bits) as u8);
+        }
+    }
+    // Só a forma canónica: a que `base64` teria escrito.
+    (base64(&v) == s).then_some(v)
+}
+
 impl ChaveDeEstado {
     /// Abre a chave em `dir`, criando-a na primeira vez. `nome` identifica a
     /// base e entra em tudo o que se assina.
     pub fn abrir_ou_criar(dir: &Path, nome: &str) -> io::Result<Self> {
         let caminho = dir.join(FICHEIRO_CHAVE);
-        let pkcs8 = match std::fs::read(&caminho) {
-            Ok(b) => b,
+        let quem = match abrir_ficheiro(&caminho) {
+            Ok(q) => q,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if dir.join(FICHEIRO_PUBLICA).exists() {
                     // Criar outra calada faria todos os auditores tocar alarme.
@@ -66,7 +221,7 @@ impl ChaveDeEstado {
                     )));
                 }
                 std::fs::create_dir_all(dir)?;
-                gerar(&caminho)?
+                criar_ficheiro(&caminho)?
             }
             Err(e) => return Err(e),
         };
@@ -75,24 +230,16 @@ impl ChaveDeEstado {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let chave = Self::de_pkcs8(&pkcs8, nome, trocas)?;
+        let chave = Self {
+            chave: ChaveComNome::nova(nome, Papel::Base, quem)?,
+            trocas,
+        };
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
         if std::fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
             std::fs::write(publica, texto)?;
         }
         Ok(chave)
-    }
-
-    fn de_pkcs8(pkcs8: &[u8], nome: &str, trocas: Vec<String>) -> io::Result<Self> {
-        if nome.is_empty() || nome.contains(|c: char| c.is_whitespace() || c == '+') {
-            return Err(mau("nome inválido"));
-        }
-        Ok(Self {
-            nome: nome.into(),
-            par: Ed25519KeyPair::from_pkcs8(pkcs8).map_err(mau)?,
-            trocas,
-        })
     }
 
     /// Troca a chave em `dir`. A nota da troca fica assinada pelas duas, e é com
@@ -105,13 +252,17 @@ impl ChaveDeEstado {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let nova = Self::de_pkcs8(&gerar(&tmp)?, nome, Vec::new())?;
+        let nova = ChaveComNome::nova(nome, Papel::Base, criar_ficheiro(&tmp)?)?;
         let texto = format!(
             "{TROCA}\n{}\n{}\ntime {hora}\n",
             antiga.publica(),
             nova.publica()
         );
-        let nota = format!("{texto}\n{}{}", antiga.linha(&texto), nova.linha(&texto));
+        let nota = format!(
+            "{texto}\n{}{}",
+            antiga.chave.assinar(&texto)?,
+            nova.assinar(&texto)?
+        );
         let mut trocas = antiga.trocas.clone();
         trocas.push(nota);
         // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais
@@ -132,7 +283,7 @@ impl ChaveDeEstado {
     }
 
     pub fn nome(&self) -> &str {
-        &self.nome
+        &self.chave.nome
     }
 
     /// As notas de todas as trocas de chave, por ordem.
@@ -140,30 +291,24 @@ impl ChaveDeEstado {
         &self.trocas
     }
 
-    fn dados(&self) -> Vec<u8> {
-        let mut d = vec![1u8];
-        d.extend_from_slice(self.par.public_key().as_ref());
-        d
-    }
-
-    fn id(&self) -> [u8; 4] {
-        let mut m = format!("{}\n", self.nome).into_bytes();
-        m.extend_from_slice(&self.dados());
-        let h = ring::digest::digest(&ring::digest::SHA256, &m);
-        let h = h.as_ref();
-        [h[0], h[1], h[2], h[3]]
-    }
-
     /// `nome+identificação+base64(0x01 || chave)`: o que se entrega a quem confere.
     pub fn publica(&self) -> String {
-        let id: String = self.id().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{}+{id}+{}", self.nome, base64(&self.dados()))
+        self.chave.publica()
     }
 
-    fn linha(&self, texto: &str) -> String {
-        let mut s = self.id().to_vec();
-        s.extend_from_slice(self.par.sign(texto.as_bytes()).as_ref());
-        format!("— {} {}\n", self.nome, base64(&s))
+    /// Lê uma nota que esta chave assinou: o tamanho, a raiz e o primeiro LSN.
+    /// `None` se não é desta chave. As outras assinaturas não se conferem.
+    pub fn ler_nota(&self, nota: &str) -> Option<(u64, [u8; 32], u64)> {
+        let (texto, linhas) = nota.rsplit_once("\n\n")?;
+        let texto = format!("{texto}\n");
+        if !self.chave.assinou(&texto, linhas) {
+            return None;
+        }
+        let mut l = texto.lines();
+        let (nome, tamanho, raiz) = (l.next()?, l.next()?.parse().ok()?, l.next()?);
+        let raiz = de_base64(raiz)?.try_into().ok()?;
+        let base = l.find_map(|x| x.strip_prefix("base-lsn "))?.parse().ok()?;
+        (nome == self.nome()).then_some((tamanho, raiz, base))
     }
 
     /// Assina um estado do log.
@@ -173,13 +318,13 @@ impl ChaveDeEstado {
         raiz: &[u8; 32],
         base_lsn: u64,
         hora: &str,
-    ) -> String {
+    ) -> io::Result<String> {
         let texto = format!(
             "{}\n{tamanho}\n{}\nbase-lsn {base_lsn}\ntime {hora}\n",
-            self.nome,
+            self.nome(),
             base64(raiz)
         );
-        format!("{texto}\n{}", self.linha(&texto))
+        Ok(format!("{texto}\n{}", self.chave.assinar(&texto)?))
     }
 }
 
@@ -249,6 +394,10 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(base64(a.as_bytes()), b);
+            assert_eq!(de_base64(b).as_deref(), Some(a.as_bytes()));
+        }
+        for mau in ["Zg", "Zh==", "Zg=", "Z g=", "="] {
+            assert_eq!(de_base64(mau), None, "{mau}");
         }
     }
 
@@ -269,6 +418,23 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("já teve uma"), "{e}");
+    }
+
+    #[test]
+    fn so_le_as_notas_que_assinou() {
+        let d = tempfile::tempdir().unwrap();
+        let k = ChaveDeEstado::abrir_ou_criar(d.path(), "heraclitusdb/x").unwrap();
+        let nota = k
+            .assinar_estado(7, &[9; 32], 2, "2026-01-02T03:04:05Z")
+            .unwrap();
+        assert_eq!(k.ler_nota(&nota), Some((7, [9; 32], 2)));
+        let com_mais = format!("{nota}— testemunha AAAA\n");
+        assert_eq!(k.ler_nota(&com_mais), Some((7, [9; 32], 2)));
+        assert_eq!(k.ler_nota(&nota.replace("\n7\n", "\n8\n")), None);
+        assert_eq!(k.ler_nota(""), None);
+        ChaveDeEstado::trocar(d.path(), "heraclitusdb/x", "2026-01-03T00:00:00Z").unwrap();
+        let outra = ChaveDeEstado::abrir_ou_criar(d.path(), "heraclitusdb/x").unwrap();
+        assert_eq!(outra.ler_nota(&nota), None);
     }
 
     #[test]

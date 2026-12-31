@@ -500,7 +500,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::ProveRequest>,
     ) -> Result<Response<pb::ProveResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
-        let lsns = req.into_inner().lsns;
+        let pb::ProveRequest { lsns, witnessed } = req.into_inner();
         if lsns.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
                 "{} registos excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
@@ -518,7 +518,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         "o LSN {lsn} não existe"
                     ))),
                 })
-                .and_then(|()| engine.evidencia(&lsns));
+                .and_then(|()| match witnessed {
+                    true => engine.evidencia_testemunhada(&lsns),
+                    false => engine.evidencia(&lsns),
+                });
             engine.leitura_auditada(&format!("gRPC Prove {lsns:?}"), &principal.name, resultado)
         })
         .await
@@ -532,13 +535,51 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::SignedStateRequest>,
     ) -> Result<Response<pb::SignedStateResponse>, Status> {
         crate::auth::require(&req, AccessRole::Reader)?;
-        let conhecido = req.into_inner().known_size;
+        let pb::SignedStateRequest {
+            known_size,
+            witnessed,
+        } = req.into_inner();
         let engine = self.engine.clone();
-        let json = tokio::task::spawn_blocking(move || engine.estado_assinado(conhecido))
+        let json = tokio::task::spawn_blocking(move || match witnessed {
+            true => engine.estado_testemunhado(known_size),
+            false => engine.estado_assinado(known_size),
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::SignedStateResponse { json }))
+    }
+
+    async fn consistency(
+        &self,
+        req: Request<pb::ConsistencyRequest>,
+    ) -> Result<Response<pb::ConsistencyResponse>, Status> {
+        crate::auth::require(&req, AccessRole::Reader)?;
+        let pb::ConsistencyRequest { from_size, to_size } = req.into_inner();
+        let engine = self.engine.clone();
+        let nos = tokio::task::spawn_blocking(move || engine.consistencia(from_size, to_size))
             .await
             .map_err(internal)?
             .map_err(status_do_append)?;
-        Ok(Response::new(pb::SignedStateResponse { json }))
+        Ok(Response::new(pb::ConsistencyResponse {
+            proof: nos.iter().map(|n| n.to_vec()).collect(),
+        }))
+    }
+
+    /// De Auditor: quem trocasse as assinaturas das testemunhas por outras
+    /// inválidas deixava toda a gente sem provas com testemunhas.
+    async fn submit_witnessed_state(
+        &self,
+        req: Request<pb::WitnessedState>,
+    ) -> Result<Response<pb::WitnessedStateAccepted>, Status> {
+        crate::auth::require(&req, AccessRole::Auditor)?;
+        let nota = req.into_inner().note;
+        let engine = self.engine.clone();
+        let size = tokio::task::spawn_blocking(move || engine.receber_testemunhado(&nota))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::WitnessedStateAccepted { size }))
     }
 
     async fn recall(

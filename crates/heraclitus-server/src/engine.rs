@@ -239,6 +239,7 @@ const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
+mod testemunhas;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
 mod busca;

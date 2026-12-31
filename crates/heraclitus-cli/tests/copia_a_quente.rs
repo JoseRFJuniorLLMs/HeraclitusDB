@@ -292,7 +292,9 @@ fn a_copia_tem_de_conter_o_estado_que_alguem_guardou() {
     let k = ChaveDeEstado::abrir_ou_criar(&p("d").join("signing"), "heraclitusdb/teste").unwrap();
     let assinar = |ficheiro: &str| {
         let e = log.estado_duravel().unwrap();
-        let nota = k.assinar_estado(e.tamanho, &e.raiz, e.base, "2026-01-01T00:00:00Z");
+        let nota = k
+            .assinar_estado(e.tamanho, &e.raiz, e.base, "2026-01-01T00:00:00Z")
+            .unwrap();
         std::fs::write(p(ficheiro), nota).unwrap();
     };
     (0..5).for_each(|i| {

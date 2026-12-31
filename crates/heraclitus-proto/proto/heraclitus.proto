@@ -17,6 +17,12 @@ service Heraclitus {
   // The signed state of the log now, with the proof that it continues the state
   // the caller already holds.
   rpc SignedState (SignedStateRequest) returns (SignedStateResponse);
+  // The proof that the log with `to_size` records continues the one with
+  // `from_size`, for whoever already holds both signed states.
+  rpc Consistency (ConsistencyRequest) returns (ConsistencyResponse);
+  // Hands the server a state it signed, now with the cosignatures of the
+  // witnesses. From then on evidence can be asked against it.
+  rpc SubmitWitnessedState (WitnessedState) returns (WitnessedStateAccepted);
   rpc Recall (RecallRequest) returns (QueryResponse);
   rpc Subscribe (SubscribeRequest) returns (stream EventMessage);
   rpc Snapshot (SnapshotRequest) returns (SnapshotResponse);
@@ -73,11 +79,28 @@ message AppendBatchResponse {
   string receipt = 2;
 }
 
-message ProveRequest { repeated uint64 lsns = 1; }
+message ProveRequest {
+  repeated uint64 lsns = 1;
+  // Prove against the last state the witnesses cosigned, not against the state
+  // now. Fails with Unavailable while they have not seen one of the records.
+  bool witnessed = 30;
+}
 message ProveResponse { string json = 1; }
 
-message SignedStateRequest { uint64 known_size = 1; } // 0 = none yet
+message SignedStateRequest {
+  uint64 known_size = 1; // 0 = none yet
+  bool witnessed = 30;   // the last state the witnesses cosigned, not the one now
+}
 message SignedStateResponse { string json = 1; }
+
+message ConsistencyRequest {
+  uint64 from_size = 1;
+  uint64 to_size = 2;
+}
+message ConsistencyResponse { repeated bytes proof = 1; }
+
+message WitnessedState { string note = 1; }
+message WitnessedStateAccepted { uint64 size = 1; }
 
 message QueryRequest { string gql = 1; }    // GQL subset incl. EXPLAIN/AS OF
 message QueryResponse { string json = 1; }  // rows (or plan text) as JSON

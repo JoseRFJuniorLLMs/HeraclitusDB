@@ -25,8 +25,9 @@ pub struct Gravado {
 /// Assina o estado do log e guarda a última nota, para mil comprovantes do mesmo
 /// instante não custarem mil assinaturas.
 pub(super) struct Notario {
-    chave: ChaveDeEstado,
+    pub(super) chave: ChaveDeEstado,
     ultima: Mutex<Option<(EstadoDaArvore, u64, Arc<str>)>>,
+    pub(super) testemunhado: testemunhas::Testemunhado,
 }
 
 impl Notario {
@@ -37,18 +38,20 @@ impl Notario {
         let AnyLog::V6(log) = log else {
             return Ok(None);
         };
+        let chave = ChaveDeEstado::abrir_ou_criar(dir, &nome_da_base(log))?;
         Ok(Some(Self {
-            chave: ChaveDeEstado::abrir_ou_criar(dir, &nome_da_base(log))?,
+            testemunhado: testemunhas::Testemunhado::abrir(dir, &chave),
+            chave,
             ultima: Mutex::new(None),
         }))
     }
 
-    fn assinar(&self, e: &EstadoDaArvore) -> Arc<str> {
+    fn assinar(&self, e: &EstadoDaArvore) -> Result<Arc<str>, HeraclitusError> {
         let agora = agora_ms();
         let mut ultima = self.ultima.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((estado, quando, nota)) = ultima.as_ref() {
             if estado == e && agora.abs_diff(*quando) < 1000 {
-                return nota.clone();
+                return Ok(nota.clone());
             }
         }
         let nota: Arc<str> = self
@@ -59,9 +62,13 @@ impl Notario {
                 e.base,
                 &heraclitus_core::data::iso_ms_utc(agora as i64),
             )
+            .map_err(|e| {
+                // Os registos estão gravados: falta quem assine, e isso passa.
+                HeraclitusError::NotReady(format!("o estado não pôde ser assinado: {e}"))
+            })?
             .into();
         *ultima = Some((*e, agora, nota.clone()));
-        nota
+        Ok(nota)
     }
 }
 
@@ -331,7 +338,7 @@ impl Engine {
             .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
     }
 
-    fn notario(&self) -> Result<&Notario, HeraclitusError> {
+    pub(super) fn notario(&self) -> Result<&Notario, HeraclitusError> {
         self.notario.as_ref().ok_or_else(|| {
             HeraclitusError::Config(
                 "this operation needs storage_format v6; migrate the database first".into(),
@@ -354,8 +361,20 @@ impl Engine {
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;
-        let registos: Vec<_> = log
-            .provar(lsns, &estado)?
+        self.pacote(lsns, &estado, &*notario.assinar(&estado)?)
+    }
+
+    /// O pacote com estes registos, provados contra `estado`, que é o de `nota`.
+    pub(super) fn pacote(
+        &self,
+        lsns: &[Lsn],
+        estado: &EstadoDaArvore,
+        nota: &str,
+    ) -> Result<String, HeraclitusError> {
+        let registos: Vec<_> = self
+            .log
+            .so_v6()?
+            .provar(lsns, estado)?
             .into_iter()
             .map(|Provado { registo, caminho }| {
                 let mut r = serde_json::json!({
@@ -373,7 +392,7 @@ impl Engine {
             .collect();
         Ok(serde_json::json!({
             "format": "heraclitusdb/evidence/v1",
-            "state": &*notario.assinar(&estado),
+            "state": nota,
             "records": registos,
         })
         .to_string())
@@ -389,17 +408,28 @@ impl Engine {
         let log = self.log.so_v6()?;
         log.flush()?;
         let estado = log.estado_duravel()?;
+        self.continuacao(conhecido, &estado, &*notario.assinar(&estado)?)
+    }
+
+    pub(super) fn continuacao(
+        &self,
+        conhecido: Lsn,
+        estado: &EstadoDaArvore,
+        nota: &str,
+    ) -> Result<String, HeraclitusError> {
         let prova = if conhecido <= estado.tamanho {
-            log.prova_de_consistencia(conhecido, estado.tamanho)?
+            self.log
+                .so_v6()?
+                .prova_de_consistencia(conhecido, estado.tamanho)?
         } else {
             Vec::new()
         };
         Ok(serde_json::json!({
             "format": "heraclitusdb/consistency/v1",
             "from_size": conhecido,
-            "state": &*notario.assinar(&estado),
+            "state": nota,
             "proof": prova.iter().map(|h| hex(h)).collect::<Vec<_>>(),
-            "key_rotations": notario.chave.trocas(),
+            "key_rotations": self.notario()?.chave.trocas(),
         })
         .to_string())
     }
