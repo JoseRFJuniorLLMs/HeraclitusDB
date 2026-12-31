@@ -33,7 +33,7 @@ Assert-Igual (Get-FileHash "$base\credentials\credentials.json").Hash $antes.Has
 Assert-Igual (Get-Codigo '/painel') 200 'painel ligado depois'
 $a = @{ Authorization = 'Bearer ' + [IO.File]::ReadAllText("$base\credentials\admin.token") }
 $r = Invoke-RestMethod "$url/v1/query" -Method Post -Headers $a -ContentType 'application/json' -Body '{"gql":"HISTORY(\"of-1\")"}'
-Assert-Igual $r.total_versions 1 'registo depois da atualização'
+Assert-Igual $r.total_versions 1 'registro depois da atualização'
 Write-Host 'ok: atualizado sem tocar nos dados'
 
 # Cópia com o serviço ligado, conferida e restaurada.

@@ -512,7 +512,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let lsns = req.into_inner().lsns;
         if lsns.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
-                "{} registos excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
+                "{} registros excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
                 lsns.len()
             )));
         }

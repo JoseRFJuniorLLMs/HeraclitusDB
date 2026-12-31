@@ -1518,7 +1518,7 @@ mod tests {
             let off = w.offset_of(lsn).unwrap();
             let r = read_raw_record_at(&path, off, lsn)
                 .unwrap()
-                .expect("registo legível");
+                .expect("registro legível");
             assert_eq!(r.payload, b"retry deste registo");
             assert!(find_raw_record(&path, lsn).unwrap().record.is_some());
         };
@@ -1613,7 +1613,7 @@ mod tests {
             w.append(
                 1000 + i,
                 500 + i,
-                format!("registo {i}").as_bytes(),
+                format!("registro {i}").as_bytes(),
                 &h(i as u8 + 1),
             )
             .unwrap();
@@ -1672,7 +1672,7 @@ mod tests {
         assert_eq!(achado.record.as_ref().unwrap().payload, vec![b'p'; 512]);
         assert!(
             achado.percurso.bytes < tamanho / 4,
-            "percorreu {} de {tamanho} bytes para o 10.º registo",
+            "percorreu {} de {tamanho} bytes para o 10.º registro",
             achado.percurso.bytes
         );
 
@@ -2032,7 +2032,7 @@ mod tests {
             assert!(scan.footer.is_none() && scan.torn_at.is_none(), "{nome}");
             assert!(
                 read_sealing_footer(&path).unwrap().is_none(),
-                "{nome}: footer dentro de um registo nao sela a cauda"
+                "{nome}: footer dentro de um registro nao sela a cauda"
             );
             assert_eq!(
                 repair_active_tail(&path).unwrap(),

@@ -71,7 +71,7 @@ impl Casca {
         let folha = crate::hex_decode(folha)
             .and_then(|b| b.try_into().ok())
             .ok_or_else(|| {
-                HeraclitusError::Serialization("registo descartado sem o hash que tinha".into())
+                HeraclitusError::Serialization("registro descartado sem o hash que tinha".into())
             })?;
         Ok(Some(Self {
             id: e.id,

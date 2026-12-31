@@ -447,7 +447,7 @@ fn pruning_nunca_produz_falso_negativo() {
         assert_eq!(
             hits.len(),
             esperados.len(),
-            "intervalo [{lo},{hi}] perdeu registos"
+            "intervalo [{lo},{hi}] perdeu registros"
         );
         for (got, want) in hits.iter().zip(esperados) {
             assert_eq!(got.0, want.lsn);
@@ -559,10 +559,10 @@ fn overhead_de_metadados_cai_pelo_menos_60_porcento() {
     let logico: u64 = amostras.iter().map(|a| a.payload.len() as u64).sum();
     let fisico = reader.directory.total_uncompressed_bytes();
     let por_registo = (fisico - logico) as f64 / amostras.len() as f64;
-    println!("overhead PACKED: {por_registo:.2} B/registo (RAW: 24.00)");
+    println!("overhead PACKED: {por_registo:.2} B/registro (RAW: 24.00)");
     assert!(
         por_registo <= 24.0 * 0.4,
-        "§156: {por_registo:.2} B/registo não é uma redução de 60% face a 24"
+        "§156: {por_registo:.2} B/registro não é uma redução de 60% face a 24"
     );
 }
 

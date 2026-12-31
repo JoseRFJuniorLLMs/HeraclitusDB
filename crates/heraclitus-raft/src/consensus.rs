@@ -967,7 +967,7 @@ impl Router {
             ))));
         }
         inner.targets.get(&to).cloned().ok_or_else(|| {
-            Unreachable::new(&std::io::Error::other(format!("nó {to} não registado")))
+            Unreachable::new(&std::io::Error::other(format!("nó {to} não registrado")))
         })
     }
 }

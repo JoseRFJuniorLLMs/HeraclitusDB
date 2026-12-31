@@ -12,12 +12,12 @@ os programas à volta. Leia as três listas; a primeira é a que pode parar um s
 4. Arranque e leia o log do arranque: ele diz o que vai construir e o que falta.
 
 **Voltar atrás:** a 3.0.6 e a 3.1.0 abrem e leem uma base onde a 4 gravou, com e sem
-cifra, incluindo lotes e registos com validade, e a 4 volta a abri-la depois. Enquanto
+cifra, incluindo lotes e registros com validade, e a 4 volta a abri-la depois. Enquanto
 estiver na 3 não há comprovantes, e um lote interrompido por um corte de energia pode
 ficar a meio. Faça a cópia na mesma.
 
 O primeiro arranque constrói a árvore de histórico aos poucos, com o servidor já a
-atender: ocupa 63 bytes por registo, e as provas de registos antigos só saem depois de
+atender: ocupa 63 bytes por registro, e as provas de registros antigos só saem depois de
 ela lá chegar.
 
 ## 1. O que pode impedir o arranque
@@ -28,9 +28,9 @@ ela lá chegar.
 | um valor de ambiente é recusado | `HERACLITUS_ENCRYPTION=sim` deixava a cifra desligada sem avisar | use `true` ou `false` |
 | a configuração pede um módulo que a edição não traz | a edição por omissão é só o núcleo | instale a completa, ou tire o módulo |
 | `[replication]`, `flight_addr`, lakehouse ou `distill` num servidor que não os traz | eram ignorados: um nó de um cluster servia sozinho | use a edição completa, ou compile com a feature indicada |
-| cifra em repouso com `[replication]` | o diário do consenso guarda os registos em claro | escolha um dos dois |
+| cifra em repouso com `[replication]` | o diário do consenso guarda os registros em claro | escolha um dos dois |
 | falta a pasta das chaves numa base cifrada | criava outra, e o conteúdo antigo deixava de se ler | reponha a cópia das chaves |
-| faltam no log registos confirmados | arrancava sem eles | `heraclitus recover-tail` mostra o que falta; ou reponha a cópia |
+| faltam no log registros confirmados | arrancava sem eles | `heraclitus recover-tail` mostra o que falta; ou reponha a cópia |
 
 Depois de um corte de energia já não é preciso fazer nada: bytes estragados que nunca
 chegaram a ser confirmados vão para a quarentena, e o servidor arranca.
@@ -50,12 +50,12 @@ gravaram continua no log, e os índices refazem-se quando os ligar.
 
 **Durabilidade.** `fsync` passa a `shared`: uma gravação só se confirma depois de estar no
 disco. O valor de antes confirmava primeiro e escrevia 5 ms depois, e um corte de energia
-podia levar esses registos. Quem grava com um só escritor, um registo de cada vez, nota a diferença;
+podia levar esses registros. Quem grava com um só escritor, um registro de cada vez, nota a diferença;
 quem preferir o de antes escreve `fsync = { mode = "group_commit", interval_ms = 5 }`.
 
 **Auditoria.** Pedidos recusados ficam no log. O rasto da auditoria só o leem os papéis
 `auditor` e `admin`. Com `audit_queries` ligado, uma leitura que não consiga ficar
-registada não é entregue.
+registrada não é entregue.
 
 **Limites.** Há um teto de 4096 ligações, e de 1024 pedidos em curso por cliente. Quem
 passa recebe `RESOURCE_EXHAUSTED`, ou 429, e quanto esperar. Mudam-se em
@@ -93,7 +93,7 @@ guarde-a na cópia das chaves, e em produção ponha-a noutro disco com `signing
 O cliente Python passa à versão 2.0.0. Os clientes gRPC da 3 continuam a funcionar: o
 protocolo só ganhou campos.
 
-Num registo cifrado cuja chave não está na base, o conteúdo aparece como `[key missing]`;
+Num registro cifrado cuja chave não está na base, o conteúdo aparece como `[key missing]`;
 `[shredded]` fica só para o que foi apagado de propósito.
 
 ## Cluster

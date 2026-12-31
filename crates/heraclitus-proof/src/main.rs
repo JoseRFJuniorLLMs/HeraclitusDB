@@ -11,12 +11,12 @@ USO
   heraclitus-verify <pacote.json> --key <chave>
       Confere um comprovante ou um pacote de evidências e mostra o que ficou provado.
   heraclitus-verify <pacote.json> --key <chave> --file <arquivo>
-      Confere também que o arquivo é, byte por byte, o que o registo descreve.
+      Confere também que o arquivo é, byte por byte, o que o registro descreve.
   heraclitus-verify continues <estado-antigo.txt> <resposta.json> --key <chave>
       Confere que o estado novo continua o antigo, sem nada reescrito.
 
 OPÇÕES
-  --key <chave>   A chave pública da base, ou @ficheiro com ela. Obtenha-a por um
+  --key <chave>   A chave pública da base, ou @arquivo com ela. Obtenha-a por um
                   canal que não seja o próprio servidor.
   --json          Resultado em JSON.
 
@@ -90,7 +90,7 @@ fn correr() -> Result<String, Erro> {
                 .to_string()
             } else {
                 format!(
-                    "CONFERE\nOs {} registos do estado antigo continuam iguais; agora são {}.",
+                    "CONFERE\nOs {} registros do estado antigo continuam iguais; agora são {}.",
                     anterior.estado.tamanho, agora.estado.tamanho
                 )
             })
@@ -131,11 +131,11 @@ fn correr() -> Result<String, Erro> {
                 .to_string());
             }
             let mut s = format!(
-                "CONFERE\nBase {}\nEstado assinado em {} com {} registos\n",
+                "CONFERE\nBase {}\nEstado assinado em {} com {} registros\n",
                 estado.origem, estado.hora, estado.tamanho
             );
             if let (Some(f), Some(lsn)) = (&ficheiro, do_ficheiro) {
-                s.push_str(&format!("{} é o arquivo do registo {lsn}\n", limpo(f)));
+                s.push_str(&format!("{} é o arquivo do registro {lsn}\n", limpo(f)));
             }
             for c in &registos {
                 if c.conteudo == Conteudo::Descartado {
@@ -148,7 +148,7 @@ fn correr() -> Result<String, Erro> {
                     continue;
                 }
                 s.push_str(&format!(
-                    "\nRegisto {} ({})\n  gravado em   {}\n",
+                    "\nRegistro {} ({})\n  gravado em   {}\n",
                     c.registo.lsn,
                     ulid(&c.registo.id),
                     data_do_hlc(c.registo.hlc),
@@ -192,15 +192,15 @@ fn conferir_ficheiro<'a>(
         }
         ha = true;
         let d: Descrito = serde_json::from_slice(&r.conteudo)
-            .map_err(|e| Erro::Formato(format!("registo {}: {e}", r.lsn)))?;
+            .map_err(|e| Erro::Formato(format!("registro {}: {e}", r.lsn)))?;
         if d.size == tamanho && d.sha256 == sha {
             return Ok(r.lsn);
         }
     }
     Err(if ha {
-        Erro::Falso(format!("{caminho} não é o arquivo que o registo descreve"))
+        Erro::Falso(format!("{caminho} não é o arquivo que o registro descreve"))
     } else {
-        Erro::Formato("nenhum registo deste pacote descreve um arquivo".into())
+        Erro::Formato("nenhum registro deste pacote descreve um arquivo".into())
     })
 }
 

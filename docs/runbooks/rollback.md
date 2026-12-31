@@ -65,7 +65,7 @@ Vá para [restore.md](restore.md). A sequência é:
 2. repor o backup pré-upgrade **para um destino novo**;
 3. validar o restore por inteiro (as sete linhas da tabela de validação);
 4. apontar o serviço ao destino reposto;
-5. registar o **RPO medido** — as escritas entre o backup e o momento da
+5. registrar o **RPO medido** — as escritas entre o backup e o momento da
    reversão perderam-se, e o número exato tem de constar do incidente.
 
 ## O que nunca fazer

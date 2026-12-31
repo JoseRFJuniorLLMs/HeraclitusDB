@@ -38,13 +38,13 @@ Num cluster, copie um nó de cada vez; qualquer um serve.
 heraclitus backup verify /copias/dados/<cópia>
 ```
 
-Confere os resumos e relê o log copiado, registo a registo. Uma cópia que não
+Confere os resumos e relê o log copiado, registro a registro. Uma cópia que não
 passa não serve: deite-a fora e repita. Se a mandar para outro sítio, confira
 outra vez lá.
 
 ## Guardar também um estado assinado
 
-O estado assinado diz quantos registos havia e a raiz deles. Guardado fora do
+O estado assinado diz quantos registros havia e a raiz deles. Guardado fora do
 servidor, é o que mostra, meses depois, que a cópia reposta não perdeu nem trocou
 nada. O `heraclitus-auditor` já o guarda no seu `heraclitus-auditor.json`.
 

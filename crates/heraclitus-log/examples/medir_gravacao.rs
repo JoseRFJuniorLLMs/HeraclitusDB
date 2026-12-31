@@ -62,7 +62,7 @@ fn main() {
         let e = Episode::new("a", EventKind::Observation, conteudo.clone());
         log.append(e).unwrap();
     }
-    println!("\n{n} registos em {:?}", i.elapsed());
+    println!("\n{n} registros em {:?}", i.elapsed());
     log.flush().unwrap();
     let i = Instant::now();
     let estado = log.estado_duravel().unwrap();
@@ -71,7 +71,7 @@ fn main() {
     for k in 0..1000 {
         log.provar(&[k * (n / 1000)], &estado).unwrap();
     }
-    println!("prova de um registo ao acaso: {:?}", i.elapsed() / 1000);
+    println!("prova de um registro ao acaso: {:?}", i.elapsed() / 1000);
     let i = Instant::now();
     for k in 1..=1000 {
         log.prova_de_consistencia(k * (n / 1000), n).unwrap();
@@ -79,7 +79,7 @@ fn main() {
     println!("prova de continuidade: {:?}", i.elapsed() / 1000);
     drop(log);
     let arvore = std::fs::metadata(dir.path().join("tree.hrkt")).unwrap();
-    println!("árvore: {} bytes por registo", arvore.len() / n);
+    println!("árvore: {} bytes por registro", arvore.len() / n);
     for f in ["tree.hrkt", "tree.ckpt"] {
         std::fs::remove_file(dir.path().join(f)).unwrap();
     }

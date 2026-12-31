@@ -528,10 +528,6 @@ struct AttributeIndex {
 /// dano de duplicar acções num log append-only.
 static DECIDE_LOCK: Mutex<()> = Mutex::new(());
 
-/// `(lsn, chave)` de cada vetor residente — ver
-/// [`QueryBackend::resident_vector_keys`].
-pub type ResidentVectorKeys = Vec<(Lsn, Option<f64>)>;
-
 pub trait QueryBackend {
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError>;
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError>;
@@ -643,28 +639,27 @@ pub trait QueryBackend {
     ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
         Ok(None)
     }
-    /// Chaves de ordenação por distância calculadas sobre os vetores
-    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto, norma))` por
-    /// vetor indexado com LSN em `[from, to)`, em que `norma` é a da parte
-    /// hiperbólica do ponto, que o índice já tem calculada. É o que deixa `ORDER BY DIST_*(...)
-    /// LIMIT k` sair sem descodificar a janela inteira do log.
+    /// Chama `visitar(lsn, ponto, norma)` para cada vetor RESIDENTE num índice em
+    /// memória com LSN em `[from, to)`, em que `norma` é a da parte hiperbólica do
+    /// ponto, que o índice já tem calculada: quem se decidir por ela não chega a
+    /// ler o ponto. É o que deixa `ORDER BY DIST_*(...) LIMIT k` sair sem
+    /// descodificar a janela inteira do log.
     ///
     /// Contrato, de que depende o top-k exacto do planner:
-    /// - o ponto de um par é o embedding que o índice recebeu do episódio com
-    ///   aquele LSN; o planner volta a medi-lo no episódio lido do log antes de
+    /// - o ponto é o embedding que o índice recebeu do episódio com aquele LSN; o planner volta a medi-lo no episódio lido do log antes de
     ///   o devolver;
-    /// - um LSN que falte na lista NÃO quer dizer "sem embedding": o planner
-    ///   lê-o do log. A lista pode ter buracos (eventos que não passam pelas
+    /// - um LSN que falte NÃO quer dizer "sem embedding": o planner lê-o do log.
+    ///   Pode haver buracos (eventos que não passam pelas
     ///   views, escritas ainda em voo); um LSN repetido faz o planner varrer.
     ///
-    /// Default `Ok(None)` = sem índice vetorial; o planner varre o log.
-    fn resident_vector_keys(
+    /// Default `Ok(false)` = sem índice vetorial; o planner varre o log.
+    fn resident_vectors(
         &self,
         _from: Lsn,
         _to: Lsn,
-        _key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
-        Ok(None)
+        _visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
+        Ok(false)
     }
     fn recall(
         &self,

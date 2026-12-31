@@ -143,7 +143,7 @@ impl<'a> Iterator for RecordIter<'a> {
                 self.buf = &[];
                 Some(Err(HeraclitusError::Corruption {
                     context: "mmap segment record scan".into(),
-                    detail: "registo corrompido, CRC inválido ou escrita incompleta".into(),
+                    detail: "registro corrompido, CRC inválido ou escrita incompleta".into(),
                 }))
             }
         }
@@ -196,7 +196,7 @@ mod tests {
         let got: Vec<(Lsn, u64, Vec<u8>)> = seg
             .records()
             .map(|r| {
-                let (l, h, p) = r.expect("registo integro");
+                let (l, h, p) = r.expect("registro integro");
                 (l, h, p.to_vec())
             })
             .collect();

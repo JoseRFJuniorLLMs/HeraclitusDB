@@ -23,7 +23,7 @@ Ordem: **DETETAR → ISOLAR → REPORTAR → recuperar ou falhar fechado** (§29
 | `storage doctor` acusa índice inconsistente | estado derivado | reconstruível; ver abaixo |
 | evento reconhecido como durável ausente após restart | **perda silenciosa** | pior classe; ver abaixo |
 | dois líderes / histórias divergentes | split brain | parar escritas em todos os nós |
-| acesso não autorizado nos registos de auditoria | comprometimento | preservar e rodar credenciais |
+| acesso não autorizado nos registros de auditoria | comprometimento | preservar e rodar credenciais |
 | `verify-receipts` falha | cadeia de compliance | preservar; a raiz antiga pode estar carimbada |
 
 ## Corrupção de estado derivado
@@ -65,7 +65,7 @@ reinício viola PQ2 e é motivo de reprovação da release inteira (§114).
 
 1. Preserve o data-dir **inteiro**, tal como está. Copie o disco, não os
    ficheiros.
-2. Preserve os registos do processo — o servidor regista o que descartou na
+2. Preserve os registros do processo — o servidor registra o que descartou na
    recuperação.
 3. Reproduza:
    ```bash
@@ -84,12 +84,12 @@ reinício viola PQ2 e é motivo de reprovação da release inteira (§114).
 2. Comparar histórias comprometidas por LSN entre os nós.
 3. Se divergirem em entradas já comprometidas, é o cenário que §53 proíbe:
    preserve os dois lados antes de tocar em qualquer um.
-4. Reconstruir a partir de uma história, com a decisão registada: quem decidiu,
+4. Reconstruir a partir de uma história, com a decisão registrada: quem decidiu,
    com que critério, o que se perdeu.
 
 ## Comprometimento
 
-1. **Preservar antes de rodar.** Os registos de auditoria são a prova de quem
+1. **Preservar antes de rodar.** Os registros de auditoria são a prova de quem
    acedeu a quê. Copie-os primeiro.
 2. Rodar credenciais RBAC e tokens:
    ```bash
@@ -128,7 +128,7 @@ gravação. É isso que separa os dois casos:
 | no fim do log | o que o arranque faz |
 |---|---|
 | bytes estragados **depois** do ponto confirmado (gravação interrompida) | retira-os para `$DATA/log/quarentena/`, avisa no log do servidor e arranca |
-| bytes estragados ou em falta **antes** desse ponto | recusa arrancar: há registos confirmados em causa |
+| bytes estragados ou em falta **antes** desse ponto | recusa arrancar: há registros confirmados em causa |
 
 No segundo caso, por esta ordem:
 
@@ -140,12 +140,12 @@ No segundo caso, por esta ordem:
    heraclitus recover-tail $DATA
    ```
 
-4. Para continuar sem esses registos (os bytes vão para a quarentena):
+4. Para continuar sem esses registros (os bytes vão para a quarentena):
 
    ```bash
    heraclitus recover-tail $DATA --accept-loss      # ESCREVE
    ```
 
-Perder registos já confirmados com `fsync = "always"` quer dizer que o disco, o
+Perder registros já confirmados com `fsync = "always"` quer dizer que o disco, o
 controlador ou a máquina virtual disse que gravou e não gravou. Reveja a cache
 de escrita do armazenamento antes de voltar ao serviço.

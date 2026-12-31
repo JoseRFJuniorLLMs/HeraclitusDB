@@ -250,7 +250,7 @@ fn main() {
                 break;
             }
         }
-        println!("corretude: opaque_meta == payload[..16] em {conferidos} registos reais ✓\n");
+        println!("corretude: opaque_meta == payload[..16] em {conferidos} registros reais ✓\n");
     }
 
     let linha = |rotulo: &str, d: Duration, n: u64, b: u64, base: Option<Duration>| {

@@ -157,9 +157,9 @@ fn main() {
     // dente-de-serra das selagens aparecer em vez de ficar aliased.
     let janela = (n / 40).clamp(1_000, 250_000).min(n.max(1));
 
-    println!("\n=== Carga realista: {n} registos, escrita + leitura ===\n");
+    println!("\n=== Carga realista: {n} registros, escrita + leitura ===\n");
     println!("Eventos com forma de log de servidor: 8 servicos, 5 niveis, 6 rotas,");
-    println!("mensagem de 120-400 B e 3 atributos por registo (bincode real).\n");
+    println!("mensagem de 120-400 B e 3 atributos por registro (bincode real).\n");
 
     // ── 1. ESCRITA com a configuracao recomendada ───────────────────────────
     println!("-- 1. ESCRITA · segmento 8 MiB (recomendacao da auditoria) ------");
@@ -187,7 +187,7 @@ fn main() {
         Err(_) => (0, 0),
     };
     println!(
-        "    log em disco: {:.1} MB em {segs} ficheiros, media {:.0} B/registo\n",
+        "    log em disco: {:.1} MB em {segs} ficheiros, media {:.0} B/registro\n",
         bytes as f64 / 1e6,
         bytes as f64 / n as f64
     );
@@ -234,7 +234,7 @@ fn main() {
         // mediriam o mesmo sem se notar.
         let obtidos = v.len();
         println!(
-            "    scan de {obtidos:>7} registos (pedidos {tam:>7}): {dt:>9.2?}  =  {:.0} registos/s",
+            "    scan de {obtidos:>7} registros (pedidos {tam:>7}): {dt:>9.2?}  =  {:.0} registros/s",
             obtidos as f64 / dt.as_secs_f64()
         );
     }
@@ -253,7 +253,7 @@ fn main() {
     }
     let dt = t.elapsed();
     println!(
-        "    scan_capped do log INTEIRO ({lidos} registos): {dt:.2?}  =  {:.0} registos/s\n",
+        "    scan_capped do log INTEIRO ({lidos} registros): {dt:.2?}  =  {:.0} registros/s\n",
         lidos as f64 / dt.as_secs_f64()
     );
 
@@ -341,7 +341,7 @@ fn main() {
     )
     .expect("reabrir");
     println!(
-        "    Log::open sobre {head_final} registos: {:.2?}  (head recuperado = {})",
+        "    Log::open sobre {head_final} registros: {:.2?}  (head recuperado = {})",
         t.elapsed(),
         log2.head()
     );

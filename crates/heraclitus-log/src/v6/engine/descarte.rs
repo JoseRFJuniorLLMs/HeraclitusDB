@@ -66,7 +66,7 @@ impl V6Log {
         // que se descartou o que não se viu.
         if segmentos.last().map_or(0, |d| d.first_lsn + d.record_count) < saem.fim() {
             return Err(HeraclitusError::StorageEngine(
-                "há registos a descartar num segmento por selar; reinicie o servidor".into(),
+                "há registros a descartar num segmento por selar; reinicie o servidor".into(),
             ));
         }
         let tocados: Vec<_> = segmentos

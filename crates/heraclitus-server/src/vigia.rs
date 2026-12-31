@@ -222,7 +222,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
         let max = pedaco.min((fim - de) as usize);
         let lidos = match log.conferir_com_a_arvore(&mut p, max) {
             Ok(0) => {
-                vigia.falha(engine, de, fim, "faltam registos no disco");
+                vigia.falha(engine, de, fim, "faltam registros no disco");
                 break;
             }
             Ok(n) => n,
@@ -245,7 +245,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
                 engine,
                 lsn,
                 lsn + 1,
-                "o registo não confere com a árvore de histórico",
+                "o registro não confere com a árvore de histórico",
             );
         }
         // Uma casca não mexe em raiz nenhuma: só o log diz se foi mandada fazer.
@@ -255,7 +255,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
                     engine,
                     lsn,
                     lsn + 1,
-                    "o conteúdo do registo foi retirado sem uma ordem da retenção",
+                    "o conteúdo do registro foi retirado sem uma ordem da retenção",
                 );
             }
         }
@@ -273,7 +273,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
             engine,
             estado.base,
             fim,
-            "os registos estão certos, mas o ficheiro da árvore de histórico não",
+            "os registros estão certos, mas o arquivo da árvore de histórico não",
         );
         reparar(log);
     }
@@ -423,7 +423,7 @@ mod tests {
         uma_volta(&engine);
         let r = engine.vigia().resumo();
         assert_eq!(r.failures, 1);
-        assert!(r.last_failure.unwrap().contains("o ficheiro da árvore"));
+        assert!(r.last_failure.unwrap().contains("o arquivo da árvore"));
         // E refaz-se do log: a volta seguinte já não acha nada, nem num arranque novo.
         drop(engine);
         let engine = abrir(dir.path());

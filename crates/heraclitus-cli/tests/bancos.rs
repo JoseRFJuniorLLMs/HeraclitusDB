@@ -79,7 +79,7 @@ fn gravar(dados: &Path, n: u64) {
     })
     .unwrap();
     for i in 0..n {
-        let texto = format!("registo {i}").into_bytes();
+        let texto = format!("registro {i}").into_bytes();
         e.append(Episode::new("a", EventKind::Observation, texto))
             .unwrap();
     }

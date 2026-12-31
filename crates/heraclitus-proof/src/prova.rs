@@ -121,7 +121,7 @@ pub fn conferir(pacote: &str, chave: &ChavePublica) -> Result<(Estado, Vec<Confe
     }
     let estado = Estado::abrir(&p.state, chave)?;
     if p.records.is_empty() {
-        return Err(Erro::Falso("o pacote não tem nenhum registo".into()));
+        return Err(Erro::Falso("o pacote não tem nenhum registro".into()));
     }
     let mut vistos = std::collections::BTreeSet::new();
     let registos = p
@@ -130,8 +130,8 @@ pub fn conferir(pacote: &str, chave: &ChavePublica) -> Result<(Estado, Vec<Confe
         .enumerate()
         .map(|(i, r)| {
             let c = conferir_registo(r, &estado).map_err(|e| match e {
-                Erro::Falso(m) => Erro::Falso(format!("registo {}: {m}", i + 1)),
-                Erro::Formato(m) => Erro::Formato(format!("registo {}: {m}", i + 1)),
+                Erro::Falso(m) => Erro::Falso(format!("registro {}: {m}", i + 1)),
+                Erro::Formato(m) => Erro::Formato(format!("registro {}: {m}", i + 1)),
                 e => e,
             })?;
             if !vistos.insert(c.registo.lsn) {
@@ -154,12 +154,12 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
         }
         (None, Some(d)) => {
             let resumo = unhex(&d.record_hash)
-                .ok_or_else(|| Erro::Formato("resumo do registo inválido".into()))?;
+                .ok_or_else(|| Erro::Formato("resumo do registro inválido".into()))?;
             (Registo::so_o_lsn(d.lsn), resumo)
         }
         _ => {
             return Err(Erro::Formato(
-                "um registo traz o conteúdo ou diz que foi descartado, e só uma das coisas".into(),
+                "um registro traz o conteúdo ou diz que foi descartado, e só uma das coisas".into(),
             ))
         }
     };
@@ -182,7 +182,7 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
     }
     if p.discarded.is_some() {
         if p.opening.is_some() {
-            return Err(Erro::Falso("abertura num registo descartado".into()));
+            return Err(Erro::Falso("abertura num registro descartado".into()));
         }
         return Ok(Conferido {
             registo,
@@ -196,7 +196,7 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
         (None, true) => Conteudo::Fechado,
         (Some(_), false) => {
             return Err(Erro::Falso(
-                "abertura num registo que não está cifrado".into(),
+                "abertura num registro que não está cifrado".into(),
             ))
         }
         (Some(a), true) => {
@@ -205,7 +205,7 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
             let esperado = registo
                 .atributos
                 .get(ATRIBUTO_COMPROMISSO)
-                .ok_or_else(|| Erro::Falso("o registo provado não tem compromisso".into()))?;
+                .ok_or_else(|| Erro::Falso("o registro provado não tem compromisso".into()))?;
             if hex(&registo::compromisso(&sal, &claro)) != *esperado {
                 return Err(Erro::Falso(
                     "o conteúdo em claro não é o que foi gravado".into(),
@@ -215,7 +215,7 @@ fn conferir_registo(p: &ProvaDeRegisto, estado: &Estado) -> Result<Conferido, Er
             if (claro.id, &claro.agente, &claro.sessao)
                 != (registo.id, &registo.agente, &registo.sessao)
             {
-                return Err(Erro::Falso("a abertura é de outro registo".into()));
+                return Err(Erro::Falso("a abertura é de outro registro".into()));
             }
             Conteudo::Aberto(Box::new(claro))
         }
@@ -267,7 +267,7 @@ pub fn avancar(
         }
         if r.from_size != de {
             return Err(Erro::Formato(format!(
-                "a prova parte de {} registos e não de {de}",
+                "a prova parte de {} registros e não de {de}",
                 r.from_size
             )));
         }

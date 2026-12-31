@@ -240,7 +240,7 @@ impl Bancos {
             .await
             .map_err(|e| HeraclitusError::StorageEngine(e.to_string()))??;
         if let Err(e) = self.autenticador.utilizadores(&registo.credenciais()) {
-            tracing::error!(error = %e, "os utilizadores do registo não entraram em vigor");
+            tracing::error!(error = %e, "os usuários do registro não entraram em vigor");
         }
         let activo = |nome: &str| registo.bancos.get(nome).is_some_and(|b| !b.suspended);
         for (nome, _) in self.abertos() {
@@ -367,7 +367,7 @@ impl Bancos {
                     return;
                 };
                 if let Err(e) = b.reconciliar().await {
-                    tracing::error!(error = %e, "não se conseguiu ler o registo de bancos");
+                    tracing::error!(error = %e, "não se conseguiu ler o registro de bancos");
                 }
                 let falta = !trancar(&b.falhas).is_empty();
                 drop(b);

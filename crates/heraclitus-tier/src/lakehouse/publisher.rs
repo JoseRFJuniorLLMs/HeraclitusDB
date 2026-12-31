@@ -609,7 +609,7 @@ fn data_file_do_add(path: &str, add: &Add) -> Result<Option<IcebergDataFile>, He
         return Err(HeraclitusError::Corruption {
             context: "catálogo lakehouse".into(),
             detail: format!(
-                "Parquet vivo `{path}` tem contagem inválida: o `add` declara {rows} registos \
+                "Parquet vivo `{path}` tem contagem inválida: o `add` declara {rows} registros \
                  e a proveniência {}",
                 provenance.record_count
             ),

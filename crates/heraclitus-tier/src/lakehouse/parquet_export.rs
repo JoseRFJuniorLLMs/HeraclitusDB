@@ -242,7 +242,7 @@ pub fn export_segment_com_lote<S: BlockSource>(
         return Err(HeraclitusError::Corruption {
             context: "exportação lakehouse".into(),
             detail: format!(
-                "o footer declara {} registos, o varrimento leu {total}",
+                "o footer declara {} registros, o varrimento leu {total}",
                 provenance.record_count,
             ),
         });

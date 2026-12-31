@@ -188,7 +188,7 @@ async fn cada_orgao_so_ve_e_so_grava_o_seu() {
         nao_existe
             .message()
             .replace("01ARZ3NDEKTSV4RRFFQ69G5FAV", "X"),
-        "a recusa não pode dizer se o registo existe"
+        "a recusa não pode dizer se o registro existe"
     );
 
     // Proveniência: a da saúde responde à saúde e, a obras, como se não houvesse.

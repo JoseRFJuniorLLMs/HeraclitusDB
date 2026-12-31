@@ -432,7 +432,7 @@ impl Arvore {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Err(corrupt(
             "árvore de histórico",
-            "o ficheiro da árvore tem nós estragados; os registos não são afectados e a \
+            "o ficheiro da árvore tem nós estragados; os registros não são afectados e a \
              árvore refaz-se a partir deles",
         ))
     }
@@ -453,7 +453,7 @@ impl Arvore {
     fn caber(&self, n: u64) -> V6Result<()> {
         if n > self.folhas {
             return Err(heraclitus_core::HeraclitusError::Query(format!(
-                "a árvore de histórico tem {} registos; não há estado de {n}",
+                "a árvore de histórico tem {} registros; não há estado de {n}",
                 self.folhas
             )));
         }
@@ -473,7 +473,7 @@ impl Arvore {
         self.caber(n)?;
         if m >= n {
             return Err(heraclitus_core::HeraclitusError::Query(format!(
-                "o registo {} não está na árvore de {n}",
+                "o registro {} não está na árvore de {n}",
                 self.base + m
             )));
         }

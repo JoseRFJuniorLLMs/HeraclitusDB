@@ -1260,9 +1260,9 @@ impl Engine {
         // `append_internal`: os kinds de auditoria são reservados no `append`
         // externo (auditoria recursiva 2026-10-03, iteração 2).
         self.append_internal(e).map(|_| ()).map_err(|erro| {
-            tracing::error!(principal, %erro, "acesso não registado na auditoria");
+            tracing::error!(principal, %erro, "acesso não registrado na auditoria");
             HeraclitusError::Config(format!(
-                "a auditoria de consultas está ligada e este acesso não pôde ser registado: {erro}"
+                "a auditoria de consultas está ligada e este acesso não pôde ser registrado: {erro}"
             ))
         })
     }
@@ -1340,7 +1340,7 @@ impl Engine {
         }
         if let Err(erro) = self.append_internal(e) {
             self.limite_de_recusas.devolver(r, suprimidas);
-            tracing::error!(%erro, operacao = %r.operacao, "recusa não registada no log");
+            tracing::error!(%erro, operacao = %r.operacao, "recusa não registrada no log");
         }
     }
 
@@ -1365,7 +1365,7 @@ impl Engine {
         e.attrs.insert("from_lsn".into(), de.to_string());
         e.attrs.insert("to_lsn".into(), ate.to_string());
         if let Err(erro) = self.append_internal(e) {
-            tracing::warn!(%erro, "a falha de integridade não ficou registada na base");
+            tracing::warn!(%erro, "a falha de integridade não ficou registrada na base");
         }
     }
 
@@ -4210,19 +4210,17 @@ impl QueryBackend for Engine {
     /// H-VM, `AgentEvidence`, um `EventId` repetido, um append ainda entre o
     /// log e as views — simplesmente falta na lista, e o planner lê-o do log.
     /// Em LOG_ONLY as views não recebem nada: a lista seria toda buracos.
-    fn resident_vector_keys(
+    fn resident_vectors(
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> Result<Option<heraclitus_query::backend::ResidentVectorKeys>, HeraclitusError> {
-        if self.log_only {
-            return Ok(None);
+        visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
+        match &self.busca {
+            Some(b) if !self.log_only => b.ver_vetores(from, to, visitar),
+            _ => return Ok(false),
         }
-        Ok(self
-            .busca
-            .as_ref()
-            .map(|b| b.chaves_dos_vetores(from, to, key)))
+        Ok(true)
     }
 
     /// Range numérico (C1.6): resolvido pelo BTreeMap ordenado do índice de
@@ -4650,7 +4648,7 @@ mod tests {
                 .append(Episode::new(
                     longo.as_str(),
                     EventKind::Custom("Consulta".into()),
-                    format!("registo {i}").into_bytes(),
+                    format!("registro {i}").into_bytes(),
                 ))
                 .unwrap();
         }
@@ -7191,12 +7189,12 @@ mod tests {
             let lsn_evidencia = engine.append(evidencia).unwrap();
 
             // O indice nao tem o AgentEvidence nem os episodios sem embedding.
-            let residentes = engine
-                .resident_vector_keys(0, engine.head(), &|_, _| Some(0.0))
-                .unwrap()
-                .unwrap();
+            let mut residentes = Vec::new();
+            assert!(engine
+                .resident_vectors(0, engine.head(), &mut |l, _, _| residentes.push(l))
+                .unwrap());
             assert_eq!(residentes.len(), 300 - 28, "{formato:?}");
-            assert!(residentes.iter().all(|(l, _)| *l != lsn_evidencia));
+            assert!(residentes.iter().all(|l| *l != lsn_evidencia));
 
             // ORACULO: a mesma distancia do planner, sobre todos os episodios
             // do log, ordenada por (distancia, LSN), sem embedding no fim.

@@ -226,7 +226,7 @@ fn criar_um(
     // Numa incremental, o que se ligou já foi conferido e pode ser enorme.
     let conferencia = match &anterior {
         Some(a) => format!(
-            "incremental sobre {}: {ligados} ficheiros já lá estavam e {} são novos\n\
+            "incremental sobre {}: {ligados} arquivos já lá estavam e {} são novos\n\
              Confira a cópia inteira de vez em quando com `heraclitus backup verify`.\n",
             a.nome,
             ficheiros.len() - ligados
@@ -366,11 +366,11 @@ fn conferir_uma(copia: &Path) -> Res<String> {
     let (m, n) = conferir_ficheiros(copia, FORMATO)?;
     let payload = copia.join("data");
     let log = if m["head_lsn"] == json!(0) {
-        "a base ainda não tinha registos".into()
+        "a base ainda não tinha registros".into()
     } else {
         crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
     };
-    Ok(format!("{n} ficheiros conferem com o manifesto\n{log}\n"))
+    Ok(format!("{n} arquivos conferem com o manifesto\n{log}\n"))
 }
 
 /// `backup keys <dados> --to <pasta>`: as chaves, para outro lugar.
@@ -452,7 +452,7 @@ fn chaves_de_um(
     }
     gravar_manifesto(&copia, manifesto, &ficheiros)?;
     let texto = format!(
-        "chaves: {} ({n} ficheiros)\n\nQuem tiver esta pasta lê o conteúdo cifrado e assina em \
+        "chaves: {} ({n} arquivos)\n\nQuem tiver esta pasta lê o conteúdo cifrado e assina em \
          nome da base. Guarde-a longe da cópia dos dados.\n\nRepita depois de cada apagamento de \
          titular e destrua as anteriores: uma cópia antiga ainda tem a chave dele.\n",
         copia.display()
@@ -591,7 +591,7 @@ pub fn restaurar(
         ""
     };
     Ok(format!(
-        "restaurado em {} ({} ficheiros), tal como estava em {quando}\n{nota}{falta}",
+        "restaurado em {} ({} arquivos), tal como estava em {quando}\n{nota}{falta}",
         destino.display(),
         ficheiros.len(),
     ))
@@ -648,7 +648,7 @@ fn apagar_outra_vez(base: &Path, chaves: &Chaves) -> Res<String> {
         }
         if ilegiveis > 0 && chaves.apagamentos.is_empty() {
             nota = format!(
-                "ATENÇÃO: a base registou {ilegiveis} apagamentos de titulares que esta cópia das \
+                "ATENÇÃO: a base registrou {ilegiveis} apagamentos de titulares que esta cópia das \
                  chaves é antiga demais para ler. Esses titulares voltaram a ler-se. Repita os \
                  apagamentos ou restaure com --erasures-from\n"
             );
@@ -678,7 +678,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
     let aqui = log.estado_duravel().map_err(|e| e.to_string())?;
     if aqui.base != e.base_lsn || aqui.tamanho < e.tamanho {
         return Err(format!(
-            "o estado assinado tem {} registos e a cópia só tem {}: é anterior a ele",
+            "o estado assinado tem {} registros e a cópia só tem {}: é anterior a ele",
             e.tamanho, aqui.tamanho
         ));
     }
@@ -687,7 +687,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
         return Err("a cópia NÃO confere com o estado assinado: o histórico não é o mesmo".into());
     }
     Ok(format!(
-        "confere com o estado assinado de {}: os {} registos dele são estes\n",
+        "confere com o estado assinado de {}: os {} registros dele são estes\n",
         e.hora, e.tamanho
     ))
 }
@@ -751,7 +751,7 @@ fn nomes(dir: &Path) -> Res<Vec<String>> {
         let nome = em(dir, e)?.file_name();
         v.push(
             nome.into_string()
-                .map_err(|n| format!("nome de ficheiro ilegível: {n:?}"))?,
+                .map_err(|n| format!("nome de arquivo ilegível: {n:?}"))?,
         );
     }
     v.sort();

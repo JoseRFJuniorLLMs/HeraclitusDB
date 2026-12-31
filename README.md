@@ -167,9 +167,9 @@ heraclitus-verify prova.json --key @chave.txt
 ```text
 CONFERE
 Base heraclitusdb/cc6404353717f00ea18aacd9154615b8
-Estado assinado em 2026-12-30T21:25:55.567Z com 2 registos
+Estado assinado em 2026-12-30T21:25:55.567Z com 2 registros
 
-Registo 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
+Registro 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
   gravado em   2026-12-30T21:25:55.403Z
   agente       protocolo
   tipo         Oficio
@@ -417,7 +417,11 @@ heraclitus-intake postgres --server http://127.0.0.1:7474 --token-file writer.to
 ```
 
 A alteração e o aviso dela entram na mesma transação do PostgreSQL: ou os dois, ou nenhum. As
-alterações de uma transação entram juntas no HeraclitusDB.
+alterações de uma transação entram juntas no HeraclitusDB; as de mais de mil linhas entram por
+partes, em ordem. As versões de cada linha entram na ordem em que aconteceram.
+
+Se já tinha instalado a captura com uma versão de teste da 4, rode de novo o SQL de
+`postgres-sql`: ele cria um índice novo na tabela de saída e não apaga nada.
 
 ### HTTP e gRPC diretos
 
@@ -792,7 +796,9 @@ Encontrou uma falha? Não abra uma issue pública: siga a [política de seguran�
 
 ## Licença
 
-[GPL-2.0-only](LICENSE). Pode usar, estudar, modificar e redistribuir, nos termos dela.
+[GPL-2.0-only](LICENSE), com uma [exceção](GPL-EXCEPTION.md) que permite ligar e distribuir o
+programa junto com bibliotecas sob a Apache 2.0. Pode usar, estudar, modificar e redistribuir, nos
+termos delas.
 
 ## Autoria
 

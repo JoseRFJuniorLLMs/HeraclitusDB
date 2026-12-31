@@ -388,7 +388,7 @@ enum AgentCmd {
 enum PolicyCmd {
     /// Lê e valida um documento `agent-policy-v1`, sem activar nada.
     Validate { file: PathBuf },
-    /// Reavalia o histórico já registado com uma policy candidata.
+    /// Reavalia o histórico já registrado com uma policy candidata.
     Simulate {
         file: PathBuf,
         #[arg(long, default_value = "./data")]

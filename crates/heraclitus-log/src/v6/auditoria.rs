@@ -137,7 +137,7 @@ fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRa
                     return Err(falha(
                         g.generation,
                         format!(
-                            "{} não tem os bytes que o catálogo registou",
+                            "{} não tem os bytes que o catálogo registrou",
                             caminho.display()
                         ),
                     ));
@@ -159,7 +159,7 @@ fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRa
                     return Err(falha(
                         g.generation,
                         format!(
-                            "os registos de {} não reproduzem a raiz do catálogo{}{}",
+                            "os registros de {} não reproduzem a raiz do catálogo{}{}",
                             caminho.display(),
                             if r.notes.is_empty() { "" } else { ": " },
                             r.notes.join("; ")
@@ -184,7 +184,7 @@ fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRa
     let mut registos_por_selar = 0u64;
     if let Some((id, caminho)) = inventario.active.first() {
         if is_crash_stub(caminho)? {
-            notas.push("o segmento aberto não tem cabeçalho completo e não tem registos".into());
+            notas.push("o segmento aberto não tem cabeçalho completo e não tem registros".into());
         } else {
             let scan = scan_raw_segment(caminho)?;
             if let Some(motivo) = rasgo_corrompido(caminho, &scan)? {

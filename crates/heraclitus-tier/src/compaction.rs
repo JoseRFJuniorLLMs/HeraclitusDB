@@ -218,7 +218,7 @@ impl ColdTierV6 {
             || outcome.footer.max_lsn != receipt.last_lsn
         {
             return Err(corrupt(format!(
-                "§190: o repack alterou o histórico ({} registos [{}, {}] → {} registos [{}, {}])",
+                "§190: o repack alterou o histórico ({} registros [{}, {}] → {} registros [{}, {}])",
                 receipt.record_count,
                 receipt.first_lsn,
                 receipt.last_lsn,

@@ -329,7 +329,7 @@ pub fn utilizadores(l: &Ligacao, cmd: Utilizadores) -> Res<String> {
             }
             let destino = Destino::novo(token_to)?;
             let r = destino.guardar(pedir(l, None, "user-create", &pedido.to_string()))?;
-            return Ok(format!("utilizador '{name}' criado; {r}"));
+            return Ok(format!("usuário '{name}' criado; {r}"));
         }
         Utilizadores::Token { name, token_to } => {
             let destino = Destino::novo(token_to)?;
@@ -341,7 +341,7 @@ pub fn utilizadores(l: &Ligacao, cmd: Utilizadores) -> Res<String> {
         Utilizadores::Remove { name } => ("user-remove", name, "removido"),
     };
     pedir(l, None, op, &nome)?;
-    Ok(format!("utilizador '{nome}' {feito}"))
+    Ok(format!("usuário '{nome}' {feito}"))
 }
 
 pub fn retencao(l: &Ligacao, banco: Option<&str>, cmd: Retencao) -> Res<String> {
@@ -392,7 +392,7 @@ pub fn retencao(l: &Ligacao, banco: Option<&str>, cmd: Retencao) -> Res<String> 
             let v = pedir(l, banco, "retention-run", "")?;
             let e = &v["erased"];
             format!(
-                "{}\n\napagados do disco: {} registos, {} bytes; segmentos em suspensão legal: {}; \
+                "{}\n\napagados do disco: {} registros, {} bytes; segmentos em suspensão legal: {}; \
                  no arquivo frio: {}",
                 apanhados(&v),
                 texto(&e["records"]),

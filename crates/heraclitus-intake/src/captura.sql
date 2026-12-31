@@ -24,6 +24,10 @@ create table if not exists heraclitus.outbox (
     error text
 );
 
+-- Para juntar as linhas de cada transação sem varrer a tabela, por maior que ela
+-- esteja depois de uma paragem.
+create index if not exists outbox_tx on heraclitus.outbox (tx, id);
+
 create or replace function heraclitus.capture() returns trigger
 language plpgsql security definer set search_path = pg_catalog as $$
 declare

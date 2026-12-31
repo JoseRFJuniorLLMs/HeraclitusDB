@@ -321,7 +321,7 @@ impl ColdTier {
             return Err(HeraclitusError::Corruption {
                 context: "tier compact_cold".into(),
                 detail: format!(
-                    "objeto frio {} não bate com o recibo de origem                      (registos {count}/{}, raiz {}/{}) — recusa recompactar corrupção",
+                    "objeto frio {} não bate com o recibo de origem                      (registros {count}/{}, raiz {}/{}) — recusa recompactar corrupção",
                     receipt.object_path,
                     receipt.record_count,
                     hex(&root),
@@ -494,7 +494,7 @@ impl ColdTier {
             return Err(HeraclitusError::Corruption {
                 context: receipt.object_path.clone(),
                 detail: format!(
-                    "objeto cold não confere com o recibo (registos {count}≠{}; root {}≠{})",
+                    "objeto cold não confere com o recibo (registros {count}≠{}; root {}≠{})",
                     receipt.record_count,
                     hex(&root),
                     receipt.blake3_root

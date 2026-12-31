@@ -153,18 +153,18 @@ impl QueryBackend for ComAlcance<'_> {
             r
         }))
     }
-    fn resident_vector_keys(
+    fn resident_vectors(
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
+        visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
         // O top-k escolhe pelas chaves antes de ler: sem saber quais são
         // visíveis, escolheria registos que depois desaparecem.
         if self.alcance.limitado() {
-            return Ok(None);
+            return Ok(false);
         }
-        self.be.resident_vector_keys(from, to, key)
+        self.be.resident_vectors(from, to, visitar)
     }
     fn recall(
         &self,

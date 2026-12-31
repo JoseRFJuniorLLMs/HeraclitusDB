@@ -69,7 +69,7 @@ impl Regra {
             return mau("o prazo mínimo é um dia");
         }
         if self.kind.is_none() && self.attr.is_none() {
-            return mau("diga o tipo de registo, um atributo, ou os dois");
+            return mau("diga o tipo de registro, um atributo, ou os dois");
         }
         // O que o índice não guarda obrigava a ler o log inteiro em cada passagem, e
         // uma regra que nunca apanha nada parecia estar a funcionar.
@@ -84,7 +84,7 @@ impl Regra {
         if let Some(kind) = &self.kind {
             let e = Episode::new("", EventKind::Custom(kind.clone()), Vec::new());
             if nunca_sai(&e) {
-                return mau(&format!("os registos do tipo {kind} nunca se descartam"));
+                return mau(&format!("os registros do tipo {kind} nunca se descartam"));
             }
         }
         Ok(())
@@ -334,7 +334,7 @@ impl Engine {
                     regra = %feito.rule,
                     registos = feito.records,
                     guardados = feito.kept,
-                    "retenção: registos descartados"
+                    "retenção: registros descartados"
                 );
             }
             resultado.push(feito);

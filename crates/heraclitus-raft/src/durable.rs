@@ -751,7 +751,7 @@ impl FileRaftLog {
                     // re-replica dos pares) em vez de perder entradas em silêncio.
                     return Err(StorageError::from(StorageIOError::read_logs(io_err(
                         format!(
-                            "registo corrupto no WAL raft (offset {pos}, {len} bytes): {e}; \
+                            "registro corrupto no WAL raft (offset {pos}, {len} bytes): {e}; \
                              recuso truncar — apagar o diretório raft e re-replicar"
                         ),
                     ))));

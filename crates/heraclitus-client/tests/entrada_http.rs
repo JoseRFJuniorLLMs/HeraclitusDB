@@ -255,7 +255,7 @@ async fn a_documentacao_diz_a_verdade() {
         })
     };
     let chefe = como("chefe");
-    let primeiro = json!({"agent_id": "a", "content": "o registo 0"});
+    let primeiro = json!({"agent_id": "a", "content": "o registro 0"});
     assert_eq!(chefe.post("/v1/events", primeiro).await.0, 201);
     let mut n = 0;
     // Do fim para o princípio: as partes de um arquivo antes de o concluir.

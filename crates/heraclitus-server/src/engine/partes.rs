@@ -40,7 +40,7 @@ fn envio_de(quem: &Principal, envio: &str) -> Result<String, HeraclitusError> {
             "o identificador do envio tem de ter 1 a 128 bytes".into()
         ));
     }
-    let mut h = blake3::Hasher::new_derive_key("heraclitus 2026 envio de ficheiro v1");
+    let mut h = blake3::Hasher::new_derive_key("heraclitus 2026 envio de arquivo v1");
     h.update(&(quem.name.len() as u64).to_le_bytes());
     h.update(quem.name.as_bytes());
     h.update(envio.as_bytes());
@@ -147,11 +147,11 @@ impl Engine {
         let mut p = c.registo;
         if !p.chave.is_empty() {
             return Err(mau(
-                "o envio já é a chave de idempotência de um ficheiro; não indique outra".into(),
+                "o envio já é a chave de idempotência de um arquivo; não indique outra".into(),
             ));
         }
         if !p.episodio.content.is_empty() {
-            return Err(mau("o conteúdo de um ficheiro vai nas partes".into()));
+            return Err(mau("o conteúdo de um arquivo vai nas partes".into()));
         }
         let gravadas = self.partes_gravadas(quem, &c.envio)?;
         if let Some(n) = (1..=c.partes).find(|n| gravadas.binary_search(n).is_err()) {
@@ -209,20 +209,20 @@ impl Engine {
         let e = lida.filter(|e| !self.descartado(lsn) && !descartado(e));
         let e = e.ok_or_else(|| {
             mau(
-                "a retenção já descartou o conteúdo deste ficheiro; a prova dele continua a valer"
+                "a retenção já descartou o conteúdo deste arquivo; a prova dele continua a valer"
                     .into(),
             )
         })?;
         legivel(&e)?;
         if !parte(&e) || e.attrs.get(PARTE_ATTR).is_none_or(|x| x != envio) {
             return Err(HeraclitusError::Corruption {
-                context: "ficheiro em partes".into(),
-                detail: format!("o LSN {lsn} não é uma parte deste ficheiro"),
+                context: "arquivo em partes".into(),
+                detail: format!("o LSN {lsn} não é uma parte deste arquivo"),
             });
         }
         if e.agent_id != agente {
             return Err(mau(format!(
-                "as partes são do titular '{}', e o registo é de '{agente}'",
+                "as partes são do titular '{}', e o registro é de '{agente}'",
                 e.agent_id
             )));
         }
@@ -243,8 +243,8 @@ impl Engine {
             return Ok(None);
         };
         let ficheiro = Ficheiro::ler(&e).ok_or_else(|| HeraclitusError::Corruption {
-            context: "ficheiro em partes".into(),
-            detail: format!("o registo {lsn} não descreve um ficheiro"),
+            context: "arquivo em partes".into(),
+            detail: format!("o registro {lsn} não descreve um arquivo"),
         })?;
         Ok(Some(Aberto {
             ficheiro,
@@ -259,7 +259,7 @@ impl Engine {
         let dados = self.conteudo_da_parte(lsn, &f.envio, &f.agente)?;
         if dados.len() as u64 != tamanho {
             return Err(HeraclitusError::Corruption {
-                context: "ficheiro em partes".into(),
+                context: "arquivo em partes".into(),
                 detail: format!("a parte no LSN {lsn} não tem {tamanho} bytes"),
             });
         }
@@ -418,7 +418,7 @@ pub(crate) mod tests {
         assert_eq!(f.onde(tudo.len() as u64).0, 3);
         assert!(
             e.ficheiro(&ana, 0).unwrap().is_none(),
-            "uma parte não é um ficheiro"
+            "uma parte não é um arquivo"
         );
 
         // Ninguém escreve à mão um registo que aponte para partes de outro.

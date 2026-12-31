@@ -135,7 +135,7 @@ fn um_segmento_selado_da_prova_que_fecha() {
     }
     assert!(
         provadas > 0,
-        "nenhum registo ficou provável — o segmento não selou"
+        "nenhum registro ficou provável — o segmento não selou"
     );
 }
 

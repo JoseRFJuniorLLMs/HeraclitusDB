@@ -11,7 +11,7 @@ que cada uma tem de dar.
 ## O que fica provado
 
 Com um pacote e a chave pública da base, obtida por outro canal, fica provado que
-**quem tem a chave privada assinou um histórico em que este registo, com estes bytes,
+**quem tem a chave privada assinou um histórico em que este registro, com estes bytes,
 está nesta posição**.
 
 Com dois estados, fica provado que o segundo só acrescentou ao primeiro.
@@ -25,9 +25,9 @@ Não fica provado:
   até dois auditores compararem os seus estados (`heraclitus-auditor compare`);
 - que nada foi omitido **antes** do primeiro estado que alguém guardou.
 
-## 1. O registo canónico
+## 1. O registro canónico
 
-Os bytes de um registo, por esta ordem. Os inteiros são little-endian; `varint` é
+Os bytes de um registro, por esta ordem. Os inteiros são little-endian; `varint` é
 LEB128 sem sinal, na forma mais curta; `blob` é um `varint` com o tamanho e os bytes;
 `texto` é um `blob` em UTF-8; `opcional` é um byte `0`, ou `1` seguido do valor.
 
@@ -48,26 +48,26 @@ LEB128 sem sinal, na forma mais curta; `blob` é um `varint` com o tamanho e os 
 | `valido_de` | opcional u64 | milissegundos desde 1970 |
 | `valido_ate` | opcional u64 | |
 
-Um registo tem de acabar aqui. Bytes a mais, um `varint` comprido, atributos fora de
+Um registro tem de acabar aqui. Bytes a mais, um `varint` comprido, atributos fora de
 ordem ou um tipo desconhecido fazem dele ilegível.
 
-O **resumo** do registo é
+O **resumo** do registro é
 
 ```text
-resumo = BLAKE3("HRKL6:CANONICAL_RECORD:V1" || registo)
+resumo = BLAKE3("HRKL6:CANONICAL_RECORD:V1" || registro)
 ```
 
 ## 2. A árvore
 
-É a do RFC 9162 (a mesma do RFC 6962), com SHA-256, sobre todos os registos da base
-por ordem de LSN. O dado de cada folha é o resumo do registo:
+É a do RFC 9162 (a mesma do RFC 6962), com SHA-256, sobre todos os registros da base
+por ordem de LSN. O dado de cada folha é o resumo do registro:
 
 ```text
 folha = SHA-256(0x00 || resumo)
 nó    = SHA-256(0x01 || esquerda || direita)
 ```
 
-A folha 0 é o registo de LSN `base-lsn`; o índice de um registo é `lsn - base-lsn`. As
+A folha 0 é o registro de LSN `base-lsn`; o índice de um registro é `lsn - base-lsn`. As
 provas de inclusão e de consistência conferem-se com os algoritmos das secções 2.1.3.2
 e 2.1.4.2 do RFC 9162. A raiz da árvore vazia é `SHA-256("")`.
 
@@ -87,8 +87,8 @@ time 2026-12-30T21:19:35.009Z
 ```
 
 1. a origem, `heraclitusdb/` e o identificador da base;
-2. quantos registos tem;
-3. a raiz da árvore com esses registos, em base64;
+2. quantos registros tem;
+3. a raiz da árvore com esses registros, em base64;
 4. linhas de extensão: `base-lsn` é obrigatória, `time` é informativa, e as que não se
    conhecem ignoram-se;
 5. uma linha vazia, e uma linha por assinatura, que começa por `— ` (U+2014 e um
@@ -109,7 +109,7 @@ em hexadecimal na chave escrita, e em bytes na assinatura.
 
 ## 4. O pacote de evidência
 
-Um objeto JSON. Um comprovante é um pacote com um registo. Um campo desconhecido, ou
+Um objeto JSON. Um comprovante é um pacote com um registro. Um campo desconhecido, ou
 outro `format`, faz dele ilegível: quem confere não pode dizer que sim a uma coisa que
 não percebeu.
 
@@ -118,10 +118,10 @@ não percebeu.
   "format": "heraclitusdb/evidence/v1",
   "state": "<a nota da secção 3>",
   "records": [
-    { "record": "<registo canónico, em base64>",
+    { "record": "<registro canónico, em base64>",
       "path": ["<nó, em hexadecimal>", "..."],
       "opening": { "salt": "<16 bytes, em hexadecimal>",
-                   "record": "<registo em claro, em base64>" } }
+                   "record": "<registro em claro, em base64>" } }
   ]
 }
 ```
@@ -129,29 +129,29 @@ não percebeu.
 Para conferir:
 
 1. a assinatura de `state` (secção 3);
-2. há pelo menos um registo, e nenhum LSN vem duas vezes;
-3. para cada um, ler o registo canónico, calcular o resumo, e conferir a inclusão no
+2. há pelo menos um registro, e nenhum LSN vem duas vezes;
+3. para cada um, ler o registro canónico, calcular o resumo, e conferir a inclusão no
    índice `lsn - base-lsn`, com o tamanho e a raiz do estado, por `path`;
 4. a abertura, se houver.
 
 Tudo o que se mostra tira-se de `record`. O pacote não traz uma segunda cópia legível,
 que alguém pudesse trocar.
 
-### Registos cifrados
+### Registros cifrados
 
-Com cifra em repouso, o que está no log, e na árvore, é o registo cifrado: tem o
+Com cifra em repouso, o que está no log, e na árvore, é o registro cifrado: tem o
 atributo `__heraclitus_encrypted_fields_v1`, e o conteúdo e os outros atributos não se
-leem. Traz em claro um compromisso com o registo original:
+leem. Traz em claro um compromisso com o registro original:
 
 ```text
-__heraclitus_commitment = hex(BLAKE3("HRKL6:COMMITMENT:V1" || sal || registo em claro))
+__heraclitus_commitment = hex(BLAKE3("HRKL6:COMMITMENT:V1" || sal || registro em claro))
 ```
 
-`opening` abre-o: `sal` e o registo em claro, nos bytes da secção 1, com `lsn` a zero.
+`opening` abre-o: `sal` e o registro em claro, nos bytes da secção 1, com `lsn` a zero.
 Confere-se que o resultado é igual ao atributo, e que `id`, `agente` e `sessao` são os
-do registo provado. Uma abertura num registo que não está cifrado é erro.
+do registro provado. Uma abertura num registro que não está cifrado é erro.
 
-Sem `opening`, prova-se que o registo existe, e não o que diz. É assim que fica a prova
+Sem `opening`, prova-se que o registro existe, e não o que diz. É assim que fica a prova
 de um titular apagado: o servidor já não a consegue abrir. Uma cópia com a abertura que
 alguém tenha guardado continua a abrir-se.
 
@@ -184,7 +184,7 @@ nunca os dois.
 }
 ```
 
-Quem tem guardado um estado de `m` registos confere, por esta ordem:
+Quem tem guardado um estado de `m` registros confere, por esta ordem:
 
 1. as trocas de chave, a partir da chave que conhece (abaixo);
 2. a assinatura de `state`;

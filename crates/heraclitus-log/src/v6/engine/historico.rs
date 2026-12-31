@@ -210,7 +210,7 @@ impl V6Log {
                 if !arvore.corrigir(&picos, &trocas)? {
                     return Err(corrupt(
                         "árvore de histórico",
-                        "os registos que estão no log não são os que foram gravados",
+                        "os registros que estão no log não são os que foram gravados",
                     ));
                 }
                 let n = trocas.len() as u64;
@@ -230,13 +230,13 @@ impl V6Log {
             let arvore = self.arvore()?;
             for (lsn, hash) in &hashes {
                 if *lsn != proximo {
-                    return Err(corrupt("árvore de histórico", "faltam registos no log"));
+                    return Err(corrupt("árvore de histórico", "faltam registros no log"));
                 }
                 arvore.comparar_nos(&mut picos, hash, &mut trocas)?;
                 proximo += 1;
             }
             if hashes.is_empty() {
-                return Err(corrupt("árvore de histórico", "faltam registos no log"));
+                return Err(corrupt("árvore de histórico", "faltam registros no log"));
             }
         }
     }
@@ -274,7 +274,7 @@ impl V6Log {
             if arvore.proximo_lsn() < duravel {
                 arvore.raiz(0)?;
                 return Err(HeraclitusError::NotReady(format!(
-                    "a árvore de histórico ainda está a ser construída: {} de {duravel} registos",
+                    "a árvore de histórico ainda está a ser construída: {} de {duravel} registros",
                     arvore.proximo_lsn()
                 )));
             }
@@ -315,7 +315,7 @@ impl V6Log {
                     if !a.confere(lsn, &hash)? {
                         return Err(corrupt(
                             "árvore de histórico",
-                            format!("o registo {lsn} não é o que foi gravado"),
+                            format!("o registro {lsn} não é o que foi gravado"),
                         ));
                     }
                     Ok(caminho)

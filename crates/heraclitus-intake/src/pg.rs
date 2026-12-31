@@ -4,18 +4,47 @@
 //! Aqui lê-se essa tabela por ordem, grava-se na base, e só depois se apaga. Não há
 //! um "último número lido": uma transação que confirme tarde aparece na volta
 //! seguinte, por mais baixo que seja o número dela.
+//!
+//! As transações saem pela ordem da **última** linha de cada uma, e não da primeira.
+//! Quem muda uma linha que outra transação mudou só o consegue depois de ela
+//! confirmar, e por isso recebe um número acima de todos os dela: por esta ordem, as
+//! versões de cada linha entram na base como aconteceram.
 
-use crate::envio::{Falha, Grupo, Origem, MAX_LOTE};
+use crate::envio::{Falha, Grupo, Origem, MAX_BYTES, MAX_LOTE};
 use heraclitus_proto::json::Evento;
 use serde::Serialize;
 use serde_json::{value::RawValue, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_postgres::{Client, Config};
 
 /// Impede dois processos de lerem a mesma tabela de saída.
 const TRANCA: i64 = 0x4845_5241_434c_4954; // "HERACLIT"
+
+/// Quantas linhas se olham de cada vez para escolher as transações que se seguem.
+const JANELA: i64 = 10_000;
+
+/// Acima disto uma transação não cabe num pedido, que o servidor limita a 64 MiB, e
+/// entra aos pedaços.
+const MAX_ATOMICO: usize = 48 << 20;
+
+/// As transações que acabam dentro da janela, pela ordem da última linha. Uma que
+/// continue para lá dela espera: à frente pode haver outras que têm de ir primeiro.
+const PLANO: &str = "\
+    with janela as materialized ( \
+        select id, tx, coalesce(pg_column_size(new), 0) + coalesce(pg_column_size(old), 0) as peso \
+        from heraclitus.outbox where error is null order by id limit $1), \
+    fim as (select max(id) as id, count(*) as linhas from janela) \
+    select j.tx, count(*), sum(j.peso)::bigint, f.linhas, \
+        exists (select 1 from heraclitus.outbox o where o.tx = j.tx and o.error is not null), \
+        exists (select 1 from heraclitus.outbox o \
+                where o.tx = j.tx and o.id > f.id and o.error is null) \
+    from janela j cross join fim f group by j.tx, f.id, f.linhas order by max(j.id)";
+
+const COLUNAS: &str = "id, tx, uid::text, \
+    to_char(at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') as em, \
+    who, rel, op, key, new::text as novo, old::text as velho";
 
 /// O SQL que o administrador corre para capturar `tabelas`. Cada uma é
 /// `esquema.tabela:chave[,chave...]`.
@@ -186,12 +215,45 @@ fn iso(d: String) -> String {
     }
 }
 
+/// Uma transação confirmada no PostgreSQL e por levar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Transacao {
+    tx: i64,
+    linhas: usize,
+    /// Bytes no PostgreSQL, comprimidos: menos do que o que se vai ler.
+    peso: usize,
+    /// Tem linhas postas de lado: o resto já não é a transação inteira.
+    partida: bool,
+}
+
+impl Transacao {
+    /// Não cabe num lote: vai por páginas, e só se apaga quando a última entrou. A
+    /// meio, o que sobrasse na tabela parecia uma transação pequena, e depois de um
+    /// reinício ia num lote que a base recusa, por já ter parte dele.
+    fn grande(&self) -> bool {
+        self.linhas > MAX_LOTE || self.peso > MAX_ATOMICO || self.partida
+    }
+}
+
+/// Uma transação grande a caminho, e o que a base já tem dela.
+#[derive(Debug, Clone, Copy)]
+struct Grande {
+    tx: i64,
+    ate: i64,
+}
+
 pub struct Saida {
     config: Config,
     ca: Option<Vec<u8>>,
     mapa: Mapa,
     intervalo: Duration,
     ligada: Option<Client>,
+    /// As próximas transações, por ordem.
+    plano: VecDeque<Transacao>,
+    grande: Option<Grande>,
+    /// Grupos entregues que ainda não voltaram. Se sobra algum, a volta falhou a
+    /// meio e o plano já não serve.
+    fora: usize,
 }
 
 impl Saida {
@@ -216,6 +278,9 @@ impl Saida {
             mapa,
             intervalo,
             ligada: None,
+            plano: VecDeque::new(),
+            grande: None,
+            fora: 0,
         })
     }
 
@@ -261,6 +326,11 @@ impl Saida {
                 "outro heraclitus-intake já lê esta base; este fica à espera".into(),
             ));
         }
+        // As estatísticas de uma fila que ora está vazia ora enorme enganam o
+        // planeador, e aqui há sempre um índice que serve.
+        c.batch_execute("set enable_seqscan = off")
+            .await
+            .map_err(passa)?;
         c.query("select id, error from heraclitus.outbox limit 0", &[])
             .await
             .map_err(|e| {
@@ -287,39 +357,124 @@ impl Saida {
             .ok_or_else(|| Falha::Passageira("sem ligação".into()))
     }
 
-    /// Uma transação inteira, por ordem; as mais antigas primeiro.
-    async fn ler(&mut self) -> Result<Vec<Linha>, Falha> {
-        let c = self.cliente().await?;
-        // `bigint` e não `limit` na de fora: uma transação nunca sai cortada.
-        let linhas = c
-            .query(
-                "select id, tx, uid::text, \
-                        to_char(at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
-                        who, rel, op, key, new::text, old::text \
-                 from heraclitus.outbox \
-                 where error is null and tx in ( \
-                     select tx from heraclitus.outbox where error is null order by id limit $1) \
-                 order by id",
-                &[&(MAX_LOTE as i64)],
-            )
-            .await
-            .map_err(|e| Falha::Passageira(porque(&e)))?;
-        Ok(linhas
-            .iter()
-            .map(|l| Linha {
-                id: l.get(0),
-                tx: l.get(1),
-                uid: l.get(2),
-                em: l.get(3),
-                quem: l.get(4),
-                rel: l.get(5),
-                op: l.get(6),
-                chave: l.get(7),
-                novo: cru(l.get(8)),
-                velho: cru(l.get(9)),
-            })
-            .collect())
+    async fn perguntar(
+        &mut self,
+        sql: &str,
+        com: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Vec<tokio_postgres::Row>, Falha> {
+        let r = self.cliente().await?.query(sql, com).await;
+        r.map_err(|e| Falha::Passageira(porque(&e)))
     }
+
+    /// Escolhe as próximas transações. Vazio se não há nada por levar.
+    async fn planear(&mut self) -> Result<(), Falha> {
+        let mut janela = JANELA;
+        loop {
+            let v = self.perguntar(PLANO, &[&janela]).await?;
+            let cheia = v.first().is_some_and(|l| l.get::<_, i64>(3) == janela);
+            self.plano = v
+                .iter()
+                .filter(|l| !l.get::<_, bool>(5))
+                .map(|l| Transacao {
+                    tx: l.get(0),
+                    linhas: l.get::<_, i64>(1) as usize,
+                    peso: l.get::<_, i64>(2) as usize,
+                    partida: l.get(4),
+                })
+                .collect();
+            if !self.plano.is_empty() || !cheia {
+                return Ok(());
+            }
+            // Nenhuma acaba aqui: há uma maior do que a janela.
+            janela *= 2;
+        }
+    }
+
+    /// A página seguinte da transação grande. No fim, apaga-a.
+    async fn pagina(&mut self, g: Grande) -> Result<Vec<Linha>, Falha> {
+        let sql = format!(
+            "select {COLUNAS} from ( \
+                 select *, sum(peso) over (order by id) - peso as antes from ( \
+                     select *, coalesce(pg_column_size(new), 0) \
+                             + coalesce(pg_column_size(old), 0) as peso \
+                     from heraclitus.outbox \
+                     where tx = $1 and id > $2 and error is null order by id limit $3) p) q \
+             where antes < $4::bigint order by id"
+        );
+        let v = self
+            .perguntar(
+                &sql,
+                &[&g.tx, &g.ate, &(MAX_LOTE as i64), &(MAX_BYTES as i64)],
+            )
+            .await?;
+        if v.is_empty() {
+            self.perguntar(
+                "delete from heraclitus.outbox where tx = $1 and id <= $2 and error is null",
+                &[&g.tx, &g.ate],
+            )
+            .await?;
+            self.grande = None;
+        }
+        Ok(v.iter().map(linha).collect())
+    }
+
+    /// As próximas transações pequenas, até encher um lote.
+    async fn pequenas(&mut self) -> Result<Vec<Grupo<Vec<i64>>>, Falha> {
+        let (mut txs, mut linhas, mut peso) = (Vec::new(), 0, 0);
+        while let Some(t) = self.plano.front().filter(|t| !t.grande()) {
+            linhas += t.linhas;
+            peso += t.peso;
+            if !txs.is_empty() && (linhas > MAX_LOTE || peso > MAX_BYTES) {
+                break;
+            }
+            txs.push(t.tx);
+            self.plano.pop_front();
+        }
+        let sql = format!(
+            "select {COLUNAS} from heraclitus.outbox \
+             where tx = any($1) and error is null order by id"
+        );
+        let v = self.perguntar(&sql, &[&txs]).await?;
+        let mut grupos = agrupar(&txs, v.iter().map(linha).collect(), |l| self.mapa.evento(l));
+        // Só depois de a ler se sabe quanto pesa. O que vem antes dela vai já.
+        if let Some(i) = grupos.iter().position(|(_, g)| peso_de(g) > MAX_ATOMICO) {
+            if i == 0 {
+                self.grande = Some(Grande {
+                    tx: grupos[0].0,
+                    ate: 0,
+                });
+            }
+            // As de trás voltam no plano seguinte.
+            self.plano.clear();
+            grupos.truncate(i);
+        }
+        Ok(grupos.into_iter().map(|(_, g)| g).collect())
+    }
+}
+
+fn linha(l: &tokio_postgres::Row) -> Linha {
+    Linha {
+        id: l.get(0),
+        tx: l.get(1),
+        uid: l.get(2),
+        em: l.get(3),
+        quem: l.get(4),
+        rel: l.get(5),
+        op: l.get(6),
+        chave: l.get(7),
+        novo: cru(l.get(8)),
+        velho: cru(l.get(9)),
+    }
+}
+
+fn peso_de(g: &Grupo<Vec<i64>>) -> usize {
+    let conteudo = |e: &Evento| {
+        e.content
+            .as_ref()
+            .and_then(Value::as_str)
+            .map_or(0, str::len)
+    };
+    g.eventos.iter().map(|e| conteudo(e) + 1024).sum()
 }
 
 fn cru(s: Option<String>) -> Option<Box<RawValue>> {
@@ -340,78 +495,92 @@ impl Origem for Saida {
     type Marca = Vec<i64>;
 
     async fn proximos(&mut self) -> Result<Vec<Grupo<Vec<i64>>>, Falha> {
-        let linhas = loop {
-            let v = self.ler().await?;
-            if !v.is_empty() {
-                break v;
+        if std::mem::take(&mut self.fora) > 0 {
+            self.plano.clear();
+        }
+        let grupos = loop {
+            if let Some(g) = self.grande {
+                let v = self.pagina(g).await?;
+                if v.is_empty() {
+                    continue;
+                }
+                break v
+                    .into_iter()
+                    .map(|l| Grupo {
+                        marca: vec![l.id],
+                        eventos: vec![self.mapa.evento(l)],
+                        atomico: false,
+                    })
+                    .collect();
             }
-            tokio::time::sleep(self.intervalo).await;
+            match self.plano.front().copied() {
+                Some(t) if t.grande() => {
+                    self.plano.pop_front();
+                    self.grande = Some(Grande { tx: t.tx, ate: 0 });
+                }
+                Some(_) => {
+                    let v = self.pequenas().await?;
+                    if !v.is_empty() {
+                        break v;
+                    }
+                }
+                None => {
+                    self.planear().await?;
+                    if self.plano.is_empty() {
+                        tokio::time::sleep(self.intervalo).await;
+                    }
+                }
+            }
         };
-        Ok(agrupar(linhas, |l| self.mapa.evento(l)))
+        self.fora = grupos.len();
+        Ok(grupos)
     }
 
     async fn confirmar(&mut self, marcas: Vec<Vec<i64>>) -> Result<(), Falha> {
         let ids = marcas.concat();
-        self.cliente()
-            .await?
-            .execute("delete from heraclitus.outbox where id = any($1)", &[&ids])
-            .await
-            .map(|_| ())
-            .map_err(|e| Falha::Passageira(porque(&e)))
+        if let Some(g) = &mut self.grande {
+            // Fica na tabela até a transação acabar; basta lembrar onde se vai.
+            g.ate = ids.iter().copied().fold(g.ate, i64::max);
+        } else {
+            self.perguntar("delete from heraclitus.outbox where id = any($1)", &[&ids])
+                .await?;
+        }
+        self.fora -= marcas.len();
+        Ok(())
     }
 
     async fn rejeitar(&mut self, g: Grupo<Vec<i64>>, motivo: &str) -> Result<(), Falha> {
-        self.cliente()
-            .await?
-            .execute(
-                "update heraclitus.outbox set error = $2 where id = any($1)",
-                &[&g.marca, &motivo],
-            )
-            .await
-            .map(|_| ())
-            .map_err(|e| Falha::Passageira(porque(&e)))
+        self.perguntar(
+            "update heraclitus.outbox set error = $2 where id = any($1)",
+            &[&g.marca, &motivo],
+        )
+        .await?;
+        self.fora -= 1;
+        Ok(())
     }
 }
 
-/// Uma transação do PostgreSQL entra inteira ou não entra. As que passam do
-/// tamanho de um lote entram aos pedaços, por ordem; `pg_tx` continua a juntá-las.
-fn agrupar(linhas: Vec<Linha>, evento: impl Fn(Linha) -> Evento) -> Vec<Grupo<Vec<i64>>> {
-    let mut quantas = std::collections::HashMap::new();
-    for l in &linhas {
-        *quantas.entry(l.tx).or_insert(0usize) += 1;
-    }
-    let mut grupos: Vec<(i64, Grupo<Vec<i64>>)> = Vec::new();
-    let mut de_tx = std::collections::HashMap::new();
+/// Uma transação do PostgreSQL entra inteira ou não entra. As linhas vêm por `id`; as
+/// transações saem pela ordem de `txs`.
+fn agrupar(
+    txs: &[i64],
+    linhas: Vec<Linha>,
+    evento: impl Fn(Linha) -> Evento,
+) -> Vec<(i64, Grupo<Vec<i64>>)> {
+    let mut de_tx: HashMap<i64, Grupo<Vec<i64>>> = HashMap::new();
     for l in linhas {
-        let (id, tx) = (l.id, l.tx);
-        let e = evento(l);
-        let atomico = (2..=MAX_LOTE).contains(&quantas[&tx]);
-        let i = *de_tx.entry(tx).or_insert_with(|| {
-            grupos.push((
-                tx,
-                Grupo {
-                    marca: vec![],
-                    eventos: vec![],
-                    atomico,
-                },
-            ));
-            grupos.len() - 1
+        let g = de_tx.entry(l.tx).or_insert_with(|| Grupo {
+            marca: vec![],
+            eventos: vec![],
+            atomico: false,
         });
-        if atomico || grupos[i].1.eventos.is_empty() {
-            grupos[i].1.marca.push(id);
-            grupos[i].1.eventos.push(e);
-        } else {
-            grupos.push((
-                tx,
-                Grupo {
-                    marca: vec![id],
-                    eventos: vec![e],
-                    atomico: false,
-                },
-            ));
-        }
+        g.marca.push(l.id);
+        g.eventos.push(evento(l));
+        g.atomico = g.eventos.len() > 1;
     }
-    grupos.into_iter().map(|(_, g)| g).collect()
+    txs.iter()
+        .filter_map(|tx| Some((*tx, de_tx.remove(tx)?)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -443,19 +612,24 @@ mod tests {
             agent_id: l.id.to_string(),
             ..Default::default()
         };
+        // A 10 acabou depois da 11: o que ela fez por último é mais novo.
         let v = agrupar(
+            &[11, 10, 12],
             vec![linha(1, 10), linha(2, 11), linha(3, 10), linha(4, 12)],
             e,
         );
-        let formas: Vec<_> = v.iter().map(|g| (g.marca.clone(), g.atomico)).collect();
+        let formas: Vec<_> = v
+            .iter()
+            .map(|(tx, g)| (*tx, g.marca.clone(), g.atomico))
+            .collect();
         assert_eq!(
             formas,
-            [(vec![1, 3], true), (vec![2], false), (vec![4], false)]
+            [
+                (11, vec![2], false),
+                (10, vec![1, 3], true),
+                (12, vec![4], false)
+            ]
         );
-        let muitas = (0..MAX_LOTE as i64 + 1).map(|i| linha(i, 5)).collect();
-        let v = agrupar(muitas, e);
-        assert_eq!(v.len(), MAX_LOTE + 1);
-        assert!(v.iter().enumerate().all(|(i, g)| g.marca == [i as i64]));
     }
 
     #[test]

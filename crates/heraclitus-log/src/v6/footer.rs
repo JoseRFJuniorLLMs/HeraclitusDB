@@ -260,7 +260,7 @@ mod tests {
         assert!(FooterV6::decode(&f.encode()).is_ok());
         assert!(
             !f.lsn_span_is_contiguous(),
-            "2 registos nao cobrem um span de 2^64"
+            "2 registros nao cobrem um span de 2^64"
         );
     }
 

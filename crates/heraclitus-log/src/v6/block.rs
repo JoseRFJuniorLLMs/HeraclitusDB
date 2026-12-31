@@ -1097,7 +1097,7 @@ mod tests {
         let per_record = metadata_bytes_per_record(&b.header, &records);
         assert!(
             per_record <= 24.0 * 0.4,
-            "overhead de {per_record:.2} B/registo não cumpre o gate de 60% de redução"
+            "overhead de {per_record:.2} B/registro não cumpre o gate de 60% de redução"
         );
     }
 }

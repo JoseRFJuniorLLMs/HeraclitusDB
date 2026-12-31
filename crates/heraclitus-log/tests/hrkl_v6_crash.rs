@@ -175,7 +175,7 @@ fn sobrevive_a_kills_repetidos_a_meio_do_append() {
         let agora = recuperar(dir.path());
         assert!(
             agora >= ultimo,
-            "iteracao {i}: a contagem de registos ENCOLHEU ({ultimo} -> {agora})"
+            "iteracao {i}: a contagem de registros ENCOLHEU ({ultimo} -> {agora})"
         );
         ultimo = agora;
     }
@@ -235,7 +235,7 @@ fn um_toco_de_crash_nao_impede_a_recuperacao_dos_segmentos_bons() {
     assert_eq!(
         recuperar(dir.path()),
         4,
-        "o toco fez perder os registos duraveis do segmento selado"
+        "o toco fez perder os registros duraveis do segmento selado"
     );
 }
 
@@ -349,22 +349,22 @@ fn bit_rot_num_registo_completo_nao_e_tratado_como_cauda() {
     assert_eq!(
         scan.records.len(),
         3,
-        "o registo corrompido nao pode ser lido"
+        "o registro corrompido nao pode ser lido"
     );
     assert_eq!(
         scan.torn_at,
         Some(inicio_do_quarto),
-        "torn_at tem de apontar para o inicio do registo corrompido"
+        "torn_at tem de apontar para o inicio do registro corrompido"
     );
     let antes = std::fs::metadata(&path).unwrap().len();
     assert!(
         repair_active_tail(&path).is_err(),
-        "um registo completo com CRC errado e corrupcao, nao cauda rasgada"
+        "um registro completo com CRC errado e corrupcao, nao cauda rasgada"
     );
     assert_eq!(
         std::fs::metadata(&path).unwrap().len(),
         antes,
-        "o registo corrompido tem de ficar no ficheiro para pericia"
+        "o registro corrompido tem de ficar no ficheiro para pericia"
     );
     assert!(antes > tamanho_bom);
 }

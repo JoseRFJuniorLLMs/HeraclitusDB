@@ -220,7 +220,7 @@ async fn red_team_record(
             StatusCode::SERVICE_UNAVAILABLE,
             "AGENT_MODULE_DISABLED",
             "o módulo de agentes está desligado neste servidor; nenhuma evidência foi gravada",
-            "ligue-o com [agent_black_box] enabled = true se quer registar telemetria do laboratório",
+            "ligue-o com [agent_black_box] enabled = true se quer registrar telemetria do laboratório",
         );
     }
     for (label, value, max) in [
@@ -1098,7 +1098,7 @@ async fn policy_get(
                 "a versão activa é `{}`; o histórico de versões vive na evidência de cada decisão",
                 p.engine.revision()
             ),
-            "procure o `policy_hash` nas decisões registadas do run que quer auditar",
+            "procure o `policy_hash` nas decisões registradas do run que quer auditar",
         );
     }
     Json(serde_json::json!({ "document": p.engine.document(), "hash": p.engine.hash() }))

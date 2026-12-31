@@ -20,7 +20,7 @@ fn evento(i: usize) -> Episode {
     Episode::new(
         "teste",
         EventKind::Observation,
-        format!("registo-{i}-{}", "x".repeat(200)).into_bytes(),
+        format!("registro-{i}-{}", "x".repeat(200)).into_bytes(),
     )
 }
 

@@ -116,7 +116,7 @@ fn concorrente(rotulo: &str, segmento: u64, escritores: u64) -> f64 {
     let dt = t.elapsed();
     let debito = (por_thread * escritores) as f64 / dt.as_secs_f64();
     println!(
-        "  {rotulo}: {debito:>9.0} app/s  ({:.1?} para {N} registos)",
+        "  {rotulo}: {debito:>9.0} app/s  ({:.1?} para {N} registros)",
         dt
     );
     debito
@@ -124,7 +124,7 @@ fn concorrente(rotulo: &str, segmento: u64, escritores: u64) -> f64 {
 
 fn main() {
     println!("\nAuditoria: o append do log abranda com o crescimento do segmento");
-    println!("{N} registos de {CONTEUDO} B por configuracao.\n");
+    println!("{N} registros de {CONTEUDO} B por configuracao.\n");
 
     println!("── 1. A curva (1 escritor sincrono) ──────────────────────────────");
     println!("  Se o custo por append fosse constante, a linha seria plana.\n");
@@ -167,7 +167,7 @@ fn main() {
     let queda = grande[0] / grande[grande.len() - 1];
     if queda > 3.0 {
         println!("  CONFIRMADO: com segmento grande e escritor sincrono, o debito cai");
-        println!("  {queda:.1}x ao longo de apenas {N} registos. A curva e o custo da copia");
+        println!("  {queda:.1}x ao longo de apenas {N} registros. A curva e o custo da copia");
         println!("  COW do indice (lib.rs:938) a crescer com as entradas acumuladas.");
     } else {
         println!("  A degradacao NAO se reproduziu nesta maquina/escala ({queda:.1}x).");

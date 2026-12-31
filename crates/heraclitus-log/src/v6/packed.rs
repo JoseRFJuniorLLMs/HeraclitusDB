@@ -747,7 +747,7 @@ mod tests {
         assert!(footer.is_contiguous_lsn());
         assert!(
             stats.block_count > 1,
-            "5000 registos de 120 B tinham de dar vários blocos"
+            "5000 registros de 120 B tinham de dar vários blocos"
         );
 
         let r = open_packed(&path, HARD_MAX_BLOCK_BYTES).unwrap();

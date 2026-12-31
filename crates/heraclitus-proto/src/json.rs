@@ -84,7 +84,8 @@ impl Evento {
     pub fn pedido(self) -> Result<AppendRequest, String> {
         if self.agent_id.is_empty() {
             return Err(
-                "falta agent_id: a pessoa, o sistema ou o titular a quem o registo pertence".into(),
+                "falta agent_id: a pessoa, o sistema ou o titular a quem o registro pertence"
+                    .into(),
             );
         }
         let content = match (self.content, self.content_base64) {
