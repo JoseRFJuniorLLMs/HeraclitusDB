@@ -32,12 +32,16 @@ pub struct No {
     morreu: tokio::sync::Notify,
 }
 
+/// Este processo já teve nós simulados.
+static HA_NOS: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static ACTUAL: RefCell<Vec<Arc<No>>> = const { RefCell::new(Vec::new()) };
 }
 
 impl No {
     pub fn ligar(maquina: Maquina, disco: Disco, origem: Instant) -> Arc<Self> {
+        HA_NOS.store(true, Ordering::Relaxed);
         Arc::new(Self {
             maquina,
             disco,
@@ -223,7 +227,12 @@ impl rand::RngCore for Sorte {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        assert!(mundo::acaso::encher(dest), "sorteio fora de um nó");
+        if !mundo::acaso::encher(dest) {
+            // Sem nenhum nó simulado é um cluster de verdade, compilado com isto.
+            let simula = HA_NOS.load(Ordering::Relaxed);
+            assert!(!simula, "sorteio fora de um nó");
+            rand::thread_rng().fill_bytes(dest);
+        }
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
