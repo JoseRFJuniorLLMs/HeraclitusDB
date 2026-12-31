@@ -9,6 +9,7 @@
 //! planned optimization; correctness never depends on them, because the
 //! recovery story is *always* "rebuild from LSN 0".
 
+use heraclitus_core::partes::parte;
 use heraclitus_core::retencao::{descartado, posteriores, Intervalos, Ordem};
 use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_log::EpisodeLog;
@@ -325,9 +326,9 @@ pub trait View: Send + Sync {
 }
 
 /// O que nunca entra nas views: o diário do H-VM, a evidência dos agentes, que tem
-/// índices seus, e o que a retenção já descartou.
+/// índices seus, as partes de ficheiros, e o que a retenção já descartou.
 fn fora_das_views(e: &Episode) -> bool {
-    heraclitus_log::vm_bridge::is_hvm(e) || is_agent_evidence(e) || descartado(e)
+    heraclitus_log::vm_bridge::is_hvm(e) || is_agent_evidence(e) || descartado(e) || parte(e)
 }
 
 /// Owns the registered views, their watermarks and the replay loop.
@@ -672,7 +673,7 @@ impl ViewRegistry {
                     "views: replay em curso"
                 );
             }
-            let batch = log.scan_capped(cur, head, 256)?;
+            let batch = log.scan_leve(cur, head, 256)?;
             if batch.is_empty() {
                 break;
             }
@@ -761,7 +762,7 @@ impl ViewRegistry {
         let head = log.head();
         let mut cur = 0u64;
         while cur < head {
-            let batch = log.scan_capped(cur, head, 256)?;
+            let batch = log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };

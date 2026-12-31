@@ -330,6 +330,14 @@ impl Bancos {
         tracing::info!(banco = %nome, "banco fechado");
     }
 
+    /// O servidor vai parar: as subscrições acabam, ou a paragem ficava à espera de
+    /// quem as tem abertas.
+    pub(crate) fn despedir(&self) {
+        for (_, b) in self.abertos() {
+            b.autenticador.fechar();
+        }
+    }
+
     /// Fecha todos menos o principal, que é de quem o abriu.
     pub async fn fechar_todos(&self) {
         let _vez = self.vez.lock().await;

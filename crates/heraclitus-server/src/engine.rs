@@ -3,6 +3,7 @@
 
 use heraclitus_compliance::{ComplianceDashboardSnapshot, RegulatoryState, RequirementEffect};
 use heraclitus_core::condicao::Condicao;
+use heraclitus_core::partes::{parte, Ficheiro, FICHEIRO_ATTR, PARTE_KIND};
 use heraclitus_core::retencao::{
     posteriores, reservado as da_retencao, Intervalos, Ordem, ORDEM_AGENTE,
 };
@@ -23,6 +24,12 @@ fn validar_namespace_do_indice(
     {
         return Err(heraclitus_core::HeraclitusError::Query(
             "atributos _agent, _kind e _agent_ev são reservados ao envelope do índice".into(),
+        ));
+    }
+    if heraclitus_core::partes::reservado(episode) {
+        return Err(heraclitus_core::HeraclitusError::Query(
+            "o tipo FilePart e os atributos de ficheiro são reservados; envie o ficheiro em partes"
+                .into(),
         ));
     }
     Ok(())
@@ -176,7 +183,7 @@ fn recusar_keystore_perdida(ks: &KeyStore, log: &AnyLog) -> Result<(), Heraclitu
     // só um registo cifrado distingue os dois casos. O mais recente é o que
     // diz, porque a cifra se liga e não se desliga.
     let head = log.head();
-    let amostra = log.scan_capped(head.saturating_sub(256), head, 256)?;
+    let amostra = log.scan_leve(head.saturating_sub(256), head, 256)?;
     if !amostra
         .iter()
         .any(|(_, e)| e.attrs.contains_key(heraclitus_log::KEY_MISSING_ATTR))
@@ -264,6 +271,7 @@ const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
+pub mod partes;
 pub mod registo;
 pub mod retencao;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
@@ -905,7 +913,7 @@ impl Engine {
                         cur = head.saturating_add(1);
                     }
                     while cur <= head {
-                        let batch = log.scan_capped(cur, head, 256)?;
+                        let batch = log.scan_leve(cur, head, 256)?;
                         if batch.is_empty() {
                             break;
                         }
@@ -1223,7 +1231,7 @@ impl Engine {
             self.registo_mudou.send_replace(lsn);
         }
         // Count/byte eviction is safe only AFTER synchronous view publication.
-        !agent_evidence
+        !agent_evidence && !parte(episode)
     }
 
     /// Meta-auditoria: regista a execução de uma query como EVENTO no log
@@ -1832,7 +1840,7 @@ impl Engine {
         let head = self.log.head();
         let mut cur = 0u64;
         while cur < head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
@@ -1953,7 +1961,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut cur = 0u64;
         while cur < head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
@@ -2033,9 +2041,9 @@ impl Engine {
         if from >= head {
             return Ok(Vec::new());
         }
-        let episodes =
-            self.log
-                .scan_capped(from, head, heraclitus_query::backend::QUERY_SCAN_CAP)?;
+        let episodes = self
+            .log
+            .scan_leve(from, head, heraclitus_query::backend::QUERY_SCAN_CAP)?;
         // Fronteira coberta: o próximo tick continua daqui (não do head, para o
         // caso de o cap ter truncado a janela).
         let next_cursor = episodes.last().map(|(l, _)| l + 1).unwrap_or(head);
@@ -2417,14 +2425,15 @@ impl Engine {
         let mut lsns = Vec::new();
         let mut cur = 0u64;
         while cur < head {
-            let lote = self.log.scan_capped(cur, head, 20_000)?;
+            let lote = self.log.scan_leve(cur, head, 20_000)?;
             let Some(&(ultimo, _)) = lote.last() else {
                 break;
             };
             for (lsn, ep) in &lote {
                 let agent_evidence =
                     matches!(&ep.kind, EventKind::Custom(k) if k == "AgentEvidence");
-                if ep.agent_id == agent_id && !agent_evidence && !vm_bridge::is_hvm(ep) {
+                let fora = agent_evidence || vm_bridge::is_hvm(ep) || parte(ep);
+                if ep.agent_id == agent_id && !fora {
                     lsns.push(*lsn);
                 }
             }
@@ -2660,7 +2669,7 @@ impl Engine {
         // responde com erro em vez de 200.
         let mut erro: Option<String> = None;
         while cur < head {
-            let lote = match self.log.scan_capped(cur, head, 20_000) {
+            let lote = match self.log.scan_leve(cur, head, 20_000) {
                 Ok(l) => l,
                 Err(e) => {
                     erro = Some(e.to_string());
@@ -2898,7 +2907,7 @@ impl Engine {
         let head = self.log.head();
         let mut cur = 0u64;
         while cur <= head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
@@ -2982,7 +2991,7 @@ impl Engine {
         let mut ja_apagado = false;
         let mut cursor = 0;
         while cursor < head {
-            let batch = self.log.scan_capped(cursor, head, 256)?;
+            let batch = self.log.scan_leve(cursor, head, 256)?;
             let Some((last_lsn, _)) = batch.last() else {
                 break;
             };
@@ -3270,17 +3279,34 @@ impl Engine {
         episode: Episode,
         key: &str,
     ) -> Result<(Lsn, bool, String), HeraclitusError> {
+        self.append_de_com(principal, episode, key, None)
+    }
+
+    /// `ficheiro` é o envio que este registo conclui, já conferido.
+    fn append_de_com(
+        &self,
+        principal: &crate::auth::Principal,
+        episode: Episode,
+        key: &str,
+        ficheiro: Option<String>,
+    ) -> Result<(Lsn, bool, String), HeraclitusError> {
         // As regras da chave valem para a que o cliente enviou, não para a que
         // sai do alcance.
         self.validar_append(&episode, key)?;
         let propria = principal.autorizar_escrita(self, &episode, key)?;
-        self.append_idempotent(episode, &propria)
-            .map_err(|e| match e {
-                HeraclitusError::IdempotencyConflict { .. } => {
-                    HeraclitusError::IdempotencyConflict { key: key.into() }
-                }
-                e => e,
-            })
+        let r = if let Some(envio) = ficheiro {
+            let mut episode = episode;
+            episode.attrs.insert(FICHEIRO_ATTR.into(), envio);
+            self.append_idempotent_validated(episode, &propria, false)
+        } else {
+            self.append_idempotent(episode, &propria)
+        };
+        r.map_err(|e| match e {
+            HeraclitusError::IdempotencyConflict { .. } => {
+                HeraclitusError::IdempotencyConflict { key: key.into() }
+            }
+            e => e,
+        })
     }
 
     /// O shard que serializa esta chave. Chaves diferentes que caiam no mesmo
@@ -3537,7 +3563,7 @@ impl Engine {
         let mut out: Vec<(Lsn, Episode)> =
             Vec::with_capacity(lsns.len().min(heraclitus_query::backend::QUERY_SCAN_CAP));
         for l in lsns {
-            if let Some(hit) = self.log.read(l)? {
+            if let Some(hit) = self.log.read(l)?.filter(|(_, e)| !parte(e)) {
                 out.push(hit);
             }
             if out.len() > heraclitus_query::backend::QUERY_SCAN_CAP {
@@ -4031,7 +4057,7 @@ impl QueryBackend for Engine {
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // R9: capado como o LogBackend de referência — um scan sem teto
         // materializava o log inteiro num Vec (OOM em logs grandes).
-        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_leve(
             0,
             as_of.unwrap_or(u64::MAX),
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,
@@ -4048,7 +4074,7 @@ impl QueryBackend for Engine {
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // Windowed + capped: segment pruning makes a time slice cheap, and the
         // QUERY_SCAN_CAP keeps a broad scan from exhausting memory (§query guard).
-        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_leve(
             from,
             to,
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,

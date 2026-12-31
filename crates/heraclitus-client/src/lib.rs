@@ -125,6 +125,9 @@ fn resultado(r: pb::AppendResponse) -> AppendResult {
     }
 }
 
+mod ficheiros;
+pub use ficheiros::{FileOptions, FileReader, PART_SIZE};
+
 impl Client {
     pub async fn connect(addr: impl Into<String>) -> Result<Self, tonic::transport::Error> {
         Self::connect_with(addr, DEFAULT_CONNECT_TIMEOUT).await
@@ -377,6 +380,7 @@ mod tests {
             inner: Grpc::new(channel),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         }
         .with_bearer_token("secret-token")
         .unwrap();

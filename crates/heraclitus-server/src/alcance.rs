@@ -85,6 +85,10 @@ impl Principal {
 
 impl Alcance for Principal {
     fn ve(&self, e: &Episode) -> bool {
+        // Uma parte de um ficheiro lê-se pelo registo dele.
+        if heraclitus_core::partes::parte(e) {
+            return false;
+        }
         if e_auditoria(e) && !self.allows(AccessRole::Auditor) {
             return false;
         }

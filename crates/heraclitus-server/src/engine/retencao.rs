@@ -168,11 +168,11 @@ impl Engine {
         self.retencao.fora().quantos()
     }
 
-    /// Tira das linhas de uma consulta o que a retenção mandou sair, mesmo que o
-    /// conteúdo ainda esteja no disco.
+    /// Tira das linhas de uma consulta as partes de ficheiros, e o que a retenção
+    /// mandou sair, mesmo que o conteúdo ainda esteja no disco.
     pub(super) fn esconder(&self, linhas: &mut Vec<(Lsn, Episode)>) {
         let fora = self.retencao.fora();
-        linhas.retain(|(lsn, e)| !fora.contem(*lsn) && !descartado(e));
+        linhas.retain(|(lsn, e)| !fora.contem(*lsn) && !descartado(e) && !parte(e));
     }
 
     /// Uma ordem chegou ao log: os índices esquecem o que ela manda sair.
@@ -276,11 +276,23 @@ impl Engine {
                 if e.ts_hlc >> 16 >= antes_de || nunca_sai(&e) || descartado(&e) {
                     continue;
                 }
-                if guardas.guarda(lsn, &e) {
-                    feito.kept += 1;
+                // Um ficheiro sai inteiro ou fica inteiro. As partes são do mesmo
+                // titular e anteriores ao registo dele.
+                let partes = Ficheiro::ler(&e).map(|f| f.parts).unwrap_or_default();
+                let mut todos: Vec<Lsn> = partes.into_iter().map(|(l, _)| l).collect();
+                todos.push(lsn);
+                if todos.iter().any(|l| guardas.guarda(*l, &e)) {
+                    feito.kept += todos.len() as u64;
                     continue;
                 }
-                feito.records += 1;
+                feito.records += todos.len() as u64;
+                todos.pop();
+                if !todos.is_empty() {
+                    todos.sort_unstable();
+                    let mut partes = Intervalos::default();
+                    todos.into_iter().for_each(|l| partes.acrescentar(l));
+                    ordem.saem.unir(&partes);
+                }
                 ordem.saem.acrescentar(lsn);
                 if ordem.saem.quantos() >= POR_ORDEM {
                     fora.unir(&ordem.saem);
@@ -311,6 +323,10 @@ impl Engine {
 
     /// Os LSN antes de `fim` que a regra apanha, por ordem. Podem já ter saído.
     fn candidatos(&self, r: &Regra, fim: Lsn) -> Result<Vec<Lsn>, HeraclitusError> {
+        // De partes só saem as que não chegaram a ser ficheiro.
+        if r.kind.as_deref() == Some(PARTE_KIND) {
+            return Ok(self.partes_soltas(fim));
+        }
         let sem_indice = || {
             HeraclitusError::Config(format!(
                 "o índice não sabe responder à regra de retenção '{}'",

@@ -89,7 +89,7 @@ impl Engine {
         let mut encontrados = Vec::new();
         let mut cursor = desde;
         while cursor < ate && encontrados.len() < limite {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
+            let linhas = self.log.scan_leve(cursor, ate, JANELA)?;
             if linhas.is_empty() {
                 break;
             }
@@ -121,7 +121,7 @@ impl Engine {
         let mut contagens = SecurityEventCounts::default();
         let mut cursor = 0u64;
         while cursor < ate {
-            let linhas = self.log.scan_capped(cursor, ate, JANELA)?;
+            let linhas = self.log.scan_leve(cursor, ate, JANELA)?;
             if linhas.is_empty() {
                 break;
             }

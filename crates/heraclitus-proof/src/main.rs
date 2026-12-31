@@ -10,6 +10,8 @@ heraclitus-verify: confere provas do HeraclitusDB, sem a base e sem rede
 USO
   heraclitus-verify <pacote.json> --key <chave>
       Confere um comprovante ou um pacote de evidências e mostra o que ficou provado.
+  heraclitus-verify <pacote.json> --key <chave> --file <arquivo>
+      Confere também que o arquivo é, byte por byte, o que o registo descreve.
   heraclitus-verify continues <estado-antigo.txt> <resposta.json> --key <chave>
       Confere que o estado novo continua o antigo, sem nada reescrito.
 
@@ -46,10 +48,12 @@ fn ler(caminho: &str) -> Result<String, Erro> {
 fn correr() -> Result<String, Erro> {
     let uso = || Erro::Formato(format!("argumentos inválidos\n\n{USO}"));
     let (mut livres, mut chave, mut json) = (Vec::new(), None, false);
+    let mut ficheiro = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--key" => chave = Some(args.next().ok_or_else(uso)?),
+            "--file" => ficheiro = Some(args.next().ok_or_else(uso)?),
             "--json" => json = true,
             "-h" | "--help" => return Ok(USO.into()),
             "-V" | "--version" => {
@@ -93,6 +97,10 @@ fn correr() -> Result<String, Erro> {
         }
         [pacote] => {
             let (estado, registos) = conferir(&ler(pacote)?, &chave)?;
+            let do_ficheiro = ficheiro
+                .as_deref()
+                .map(|f| conferir_ficheiro(f, registos.iter().filter_map(|c| c.legivel())))
+                .transpose()?;
             if json {
                 let r: Vec<_> = registos
                     .iter()
@@ -117,6 +125,7 @@ fn correr() -> Result<String, Erro> {
                     "database": estado.origem,
                     "size": estado.tamanho,
                     "signed_at": estado.hora,
+                    "file_lsn": do_ficheiro,
                     "records": r,
                 })
                 .to_string());
@@ -125,6 +134,9 @@ fn correr() -> Result<String, Erro> {
                 "CONFERE\nBase {}\nEstado assinado em {} com {} registos\n",
                 estado.origem, estado.hora, estado.tamanho
             );
+            if let (Some(f), Some(lsn)) = (&ficheiro, do_ficheiro) {
+                s.push_str(&format!("{} é o arquivo do registo {lsn}\n", limpo(f)));
+            }
             for c in &registos {
                 if c.conteudo == Conteudo::Descartado {
                     s.push_str(&format!(
@@ -152,6 +164,44 @@ fn correr() -> Result<String, Erro> {
         }
         _ => Err(uso()),
     }
+}
+
+/// O registo de um ficheiro, tal como o servidor o escreve.
+#[derive(serde::Deserialize)]
+struct Descrito {
+    size: u64,
+    sha256: String,
+}
+
+/// O LSN do registo que descreve o ficheiro em `caminho`.
+fn conferir_ficheiro<'a>(
+    caminho: &str,
+    registos: impl Iterator<Item = &'a Registo>,
+) -> Result<u64, Erro> {
+    use sha2::{Digest, Sha256};
+    let falha = |e: std::io::Error| Erro::Formato(format!("{caminho}: {e}"));
+    let mut resumo = Sha256::new();
+    let mut f = std::fs::File::open(caminho).map_err(falha)?;
+    let tamanho = std::io::copy(&mut f, &mut resumo).map_err(falha)?;
+    let sha = heraclitus_proof::hex(&resumo.finalize());
+    let mut ha = false;
+    for r in registos {
+        // Só o servidor escreve este atributo: sem ele, é um texto qualquer.
+        if !r.atributos.iter().any(|(k, _)| k == "__heraclitus_file") {
+            continue;
+        }
+        ha = true;
+        let d: Descrito = serde_json::from_slice(&r.conteudo)
+            .map_err(|e| Erro::Formato(format!("registo {}: {e}", r.lsn)))?;
+        if d.size == tamanho && d.sha256 == sha {
+            return Ok(r.lsn);
+        }
+    }
+    Err(if ha {
+        Erro::Falso(format!("{caminho} não é o arquivo que o registo descreve"))
+    } else {
+        Erro::Formato("nenhum registo deste pacote descreve um arquivo".into())
+    })
 }
 
 /// Um registo vem de fora: nada nele pode mexer no terminal de quem confere.

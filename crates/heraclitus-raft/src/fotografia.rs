@@ -135,7 +135,7 @@ fn escrever(log: &AnyLog, total: u64, caminho: &Path) -> io::Result<fs::File> {
     let (mut cascas, mut mandados) = (Intervalos::default(), Intervalos::default());
     while esperado < total {
         let lote = log
-            .scan_capped(esperado, total, 4096)
+            .scan_ate(esperado, total, 4096, 64 << 20)
             .map_err(io::Error::other)?;
         if lote.is_empty() {
             return Err(io::Error::other(format!(

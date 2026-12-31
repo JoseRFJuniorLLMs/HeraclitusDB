@@ -103,6 +103,16 @@ enum Cmd {
         #[command(subcommand)]
         command: servidor::Retencao,
     },
+    /// Send and download large files.
+    File {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        /// The database, when it is not the one of the credential.
+        #[arg(long)]
+        database: Option<String>,
+        #[command(subcommand)]
+        command: servidor::Ficheiros,
+    },
     /// Copy, check and restore a data directory, with the server running or not.
     /// Encryption and signing keys never go in the copy: see `backup keys`.
     Backup {
@@ -668,6 +678,11 @@ fn main() {
             database,
             command,
         } => servidor::retencao(&ligacao, database.as_deref(), command),
+        Cmd::File {
+            ligacao,
+            database,
+            command,
+        } => servidor::ficheiros(&ligacao, database.as_deref(), command),
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,

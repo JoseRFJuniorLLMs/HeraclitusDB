@@ -105,6 +105,36 @@ pub enum Retencao {
     Run,
 }
 
+/// Ficheiros grandes, enviados em partes.
+#[derive(Subcommand)]
+pub enum Ficheiros {
+    /// Send a file and append its record. After an interruption, run it again and
+    /// it goes on from where it stopped.
+    Send {
+        file: PathBuf,
+        /// Whose file it is: the person, the system or the data subject.
+        #[arg(long)]
+        agent: String,
+        #[arg(long, default_value = "File")]
+        kind: String,
+        /// Attribute of the record, as attr=value. Repeatable.
+        #[arg(long = "attr")]
+        attrs: Vec<String>,
+        #[arg(long, default_value = "application/octet-stream")]
+        media_type: String,
+        /// Write the signed receipt to this new file.
+        #[arg(long)]
+        receipt_to: Option<PathBuf>,
+    },
+    /// Download the file of a record and check its SHA-256.
+    Get {
+        lsn: u64,
+        /// New file that receives the content.
+        #[arg(long)]
+        to: PathBuf,
+    },
+}
+
 fn ler(p: &Path) -> Res<String> {
     std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
 }
@@ -116,32 +146,44 @@ fn par(s: &str) -> Res<(String, String)> {
         .ok_or_else(|| format!("'{s}': escreva atributo=valor"))
 }
 
-/// Um pedido ao servidor, com a resposta já lida.
-fn pedir(l: &Ligacao, banco: Option<&str>, op: &str, arg: &str) -> Res<Value> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn correr<T>(f: impl std::future::Future<Output = Res<T>>) -> Res<T> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
-    rt.block_on(async {
-        let token = match &l.token_file {
+        .map_err(|e| e.to_string())?
+        .block_on(f)
+}
+
+fn recusa(s: heraclitus_client::tonic::Status) -> String {
+    format!("o servidor recusou ({:?}): {}", s.code(), s.message())
+}
+
+impl Ligacao {
+    async fn ligar(&self, banco: Option<&str>) -> Res<Client> {
+        let token = match &self.token_file {
             Some(f) => Some(ler(f)?),
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
-        let ca = l.ca.as_deref().map(ler).transpose()?;
-        let mut c = Client::open(
-            &l.server,
+        let ca = self.ca.as_deref().map(ler).transpose()?;
+        let c = Client::open(
+            &self.server,
             ca.map(String::into_bytes),
-            l.tls_name.as_deref(),
+            self.tls_name.as_deref(),
             token.as_deref(),
         )
         .await?;
-        if let Some(b) = banco {
-            c = c.with_database(b).map_err(|e| e.to_string())?;
+        match banco {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
         }
-        let (ok, texto) = c
-            .admin(op, arg)
-            .await
-            .map_err(|s| format!("o servidor recusou ({:?}): {}", s.code(), s.message()))?;
+    }
+}
+
+/// Um pedido ao servidor, com a resposta já lida.
+fn pedir(l: &Ligacao, banco: Option<&str>, op: &str, arg: &str) -> Res<Value> {
+    correr(async {
+        let mut c = l.ligar(banco).await?;
+        let (ok, texto) = c.admin(op, arg).await.map_err(recusa)?;
         if !ok {
             return Err(texto);
         }
@@ -360,4 +402,108 @@ pub fn retencao(l: &Ligacao, banco: Option<&str>, cmd: Retencao) -> Res<String> 
             )
         }
     })
+}
+
+/// Um ficheiro novo, que não se escreve por cima de nada.
+fn novo(p: &Path) -> Res<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    o.open(p).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+pub fn ficheiros(l: &Ligacao, banco: Option<&str>, cmd: Ficheiros) -> Res<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    match cmd {
+        Ficheiros::Send {
+            file,
+            agent,
+            kind,
+            attrs,
+            media_type,
+            receipt_to,
+        } => {
+            let em = |e: std::io::Error| format!("{}: {e}", file.display());
+            let aberto = std::fs::File::open(&file).map_err(em)?;
+            let m = aberto.metadata().map_err(em)?;
+            // O mesmo ficheiro, no mesmo sítio e sem ter mudado, é o mesmo envio: é
+            // assim que o comando repetido continua o que ficou a meio.
+            let mudou = m.modified().map_err(em)?;
+            let ms = mudou
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let sitio = file.canonicalize().map_err(em)?;
+            let id = format!("{agent}\0{kind}\0{}\0{ms}\0{}", m.len(), sitio.display());
+            let nome = file.file_name().unwrap_or_default().to_string_lossy();
+            let opcoes = heraclitus_client::FileOptions {
+                upload_id: format!("cli-{}", blake3::hash(id.as_bytes()).to_hex()),
+                name: nome.into_owned(),
+                media_type,
+                record: heraclitus_client::AppendOptions {
+                    kind,
+                    attrs: attrs.iter().map(|a| par(a)).collect::<Res<_>>()?,
+                    receipt: receipt_to.is_some(),
+                    ..Default::default()
+                },
+            };
+            let mut recibo = receipt_to.as_deref().map(novo).transpose()?;
+            let r = correr(async {
+                let mut c = l.ligar(banco).await?;
+                c.put_file(&agent, aberto, opcoes).await.map_err(recusa)
+            });
+            if let (Err(_), Some(p)) = (&r, &receipt_to) {
+                let _ = std::fs::remove_file(p);
+            }
+            let r = r?;
+            if let (Some(f), Some(t)) = (&mut recibo, &r.receipt) {
+                f.write_all(t.as_bytes()).map_err(|e| {
+                    format!(
+                        "gravado no LSN {}, mas o recibo não se escreveu: {e}",
+                        r.lsn
+                    )
+                })?;
+            }
+            let antes = if r.deduplicated {
+                "já estava"
+            } else {
+                "gravado"
+            };
+            Ok(format!("{antes} no LSN {}", r.lsn))
+        }
+        Ficheiros::Get { lsn, to } => {
+            let mut destino = novo(&to)?;
+            let r = correr(async {
+                let mut c = l.ligar(banco).await?;
+                let mut f = c.read_file(lsn, 0, 0).await.map_err(recusa)?;
+                let mut resumo = Sha256::new();
+                while let Some(b) = f.chunk().await.map_err(recusa)? {
+                    resumo.update(&b);
+                    destino.write_all(&b).map_err(|e| e.to_string())?;
+                }
+                destino.sync_all().map_err(|e| e.to_string())?;
+                let sha: String = resumo
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if sha != f.info.sha256 {
+                    return Err(format!(
+                        "o que chegou tem o SHA-256 {sha}, e não {}",
+                        f.info.sha256
+                    ));
+                }
+                Ok(f.info)
+            });
+            match r {
+                Ok(i) => Ok(format!(
+                    "{}: {} bytes, SHA-256 {}",
+                    i.name, i.size, i.sha256
+                )),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&to);
+                    Err(e)
+                }
+            }
+        }
+    }
 }

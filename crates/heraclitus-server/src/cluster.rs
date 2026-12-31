@@ -1036,6 +1036,7 @@ mod tests {
                     ultimo,
                     alcance: Vec::new(),
                 }),
+                ficheiro: None,
             }
         };
         let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())

@@ -168,6 +168,10 @@ impl Authenticator {
         self.fechado.store(true, Ordering::Release);
     }
 
+    pub fn fechado(&self) -> bool {
+        self.fechado.load(Ordering::Acquire)
+    }
+
     /// Troca as do ficheiro de credenciais. Uma lista vazia recusa-se: deixava o
     /// servidor sem ninguém que o administrasse.
     pub fn recarregar(&self, novas: &[AccessCredential]) -> Result<(), HeraclitusError> {
@@ -221,9 +225,6 @@ impl Authenticator {
     /// `true` se a credencial com que `p` entrou ainda existe e ainda lhe dá
     /// `papel`. Para as ligações longas, que só se autenticam ao abrir.
     pub fn ainda_vale(&self, p: &Principal, papel: AccessRole) -> bool {
-        if self.fechado.load(Ordering::Acquire) {
-            return false;
-        }
         !self.geral.auth_required
             || self.actuais().iter().any(|(actual, digest)| {
                 Some(*digest) == p.credencial

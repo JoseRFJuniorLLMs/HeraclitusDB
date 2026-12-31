@@ -26,6 +26,7 @@ pub mod ir;
 pub mod memoria;
 pub mod mundo;
 pub mod numa;
+pub mod partes;
 pub mod retencao;
 pub mod runtime;
 pub mod sandbox;

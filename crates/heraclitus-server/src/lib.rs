@@ -624,11 +624,24 @@ async fn serve_inner(
     }
     boot.ready(&grpc_local.to_string(), &rest_addr.to_string());
     let _ = heraclitus_platform::notify_ready();
-    grpc_server
+    let parar = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (de_saida, pediram) = (bancos.clone(), parar.clone());
+    let servir = grpc_server
         .add_service(bancos::PorBanco(bancos.clone()))
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await
-        .map_err(|e| HeraclitusError::Config(format!("grpc serve: {e}")))?;
+        .serve_with_incoming_shutdown(incoming, async move {
+            shutdown.await;
+            de_saida.despedir();
+            pediram.notify_one();
+        });
+    tokio::select! {
+        r = servir => r.map_err(|e| HeraclitusError::Config(format!("grpc serve: {e}")))?,
+        // Quem está a receber uma resposta tem tempo para a acabar, mas não todo o que
+        // quiser.
+        _ = async {
+            parar.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        } => tracing::warn!("houve ligações que não acabaram a tempo; o servidor pára na mesma"),
+    }
     #[cfg(feature = "agent")]
     {
         // Sinalizar a paragem ANTES de abortar: as superfícies do agente têm

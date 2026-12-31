@@ -12,6 +12,19 @@ pub struct Pedido {
     /// Chave de idempotência; vazia se não há.
     pub chave: String,
     pub condicao: Option<Condicao>,
+    /// O envio que este registo conclui. Só o põe quem já conferiu as partes.
+    pub(crate) ficheiro: Option<String>,
+}
+
+impl Pedido {
+    pub fn novo(episodio: Episode, chave: String, condicao: Option<Condicao>) -> Self {
+        Self {
+            episodio,
+            chave,
+            condicao,
+            ficheiro: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,9 +180,12 @@ impl Engine {
         let mut episodios = Vec::with_capacity(pedidos.len());
         let mut chaves = Vec::with_capacity(pedidos.len());
         let mut condicoes = Vec::new();
-        for p in pedidos {
+        for mut p in pedidos {
             self.validar_append(&p.episodio, &p.chave)?;
             chaves.push(principal.autorizar_escrita(self, &p.episodio, &p.chave)?);
+            if let Some(envio) = p.ficheiro {
+                p.episodio.attrs.insert(FICHEIRO_ATTR.into(), envio);
+            }
             episodios.push(p.episodio);
             if let Some(c) = p.condicao {
                 Self::validar_condicao(&c)?;
@@ -323,7 +339,7 @@ impl Engine {
     pub fn gravar(&self, principal: &Principal, p: Pedido) -> Result<Gravado, HeraclitusError> {
         if p.condicao.is_none() {
             return self
-                .append_de(principal, p.episodio, &p.chave)
+                .append_de_com(principal, p.episodio, &p.chave, p.ficheiro)
                 .map(|(lsn, repetido, id)| Gravado { lsn, repetido, id });
         }
         self.gravar_junto(principal, vec![p])?
@@ -502,15 +518,7 @@ mod tests {
         );
         assert_eq!(engine.log.head(), 2);
 
-        let lote = |chaves: [&str; 2]| {
-            chaves
-                .map(|k| Pedido {
-                    episodio: e(k),
-                    chave: k.into(),
-                    condicao: None,
-                })
-                .into()
-        };
+        let lote = |chaves: [&str; 2]| chaves.map(|k| Pedido::novo(e(k), k.into(), None)).into();
         antes(vec![gravado_antes("k3", "k3"), gravado_antes("k4", "k4")]);
         let r = engine.gravar_junto(&quem, lote(["k3", "k4"])).unwrap();
         assert!(r.iter().all(|g| g.repetido), "{r:?}");
