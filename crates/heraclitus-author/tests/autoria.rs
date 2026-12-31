@@ -90,7 +90,13 @@ async fn do_pedido_a_prova() {
             "valid_from":"2026-03-10T00:00-03:00"}"#,
     )
     .unwrap();
-    let assinado = ["e.json", "--key", "maria.key", "--database-key", "@base.txt"];
+    let assinado = [
+        "e.json",
+        "--key",
+        "maria.key",
+        "--database-key",
+        "@base.txt",
+    ];
     let enviar = [&["send"][..], &assinado].concat();
     assert!(mesa.certo("sistema", &enviar).starts_with("LSN "));
     // Com uma credencial limitada, o alcance continua a valer.

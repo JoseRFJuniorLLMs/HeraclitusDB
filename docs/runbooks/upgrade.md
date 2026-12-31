@@ -65,12 +65,12 @@ Com o instalador, atualizar é instalar outra vez. Ele confere o pacote, guarda 
 programas anteriores ao lado e não toca nos dados, na configuração nem nas credenciais:
 
 ```bash
-sudo sh instalar.sh --versao v4.0.0                                     # ESCREVE
+sudo sh instalar.sh --versao v6.0.0                                     # ESCREVE
 heraclitus-qualifier doctor --config /etc/heraclitusdb/heraclitus.toml
 ```
 
 ```powershell
-.\instalar.ps1 -Versao v4.0.0                                            # ESCREVE
+.\instalar.ps1 -Versao v6.0.0                                            # ESCREVE
 ```
 
 O `doctor` vem no pacote de cada release, em `bin/`, e apanha o caso em que a versão nova renomeou ou passou a exigir uma chave de

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Version recorded in the release dossier (4.0.0 or v4.0.0)
+        description: Version recorded in the release dossier (6.0.0 or v6.0.0)
         required: true
         type: string
       publish_release:

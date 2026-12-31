@@ -19,7 +19,7 @@
 .PARAMETER Painel
     Liga o painel em http://127.0.0.1:7475/painel.
 .PARAMETER Versao
-    Em vez da mais recente, por exemplo v4.0.0.
+    Em vez da mais recente, por exemplo v6.0.0.
 .PARAMETER Arquivo
     Um .zip já baixado, sem rede. O .sha256 ao lado é conferido.
 .PARAMETER Remover
