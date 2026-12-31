@@ -557,8 +557,10 @@ pub fn remove_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+type NoMesmoDisco = (Disco, Vec<String>, Vec<String>);
+
 /// Um caminho de verdade e um simulado não se misturam.
-fn dois(de: &Path, para: &Path) -> io::Result<Option<(Disco, Vec<String>, Vec<String>)>> {
+fn dois(de: &Path, para: &Path) -> io::Result<Option<NoMesmoDisco>> {
     match (onde(de)?, onde(para)?) {
         (None, None) => Ok(None),
         (Some((d, a)), Some((_, b))) => Ok(Some((d, a, b))),
