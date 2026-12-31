@@ -71,6 +71,8 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
   JSON. As exceções que restam estão explicadas na [política de segurança](../../SECURITY.md).
 - O arquivo de citação e o pacote Python embutido indicavam licenças antigas. Todo o projeto é
   GPL-2.0-only.
+- A licença ganhou uma [exceção](../../GPL-EXCEPTION.md) que permite ligar e distribuir o programa
+  junto com bibliotecas sob a Apache 2.0. O resto da GPL 2.0 não muda.
 - Mais de vinte falhas menores de conferência, de limites e de mensagens de erro.
 
 ## O que muda ao atualizar

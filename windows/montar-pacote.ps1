@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Path (Join-Path $d 'bin'), $Saida -Force | Out-Nul
 foreach ($p in 'heraclitus-service', 'heraclitus-server', 'heraclitus', 'heraclitus-verify', 'heraclitus-auditor', 'heraclitus-intake') {
     Copy-Item (Join-Path $Programas "$p.exe") (Join-Path $d 'bin')
 }
-foreach ($f in 'windows\instalar.ps1', 'packaging\heraclitus.toml', 'config.toml.example', 'LICENSE', 'SECURITY.md') { Copy-Item (Join-Path $raiz $f) $d }
+foreach ($f in 'windows\instalar.ps1', 'packaging\heraclitus.toml', 'config.toml.example', 'LICENSE', 'GPL-EXCEPTION.md', 'SECURITY.md') { Copy-Item (Join-Path $raiz $f) $d }
 Copy-Item (Join-Path $raiz "docs\md\RELEASE_NOTES_$v.md") (Join-Path $d 'RELEASE_NOTES.md')
 $zip = Join-Path $Saida "$nome.zip"
 Compress-Archive -Path (Join-Path $d '*') -DestinationPath $zip -Force

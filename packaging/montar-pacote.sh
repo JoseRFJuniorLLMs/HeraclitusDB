@@ -22,7 +22,7 @@ for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor herac
 done
 cd "$raiz"
 install -m 0755 packaging/instalar.sh "$d/"
-cp packaging/heraclitus.toml packaging/systemd/heraclitusdb.service config.toml.example LICENSE SECURITY.md Cargo.lock "$d/"
+cp packaging/heraclitus.toml packaging/systemd/heraclitusdb.service config.toml.example LICENSE GPL-EXCEPTION.md SECURITY.md Cargo.lock "$d/"
 cp "docs/md/RELEASE_NOTES_$versao.md" "$d/RELEASE_NOTES.md"
 cp -R docs/runbooks docs/qualification docs/security "$d/docs/"
 "$d/bin/heraclitus-qualifier" runbooks --root "$d/docs/runbooks" >/dev/null

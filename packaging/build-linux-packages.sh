@@ -23,6 +23,7 @@ done
 install -m 0644 "$root/packaging/systemd/heraclitusdb.service" "$work/payload/usr/lib/systemd/system/"
 install -m 0644 "$root/packaging/heraclitus.toml" "$work/payload/etc/heraclitusdb/"
 install -m 0644 "$root/LICENSE" "$work/payload/usr/share/doc/heraclitusdb/copyright"
+install -m 0644 "$root/GPL-EXCEPTION.md" "$work/payload/usr/share/doc/heraclitusdb/GPL-EXCEPTION.md"
 install -m 0644 "$dist/RELEASE_NOTES.md" "$dist/build-manifest.json" "$work/payload/usr/share/doc/heraclitusdb/"
 install -m 0644 "$root/packaging/README.md" "$work/payload/usr/share/doc/heraclitusdb/"
 cat > "$work/debian/control" <<EOF

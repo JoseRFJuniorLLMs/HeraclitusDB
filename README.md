@@ -719,7 +719,9 @@ Encontrou uma falha? Não abra uma issue pública: siga a [política de seguran�
 
 ## Licença
 
-[GPL-2.0-only](LICENSE). Pode usar, estudar, modificar e redistribuir, nos termos dela.
+[GPL-2.0-only](LICENSE), com uma [exceção](GPL-EXCEPTION.md) que permite ligar e distribuir o
+programa junto com bibliotecas sob a Apache 2.0. Pode usar, estudar, modificar e redistribuir, nos
+termos delas.
 
 ## Autoria
 
