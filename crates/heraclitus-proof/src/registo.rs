@@ -34,6 +34,27 @@ pub struct Registo {
     pub valido_ate: Option<u64>,
 }
 
+impl Registo {
+    pub(crate) fn so_o_lsn(lsn: u64) -> Self {
+        Self {
+            lsn,
+            hlc: 0,
+            meta: [0; 16],
+            id: [0; 16],
+            ts_hlc: 0,
+            agente: String::new(),
+            sessao: String::new(),
+            tipo: String::new(),
+            conteudo: Vec::new(),
+            vetor: None,
+            atributos: BTreeMap::new(),
+            pais: Vec::new(),
+            valido_de: None,
+            valido_ate: None,
+        }
+    }
+}
+
 /// `BLAKE3("HRKL6:CANONICAL_RECORD:V1" || registo)`: o dado da folha.
 pub fn resumo(canonico: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();

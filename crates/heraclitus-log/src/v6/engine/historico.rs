@@ -19,8 +19,10 @@ const REPARAR_NA_HORA: u64 = 500_000;
 #[derive(Debug, Clone)]
 pub struct RegistoPersistido {
     pub lsn: Lsn,
-    /// Os bytes que o hash canónico cobre.
+    /// Os bytes que o hash canónico cobre. Vazio se o conteúdo foi descartado.
     pub canonico: Vec<u8>,
+    /// O hash canónico que o registo tinha, se o conteúdo foi descartado.
+    pub descartado: Option<Hash>,
     /// O que abre o compromisso, se o registo está cifrado e a chave existe.
     pub abertura: Option<Abertura>,
 }
@@ -290,7 +292,9 @@ impl V6Log {
                 let indice = lsn.checked_sub(estado.base).ok_or_else(|| {
                     HeraclitusError::Query(format!("o LSN {lsn} é anterior à árvore"))
                 })?;
-                let hash = hash_canonico(&registo.canonico);
+                let hash = registo
+                    .descartado
+                    .unwrap_or_else(|| hash_canonico(&registo.canonico));
                 // Se a folha está certa e o registo não é o dela, mudou o registo.
                 let caminho = self.com_a_arvore(|a| {
                     let caminho = a.inclusao(indice, estado.tamanho)?;
@@ -350,11 +354,20 @@ impl V6Log {
         lsn: Lsn,
     ) -> Result<Option<RegistoPersistido>, HeraclitusError> {
         let (mut v, _) = self.varrer(lsn, lsn.saturating_add(1), 1, |lsn, hlc, payload| {
+            if let Some(casca) = crate::casca::Casca::ler(payload) {
+                return Ok(RegistoPersistido {
+                    lsn,
+                    canonico: Vec::new(),
+                    descartado: Some(casca.folha),
+                    abertura: None,
+                });
+            }
             let d =
                 crate::decode_episode_payload_with_meta(crate::format::FORMAT_VERSION, payload)?;
             Ok(RegistoPersistido {
                 lsn,
                 canonico: bytes_canonicos(lsn, hlc, d.opaque_meta, &d.episode),
+                descartado: None,
                 abertura: crate::abrir_compromisso(&d.episode, self.keystore.as_deref())?,
             })
         })?;

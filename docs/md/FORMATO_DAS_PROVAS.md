@@ -155,6 +155,21 @@ Sem `opening`, prova-se que o registo existe, e não o que diz. É assim que fic
 de um titular apagado: o servidor já não a consegue abrir. Uma cópia com a abertura que
 alguém tenha guardado continua a abrir-se.
 
+### Registos descartados
+
+Quando a retenção deita fora o conteúdo de um registo, a folha dele continua na árvore.
+Em vez de `record` vem o que ficou:
+
+```json
+{ "discarded": { "lsn": 7, "record_hash": "<resumo da secção 1, em hexadecimal>" },
+  "path": ["..."] }
+```
+
+Confere-se a inclusão com esse resumo e esse LSN. Prova que ali esteve um registo com
+aquele resumo, e quem tenha guardado uma cópia vê se é a mesma. Um pacote pedido antes do
+descarte continua a conferir sem mudar nada. Um registo traz `record` ou `discarded`,
+nunca os dois.
+
 ## 5. A continuidade
 
 `GET /v1/state?known_size=5`, ou `SignedState` por gRPC:

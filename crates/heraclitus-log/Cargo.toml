@@ -7,6 +7,7 @@ repository.workspace = true
 description = "The source of truth: segmented append-only immutable log"
 
 [dependencies]
+ulid = { workspace = true }
 heraclitus-core = { workspace = true }
 heraclitus-btree = { workspace = true }
 heraclitus-crypto = { workspace = true }
@@ -44,8 +45,6 @@ heraclitus-proof = { workspace = true }
 tempfile = { workspace = true }
 rand = { workspace = true }
 proptest = { workspace = true }
-# SPEC-0050 §165: os golden vectors constroem EventIds a partir de bytes fixos.
-ulid = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true }
 

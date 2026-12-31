@@ -55,7 +55,9 @@ use super::raw::{
 use super::receipts::{persist_pack_receipt, physical_digest_of_file};
 use super::verify::{verify_segment as verify_segment_file, IntegrityLevel, VerifyReport};
 
+mod descarte;
 mod historico;
+pub use descarte::Descartado;
 pub(crate) use historico::bytes_canonicos;
 pub use historico::{Abertura, Passagem, Provado, RegistoPersistido};
 
@@ -2418,7 +2420,7 @@ impl V6Log {
                 (desc.clone(), source.location.clone(), source.generation)
             };
         let source_path = resolve_location(&self.root, &source_location)?;
-        let target_generation = next_physical_generation(&self.segments_dir, &desc)?;
+        let target_generation = next_physical_generation(&self.root, &self.segments_dir, &desc)?;
         let target_path = packed_path(&self.segments_dir, id, target_generation);
         let options = PackOptions {
             profile,
@@ -3823,6 +3825,7 @@ pub(super) fn next_segment_id(manifest: &DatabaseManifest) -> SegmentId {
 }
 
 fn next_physical_generation(
+    root: &Path,
     segments_dir: &Path,
     desc: &heraclitus_core::runtime::SegmentDescriptorV2,
 ) -> V6Result<u32> {
@@ -3837,9 +3840,18 @@ fn next_physical_generation(
             maximum = maximum.max(generation);
         }
     }
-    maximum
-        .checked_add(1)
-        .ok_or_else(|| corrupt("hrkl v6 pack", "generation number exhausted"))
+    loop {
+        maximum = maximum
+            .checked_add(1)
+            .ok_or_else(|| corrupt("hrkl v6 pack", "generation number exhausted"))?;
+        // Uma geração que não chegou a ser publicada pode já não ter ficheiro e ter
+        // deixado o recibo, que não se reescreve.
+        let recibo =
+            super::receipts::pack_receipt_name(desc.segment_id, desc.active_generation, maximum);
+        if !root.join("receipts").join(recibo).existe() {
+            return Ok(maximum);
+        }
+    }
 }
 
 fn validate_catalogued_generations(
