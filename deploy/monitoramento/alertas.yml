@@ -1,0 +1,50 @@
+# Regras de alerta para o Prometheus.
+groups:
+  - name: heraclitusdb
+    rules:
+      - alert: HeraclitusForaDoAr
+        expr: up{job="heraclitusdb"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "O HeraclitusDB em {{ $labels.instance }} não responde"
+      - alert: HeraclitusIntegridade
+        expr: heraclitus_scrub_failures > 0 or canonical_verify_failures > 0 or physical_crc_failures > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "O banco {{ $labels.database }} tem registros que não conferem"
+          description: "Guarde uma cópia do disco como está antes de mexer, e corra heraclitus verify."
+      - alert: HeraclitusDegradado
+        expr: hrkl_degraded > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "O banco {{ $labels.database }} está em modo degradado"
+      - alert: HeraclitusDiscoCheio
+        expr: heraclitus_disk_free_bytes / heraclitus_disk_size_bytes < 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Menos de 10% de disco livre em {{ $labels.instance }}"
+      - alert: HeraclitusFalhas
+        expr: sum by (instance, operation) (rate(heraclitus_requests_total{result="failed"}[5m])) > 0.1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.operation }} está a falhar em {{ $labels.instance }}"
+      - alert: HeraclitusConferenciaAtrasada
+        expr: time() - (heraclitus_scrub_last_pass_timestamp_seconds > 0) > 7 * 86400
+        labels: { severity: warning }
+        annotations:
+          summary: "O banco {{ $labels.database }} não é conferido há mais de uma semana"
+      - alert: HeraclitusSemLider
+        expr: heraclitus_raft_has_leader == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "O banco {{ $labels.database }} não tem quem o lidere e não aceita gravações"
+      - alert: HeraclitusReplicaAtrasada
+        expr: heraclitus_raft_follower_lag > 1000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "A réplica {{ $labels.node }} do banco {{ $labels.database }} está atrasada"

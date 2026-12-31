@@ -8,7 +8,8 @@ use crate::auth::Authenticator;
 use crate::boot::Boot;
 use crate::engine::registo::Registo;
 use crate::tarefas::{self, Tarefas};
-use crate::{grpc, modulos, painel, recusas, rest, Engine};
+use crate::{grpc, medidas, modulos, painel, recusas, rest, Engine};
+
 use heraclitus_core::config::BANCO_PRINCIPAL;
 use heraclitus_core::{HeraclitusConfig, HeraclitusError};
 use heraclitus_proto::v1::heraclitus_server::HeraclitusServer;
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::body::Body;
 use tonic::codegen::{http, BoxFuture, Service};
 use tonic::Status;
@@ -44,6 +45,7 @@ pub struct Banco {
 }
 
 pub struct Bancos {
+    medidas: crate::medidas::Medidas,
     config: HeraclitusConfig,
     principal: Arc<Engine>,
     autenticador: Arc<Authenticator>,
@@ -80,6 +82,7 @@ impl Bancos {
         #[cfg(feature = "replication")] no: Option<crate::cluster::No>,
     ) -> Result<Arc<Self>, HeraclitusError> {
         let b = Arc::new(Self {
+            medidas: Default::default(),
             config: config.clone(),
             principal: principal.clone(),
             autenticador,
@@ -170,6 +173,7 @@ impl Bancos {
             Some(autenticador.clone()),
             Arc::downgrade(self),
         );
+        let rotas = rotas.merge(painel::documentacao());
         let rotas = if config.panel {
             rotas.merge(painel::rotas(config.fuso()?.0))
         } else {
@@ -401,29 +405,55 @@ impl Bancos {
         status.into_http()
     }
 
+    /// As medidas do servidor que `quem` pode ver.
+    pub(crate) fn medidas(&self, quem: &crate::auth::Principal) -> String {
+        crate::medidas::do_servidor(self, &self.medidas, quem)
+    }
+
+    #[cfg(feature = "replication")]
+    pub(crate) fn medidas_do_cluster(&self, nome: &str, para: &mut String) {
+        if nome == BANCO_PRINCIPAL {
+            if let Some(no) = &self.no {
+                no.medidas(nome, para);
+            }
+        } else if let Some(b) = self.aberto(nome) {
+            if let Some(c) = trancar(&b.cluster).as_ref() {
+                c.medidas(para);
+            }
+        }
+    }
+
     /// As rotas HTTP de todos os bancos.
     pub(crate) fn rotas(self: &Arc<Self>) -> axum::Router {
         let bancos = self.clone();
         axum::Router::new().fallback(move |req: axum::extract::Request| {
             let bancos = bancos.clone();
             async move {
-                use axum::http::StatusCode;
-                let (codigo, texto) = match bancos.escolher(req.headers()) {
-                    Ok(b) => {
-                        let Ok(r) = b.rest.clone().call(req).await;
-                        return r;
-                    }
-                    Err(Sem::Credencial(_)) => {
-                        let recusa = rest::recusa_rest(&req, None);
-                        recusas::registar(&bancos.principal, recusa).await;
-                        return rest::sem_credencial();
-                    }
-                    Err(Sem::Existe(m)) => (StatusCode::NOT_FOUND, m),
-                    Err(Sem::Pronto(m)) => (StatusCode::SERVICE_UNAVAILABLE, m),
-                };
-                rest::recusado(codigo, &texto)
+                let (operacao, desde) = (medidas::http(req.uri().path()), Instant::now());
+                let r = bancos.responder(req).await;
+                let como = medidas::do_http(r.status());
+                bancos.medidas.contar(operacao, desde, como);
+                r
             }
         })
+    }
+
+    async fn responder(&self, req: axum::extract::Request) -> axum::response::Response {
+        use axum::http::StatusCode;
+        let (codigo, texto) = match self.escolher(req.headers()) {
+            Ok(b) => {
+                let Ok(r) = b.rest.clone().call(req).await;
+                return r;
+            }
+            Err(Sem::Credencial(_)) => {
+                let recusa = rest::recusa_rest(&req, None);
+                recusas::registar(&self.principal, recusa).await;
+                return rest::sem_credencial();
+            }
+            Err(Sem::Existe(m)) => (StatusCode::NOT_FOUND, m),
+            Err(Sem::Pronto(m)) => (StatusCode::SERVICE_UNAVAILABLE, m),
+        };
+        rest::recusado(codigo, &texto)
     }
 }
 
@@ -446,16 +476,23 @@ impl Service<http::Request<Body>> for PorBanco {
     }
 
     fn call(&mut self, req: http::Request<Body>) -> Self::Future {
-        let recusa = match self.0.escolher(req.headers()) {
-            Ok(b) => return (b.rpc)(req),
+        let bancos = self.0.clone();
+        let (operacao, desde) = (medidas::grpc(req.uri().path()), Instant::now());
+        let resposta: Self::Future = match bancos.escolher(req.headers()) {
+            Ok(b) => (b.rpc)(req),
             // A mesma resposta de um banco que existe e em que não se entra.
             Err(Sem::Credencial(nome)) => {
-                let bancos = self.0.clone();
-                return Box::pin(async move { Ok(bancos.recusar(&nome, req).await) });
+                let bancos = bancos.clone();
+                Box::pin(async move { Ok(bancos.recusar(&nome, req).await) })
             }
-            Err(Sem::Existe(m)) => Status::not_found(m),
-            Err(Sem::Pronto(m)) => Status::unavailable(m),
+            Err(Sem::Existe(m)) => Box::pin(async { Ok(Status::not_found(m).into_http()) }),
+            Err(Sem::Pronto(m)) => Box::pin(async { Ok(Status::unavailable(m).into_http()) }),
         };
-        Box::pin(async move { Ok(recusa.into_http()) })
+        Box::pin(async move {
+            let r = resposta.await?;
+            let como = medidas::do_grpc(&r);
+            bancos.medidas.contar(operacao, desde, como);
+            Ok(r)
+        })
     }
 }

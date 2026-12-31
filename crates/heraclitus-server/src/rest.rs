@@ -135,7 +135,7 @@ pub fn router_with_sentinel(
         .route("/hvm/upsert", axum::routing::post(hvm_upsert))
         .route("/hvm/delete", axum::routing::post(hvm_delete))
         .route("/hvm/checkpoint", axum::routing::post(hvm_checkpoint));
-    let mut servico = crate::grpc::Service::new(engine.clone()).com_bancos(bancos);
+    let mut servico = crate::grpc::Service::new(engine.clone()).com_bancos(bancos.clone());
     if let Some(a) = &autenticador {
         servico = servico.com_autenticador(a.clone());
     }
@@ -158,6 +158,7 @@ pub fn router_with_sentinel(
     let routes = routes
         .with_state(engine.clone())
         .layer(Extension(sentinel))
+        .layer(Extension(bancos.clone()))
         .layer(Extension(ErasureAllowed(allow_erasure)));
 
     // A meta-auditoria fica DENTRO da autenticação (camada aplicada antes =
@@ -1665,6 +1666,8 @@ async fn compliance_status(State(engine): State<Arc<Engine>>) -> Response {
 
 async fn metrics(
     State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Extension(bancos): Extension<std::sync::Weak<crate::bancos::Bancos>>,
     #[cfg(feature = "soc")] Extension(sentinel): Extension<Option<Arc<SentinelRuntime>>>,
 ) -> Response {
     // `spawn_blocking`: o `prometheus_metrics` percorre o manifesto e conta
@@ -1673,7 +1676,13 @@ async fn metrics(
     // sempre, portanto é o pior de todos para deixar no reactor.
     let metricas = tokio::task::spawn_blocking({
         let engine = engine.clone();
-        move || engine.prometheus_metrics()
+        move || {
+            // Pelo principal vêem-se todos, cada linha com o seu banco.
+            match bancos.upgrade() {
+                Some(b) if Arc::ptr_eq(b.principal(), &engine) => Ok(b.medidas(&principal)),
+                _ => engine.prometheus_metrics(),
+            }
+        }
     })
     .await
     .unwrap_or_else(|erro| {

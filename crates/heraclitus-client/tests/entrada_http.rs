@@ -230,3 +230,82 @@ async fn administra_e_segue_o_log() {
         "{visto}"
     );
 }
+
+/// A documentação não promete nada que o servidor não tenha: cada operação, com os
+/// exemplos dela, chega a uma rota e tem uma das respostas que lá estão.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_documentacao_diz_a_verdade() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.access_credentials[3].databases = Some(vec!["*".into()]);
+    let s = Servidor::em(dir.path(), cfg).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let (c, api) = como("").cru("GET /openapi.json", "", "").await;
+    assert_eq!(c, 200);
+    assert_eq!(como("").cru("GET /docs", "", "").await.0, 200);
+    let um = |r: &Value| {
+        let nome = r["$ref"].as_str().and_then(|r| r.strip_prefix("#/"));
+        nome.map_or(r.clone(), |n| {
+            n.split('/').fold(api.clone(), |a, k| a[k].clone())
+        })
+    };
+    let chefe = como("chefe");
+    let primeiro = json!({"agent_id": "a", "content": "o registo 0"});
+    assert_eq!(chefe.post("/v1/events", primeiro).await.0, 201);
+    let mut n = 0;
+    // Do fim para o princípio: as partes de um arquivo antes de o concluir.
+    for (rota, ops) in api["paths"].as_object().unwrap().iter().rev() {
+        for (metodo, op) in ops.as_object().unwrap() {
+            if op["operationId"] == "seguir" {
+                continue; // não acaba; tem o teste dela
+            }
+            let mut caminho = rota.clone();
+            let mut busca = String::new();
+            for p in op["parameters"].as_array().unwrap() {
+                let p = um(p);
+                assert!(p["name"].is_string(), "{rota}: {p}");
+                let nome = p["name"].as_str().unwrap();
+                let v = p["example"].to_string().replace('"', "");
+                match p["in"].as_str().unwrap() {
+                    "path" => caminho = caminho.replace(&format!("{{{nome}}}"), &v),
+                    "query" => busca += &format!("&{nome}={v}"),
+                    _ => {}
+                }
+            }
+            let conteudo = op["requestBody"]["content"].as_object();
+            let exemplos: Vec<(String, String)> = match conteudo.and_then(|c| c.iter().next()) {
+                None => vec![(String::new(), String::new())],
+                Some((tipo, c)) => match c["examples"].as_object() {
+                    None => vec![(tipo.clone(), "abc".into())],
+                    Some(e) => e
+                        .values()
+                        .map(|e| (tipo.clone(), e["value"].to_string()))
+                        .collect(),
+                },
+            };
+            for (tipo, corpo) in exemplos {
+                let linha = format!("{} {caminho}?{busca}", metodo.to_uppercase());
+                let tipo = format!("Content-Type: {tipo}\r\n");
+                let (c, r) = chefe.cru(&linha, &tipo, &corpo).await;
+                // O que está desligado responde a dizer o que o liga.
+                if let Some(secao) = op["x-ligar"].as_str() {
+                    let m = r["message"].as_str().unwrap_or_default();
+                    assert!(m.contains(secao), "{linha}: {c} {r}");
+                    continue;
+                }
+                assert!(
+                    op["responses"][c.to_string()].is_object() && c != 400 && c != 403,
+                    "{linha} {corpo}: {c} {r}"
+                );
+                if c == 404 {
+                    assert_eq!(r["error"], "not_found", "{linha}: {r}");
+                }
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 20);
+}
