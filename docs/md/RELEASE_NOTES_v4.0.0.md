@@ -1,6 +1,6 @@
 # HeraclitusDB v4.0.0
 
-Data: 2026-12-30. Recomendamos a atualização a todos. Quem vem da versão 3 deve ler antes o
+Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 deve ler antes o
 [guia de migração](MIGRACAO_v4.md): a base abre sem conversão, mas alguns padrões mudaram.
 
 ## O que há de novo
@@ -59,6 +59,8 @@ Data: 2026-12-30. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - `connect(..., root_certificates=...)`, no cliente Python, ligava sem TLS se faltasse `tls=True`.
 - Bibliotecas de terceiros com avisos de segurança publicados foram atualizadas, entre elas a que lê
   JSON. As exceções que restam estão explicadas na [política de segurança](../../SECURITY.md).
+- O arquivo de citação e o pacote Python embutido indicavam licenças antigas. Todo o projeto é
+  GPL-2.0-only.
 - Mais de vinte falhas menores de conferência, de limites e de mensagens de erro.
 
 ## O que muda ao atualizar
