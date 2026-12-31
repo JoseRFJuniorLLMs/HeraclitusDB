@@ -483,6 +483,10 @@ impl RawSegmentWriter {
     pub fn min_hlc(&self) -> Option<u64> {
         (self.record_count > 0).then_some(self.min_hlc)
     }
+    /// A raiz lógica do que já se escreveu.
+    pub fn raiz(&self) -> [u8; 32] {
+        self.acc.clone().finalize()
+    }
     pub fn header(&self) -> &FileHeaderV6 {
         &self.header
     }

@@ -690,6 +690,21 @@ fn ler_ckpt(dir: &Path) -> V6Result<Option<(Lsn, u64, Hash)>> {
     Ok(Some((u(8), u(16), raiz)))
 }
 
+/// A folha de `lsn` numa árvore parada, sem a abrir nem corrigir. `None` se ela não
+/// chega lá.
+pub(super) fn folha_no_disco(dir: &Path, lsn: Lsn) -> V6Result<Option<Hash>> {
+    let Some((base, folhas, _)) = ler_ckpt(dir)? else {
+        return Ok(None);
+    };
+    let Some(m) = lsn.checked_sub(base).filter(|m| *m < folhas) else {
+        return Ok(None);
+    };
+    let f = File::open(dir.join(FICHEIRO_NOS))?;
+    let mut h = [0; 32];
+    ler_em(&f, CABECALHO + nos_de(m) * 32, &mut h)?;
+    Ok(Some(h))
+}
+
 #[cfg(unix)]
 fn ler_em(f: &File, pos: u64, destino: &mut [u8]) -> std::io::Result<()> {
     #[allow(unused_imports)]
