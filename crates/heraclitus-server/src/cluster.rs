@@ -728,6 +728,24 @@ mod tests {
     /// depois de cair a meio não grava duas vezes nem salta nada.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn lotes_e_condicoes_decidem_se_igual_em_todos_os_nos() {
+        // Numa máquina cheia o líder pode mudar a meio de uma gravação. A resposta é
+        // então "pode ter entrado ou não", e nada do que se segue se pode afirmar:
+        // recomeça-se com três nós novos.
+        for _ in 0..5 {
+            match tokio::spawn(lotes_e_condicoes_com_tres_nos()).await {
+                Ok(()) => return,
+                Err(e) => match e.into_panic() {
+                    p if p.is::<MudouOLider>() => {}
+                    p => std::panic::resume_unwind(p),
+                },
+            }
+        }
+        panic!("o líder mudou a meio em todas as tentativas");
+    }
+
+    struct MudouOLider;
+
+    async fn lotes_e_condicoes_com_tres_nos() {
         use crate::engine::Pedido;
         use heraclitus_core::condicao::{Condicao, DOC_ATTR};
 
@@ -790,6 +808,9 @@ mod tests {
                         .unwrap();
                     match r {
                         Err(HeraclitusError::NotReady(_)) => {}
+                        Err(e) if e.to_string().contains("perdeu a liderança") => {
+                            std::panic::panic_any(MudouOLider)
+                        }
                         r => return r.map(|v| v.iter().map(|g| g.lsn).collect()),
                     }
                 }
