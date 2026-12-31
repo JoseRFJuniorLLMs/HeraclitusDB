@@ -22,7 +22,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 CLIENTES = {
     "node": ("node", ["node", "--test"]),
     "go": ("go", ["go", "test", "-count=1", "./..."]),
-    "java": ("mvn", ["mvn", "-q", "-B", "test"]),
+    "java": ("javac", ["sh", "conformidade.sh"]),
     "dotnet": ("dotnet", ["dotnet", "run", "--project", "test"]),
 }
 
