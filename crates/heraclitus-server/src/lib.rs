@@ -700,7 +700,7 @@ async fn serve_inner(
         boot.ok_line(
             "Vigia do disco",
             &format!(
-                "uma volta à base a cada {}s, até {} registos/s",
+                "uma volta à base a cada {}s, até {} registros/s",
                 config.scrub_interval_secs, config.scrub_records_per_sec
             ),
         );

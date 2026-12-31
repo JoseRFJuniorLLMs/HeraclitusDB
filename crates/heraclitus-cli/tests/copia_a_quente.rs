@@ -277,7 +277,7 @@ fn chaves_mais_velhas_do_que_o_primeiro_apagamento() {
         aceitar_antigas: true,
     };
     let t = restaurar(&copia, &p("r1"), &c, None).unwrap();
-    assert!(t.contains("ATENÇÃO: a base registou 1 apagamentos"), "{t}");
+    assert!(t.contains("ATENÇÃO: a base registrou 1 apagamentos"), "{t}");
     c.apagamentos.push(p("d"));
     let t = restaurar(&copia, &p("r2"), &c, None).unwrap();
     assert!(!t.contains("ATENÇÃO"), "{t}");
@@ -315,6 +315,6 @@ fn a_copia_tem_de_conter_o_estado_que_alguem_guardou() {
         )
     };
     let t = r("r1", "antes").unwrap();
-    assert!(t.contains("os 5 registos dele são estes"), "{t}");
+    assert!(t.contains("os 5 registros dele são estes"), "{t}");
     assert!(r("r2", "depois").unwrap_err().contains("é anterior a ele"));
 }

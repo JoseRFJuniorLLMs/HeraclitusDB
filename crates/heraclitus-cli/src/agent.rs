@@ -190,7 +190,7 @@ pub fn export(
     )
     .map_err(|e| e.to_string())?;
     Ok(format!(
-        "Bundle:         {}\nFicheiro:       {}\nRegistos:       {}\nProvas:         {}\nPor selar:      {}\nFora do tecto:  {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
+        "Bundle:         {}\nFicheiro:       {}\nRegistros:      {}\nProvas:         {}\nPor selar:      {}\nFora do tecto:  {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
         outcome.bundle_id,
         outcome.path.display(),
         outcome.record_count,
@@ -573,7 +573,7 @@ mod tests {
             demo::DEMO_TENANT,
         )
         .unwrap();
-        assert!(out.contains("Registos:"), "{out}");
+        assert!(out.contains("Registros:"), "{out}");
         assert_eq!(verify(&zip, false, vec![]).1, 0);
     }
 

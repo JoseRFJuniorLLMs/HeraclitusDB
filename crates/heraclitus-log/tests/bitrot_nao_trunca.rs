@@ -104,7 +104,7 @@ fn cauda_torn_no_segmento_ativo_continua_a_recuperar() {
 
     let log = Log::open(dir.path(), 1 << 20, FsyncPolicy::Always)
         .expect("cauda torn no segmento ativo tem de ser recuperada");
-    assert_eq!(log.head(), 10, "os 10 registos bons têm de sobreviver");
+    assert_eq!(log.head(), 10, "os 10 registros bons têm de sobreviver");
 }
 
 /// Auditoria 2026-10-16, B1 (o mesmo padrão do HRKL v6): o segmento ATIVO
@@ -143,7 +143,7 @@ fn bitrot_no_meio_do_segmento_ativo_recusa_abrir_em_vez_de_truncar() {
 
     match Log::open(dir.path(), 1 << 20, FsyncPolicy::Always) {
         Ok(log) => panic!(
-            "abriu com head {} (antes 100): truncou registos confirmados",
+            "abriu com head {} (antes 100): truncou registros confirmados",
             log.head()
         ),
         Err(e) => assert!(e.to_string().contains("Recuso truncar"), "{e}"),
@@ -216,13 +216,13 @@ fn comprimento_estragado_no_ultimo_registo_de_um_selado_recusa_abrir() {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
         pos += RECORD_HEADER_LEN + len;
     }
-    assert_eq!(pos, fim_dos_registos, "setup: percurso dos registos");
+    assert_eq!(pos, fim_dos_registos, "setup: percurso dos registros");
     bytes[ultimo + 3] ^= 0x10; // byte alto do comprimento: ~256 MiB, além do EOF
     std::fs::write(&selado, &bytes).unwrap();
 
     match Log::open(dir.path(), 4096, FsyncPolicy::Always) {
         Ok(log) => panic!(
-            "abriu com head {} (antes {head_selado}): cortou o ultimo registo e o rodape",
+            "abriu com head {} (antes {head_selado}): cortou o ultimo registro e o rodape",
             log.head()
         ),
         Err(e) => assert!(e.to_string().contains("valid footer at EOF"), "{e}"),

@@ -199,7 +199,7 @@ fn um_segmento_de_zero_bytes_nao_impede_o_arranque() {
             .unwrap_or_else(|e| panic!("verify falhou na passagem {passagem}: {e}"));
         assert!(
             report.records >= esperado,
-            "passagem {passagem}: registos duraveis desapareceram ({esperado} -> {})",
+            "passagem {passagem}: registros duraveis desapareceram ({esperado} -> {})",
             report.records
         );
         // O log tem de continuar utilizável, não só legível.
@@ -285,7 +285,7 @@ fn a_truncate_intent_never_extends_a_crash_stub() {
             .unwrap_or_else(|e| panic!("verify falhou na passagem {passagem}: {e}"));
         assert!(
             report.records >= esperado,
-            "passagem {passagem}: registos duraveis desapareceram ({esperado} -> {})",
+            "passagem {passagem}: registros duraveis desapareceram ({esperado} -> {})",
             report.records
         );
         drop(log);

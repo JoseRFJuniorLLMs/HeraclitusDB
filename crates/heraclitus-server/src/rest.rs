@@ -2105,7 +2105,7 @@ mod tier_tests {
 
         let receipt = engine.demote_segment(seg).await.unwrap();
         assert_eq!(receipt.segment_id, seg);
-        assert!(receipt.record_count > 0, "recibo conta registos");
+        assert!(receipt.record_count > 0, "recibo conta registros");
         assert!(receipt.parquet_path.is_some(), "espelho Parquet criado");
 
         // O recibo verifica: re-computa o Merkle do objeto cold e confere.
@@ -2762,7 +2762,7 @@ mod meta_auditoria_tests {
             lista
                 .iter()
                 .any(|a| a["principal"] == "auditora" && a["ok"] == "true"),
-            "a leitura REST tem de ficar registada com a identidade autenticada: {acessos}"
+            "a leitura REST tem de ficar registrada com a identidade autenticada: {acessos}"
         );
     }
 
@@ -2821,7 +2821,7 @@ mod meta_auditoria_tests {
         assert!(codigo >= 400, "tem de ser recusada: {codigo}");
         assert!(
             engine.head() > antes,
-            "a tentativa recusada tem de deixar registo"
+            "a tentativa recusada tem de deixar registro"
         );
     }
 

@@ -86,7 +86,7 @@ fn correr() -> Result<String, Erro> {
                 .to_string()
             } else {
                 format!(
-                    "CONFERE\nOs {} registos do estado antigo continuam iguais; agora são {}.",
+                    "CONFERE\nOs {} registros do estado antigo continuam iguais; agora são {}.",
                     anterior.estado.tamanho, agora.estado.tamanho
                 )
             })
@@ -120,12 +120,12 @@ fn correr() -> Result<String, Erro> {
                 .to_string());
             }
             let mut s = format!(
-                "CONFERE\nBase {}\nEstado assinado em {} com {} registos\n",
+                "CONFERE\nBase {}\nEstado assinado em {} com {} registros\n",
                 estado.origem, estado.hora, estado.tamanho
             );
             for c in &registos {
                 s.push_str(&format!(
-                    "\nRegisto {} ({})\n  gravado em   {}\n",
+                    "\nRegistro {} ({})\n  gravado em   {}\n",
                     c.registo.lsn,
                     ulid(&c.registo.id),
                     data_do_hlc(c.registo.hlc),

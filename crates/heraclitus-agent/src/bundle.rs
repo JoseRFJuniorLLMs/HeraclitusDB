@@ -413,12 +413,12 @@ fn readme_text(
     s.push_str("Sem o binário do Heraclitus, os digests continuam conferíveis:\n\n");
     s.push_str("  unzip -d bundle <este-ficheiro>.zip && cd bundle && sha256sum -c SHA256SUMS\n\n");
     s.push_str("O que este pacote prova\n-----------------------\n\n");
-    s.push_str("Que os registos aqui incluídos estavam no histórico append-only com\n");
+    s.push_str("Que os registros aqui incluídos estavam no histórico append-only com\n");
     s.push_str("o conteúdo exacto que aqui aparece, e que esse histórico não foi\n");
-    s.push_str("alterado depois. NÃO prova que as decisões registadas foram correctas.\n\n");
+    s.push_str("alterado depois. NÃO prova que as decisões registradas foram correctas.\n\n");
     if pending > 0 {
         s.push_str(&format!(
-            "Nota: {pending} registo(s) ainda estavam no segmento activo (por selar)\n\
+            "Nota: {pending} registro(s) ainda estavam no segmento activo (por selar)\n\
              quando o pacote foi criado e por isso não trazem prova de inclusão.\n\
              O resultado da verificação será PARTIAL, não VERIFIED.\n\n"
         ));

@@ -85,8 +85,8 @@ fn verify_le_a_base_inteira_pelos_dois_caminhos_e_nao_escreve_nada() {
         ] {
             let s = cli(&args);
             assert!(s.ok, "{}", s.texto);
-            assert!(s.texto.contains("registos lidos: 23"), "{}", s.texto);
-            assert!(s.texto.contains("por selar: 3 registos"), "{}", s.texto);
+            assert!(s.texto.contains("registros lidos: 23"), "{}", s.texto);
+            assert!(s.texto.contains("por selar: 3 registros"), "{}", s.texto);
         }
         let s = cli(&[p("log-inspect"), &alvo]);
         assert!(s.ok && s.texto.contains("head lsn: 23"), "{}", s.texto);

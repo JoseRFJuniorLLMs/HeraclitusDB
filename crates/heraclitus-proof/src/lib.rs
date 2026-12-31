@@ -33,12 +33,12 @@ impl std::fmt::Display for Erro {
             Self::Encolheu { de, para } => {
                 write!(
                     f,
-                    "o histórico encolheu: tinha {de} registos e agora tem {para}"
+                    "o histórico encolheu: tinha {de} registros e agora tem {para}"
                 )
             }
             Self::Reescrito { tamanho } => write!(
                 f,
-                "o histórico foi reescrito: os primeiros {tamanho} registos já não são os mesmos"
+                "o histórico foi reescrito: os primeiros {tamanho} registros já não são os mesmos"
             ),
         }
     }

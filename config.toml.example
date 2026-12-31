@@ -21,7 +21,7 @@ storage_format = "v6"
 fsync = { mode = "shared" }
 # Tamanho a que um segmento fecha, em bytes.       HERACLITUS_SEGMENT_MAX_BYTES
 segment_max_bytes = 8388608
-# Cifra cada registo no disco, com uma chave por agent_id em <data_dir>/keys. É o
+# Cifra cada registro no disco, com uma chave por agent_id em <data_dir>/keys. É o
 # que permite apagar alguém. Não cifra o que já lá está: ver `migrate-encrypt`.
 #                                                         HERACLITUS_ENCRYPTION
 encryption_at_rest = false
@@ -75,7 +75,7 @@ production_mode = false
 
 # ── Manutenção, em segundos; 0 desliga ───────────────────────────────────────
 
-# Idade máxima de um registo num segmento por fechar.
+# Idade máxima de um registro num segmento por fechar.
 v6_seal_interval_secs = 3600                       # HERACLITUS_V6_SEAL_INTERVAL
 # Comprime os segmentos fechados.               HERACLITUS_V6_PACKING_INTERVAL
 v6_packing_interval_secs = 30
@@ -94,7 +94,7 @@ telemetry_interval_secs = 0
 
 # ── Memória e índices ────────────────────────────────────────────────────────
 
-# Registos recentes em memória.
+# Registros recentes em memória.
 memtable_cap = 100000
 # Teto da memória dos índices, em bytes, e o que fazer acima dele: "warn" só
 # avisa, "reject_writes" recusa gravações.
@@ -114,7 +114,7 @@ compaction_max_cores = 1
 #   search  RECALL, NEAREST, FUSE (texto e vetores)
 #   graph   grafo temporal de relações e resolução de entidades
 #   soc     eventos de segurança, casos, Sentinel
-#   agent   registo de agentes de IA, configurado em [agent_black_box]
+#   agent   registro de agentes de IA, configurado em [agent_black_box]
 modules = []
 # Quanto a memória decai com o tempo, no módulo search.
 activation_decay = 0.5

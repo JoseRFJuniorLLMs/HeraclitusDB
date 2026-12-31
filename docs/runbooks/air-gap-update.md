@@ -29,7 +29,7 @@ quando aponta para fora.
 
 O bundle traz binários, dependências, SBOM, manifestos, assinaturas, âncoras de
 confiança e documentação. Transporte-o pelo meio aprovado (suporte físico
-controlado, com cadeia de custódia registada — o suporte faz parte da prova).
+controlado, com cadeia de custódia registrada — o suporte faz parte da prova).
 
 ## Verificar **antes** de instalar, dentro do air gap
 

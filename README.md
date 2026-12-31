@@ -169,9 +169,9 @@ heraclitus-verify prova.json --key @chave.txt
 ```text
 CONFERE
 Base heraclitusdb/cc6404353717f00ea18aacd9154615b8
-Estado assinado em 2026-12-30T21:25:55.567Z com 2 registos
+Estado assinado em 2026-12-30T21:25:55.567Z com 2 registros
 
-Registo 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
+Registro 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
   gravado em   2026-12-30T21:25:55.403Z
   agente       protocolo
   tipo         Oficio

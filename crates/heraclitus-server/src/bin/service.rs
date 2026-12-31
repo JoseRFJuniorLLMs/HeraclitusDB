@@ -99,7 +99,7 @@ fn print_usage() {
         "heraclitus-service — HeraclitusDB como serviço do Windows\n\
          \n\
          Uso (PowerShell como Administrador):\n\
-         \u{20}\u{20}heraclitus-service install [config.toml]   regista o serviço (auto-start)\n\
+         \u{20}\u{20}heraclitus-service install [config.toml]   registra o serviço (auto-start)\n\
          \u{20}\u{20}heraclitus-service uninstall               remove o serviço\n\
          \u{20}\u{20}heraclitus-service console [config.toml]    corre em primeiro plano (debug)\n\
          \u{20}\u{20}heraclitus-service status                  mostra o estado e o log\n\

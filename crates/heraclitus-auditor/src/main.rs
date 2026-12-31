@@ -136,11 +136,11 @@ async fn main() -> ExitCode {
 fn dizer(v: &Volta) -> u8 {
     match v {
         Volta::Primeira { tamanho } => {
-            println!("PRIMEIRO ESTADO guardado, com {tamanho} registos");
+            println!("PRIMEIRO ESTADO guardado, com {tamanho} registros");
             CERTO
         }
         Volta::Certo { de, para } => {
-            println!("CERTO: os {de} registos conhecidos continuam iguais; agora são {para}");
+            println!("CERTO: os {de} registros conhecidos continuam iguais; agora são {para}");
             CERTO
         }
         Volta::Alarme(a) => {

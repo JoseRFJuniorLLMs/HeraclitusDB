@@ -1803,7 +1803,7 @@ impl HeraclitusConfig {
             if self.encryption_at_rest {
                 return Err(invalid(
                     "replicação e cifra em repouso ainda não funcionam juntas: o diário do \
-                     consenso guarda os registos em claro. Desligue uma das duas, ou cifre o \
+                     consenso guarda os registros em claro. Desligue uma das duas, ou cifre o \
                      disco por fora do banco e mantenha encryption_at_rest = false"
                         .into(),
                 ));

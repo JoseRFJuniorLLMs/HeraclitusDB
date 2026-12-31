@@ -285,7 +285,7 @@ impl Engine {
         }
         if repetidos.len() != episodios.len() {
             return Err(HeraclitusError::Query(format!(
-                "{} dos {} registos deste lote já foram gravados por outro pedido",
+                "{} dos {} registros deste lote já foram gravados por outro pedido",
                 repetidos.len(),
                 episodios.len()
             )));
@@ -328,7 +328,7 @@ impl Engine {
         }
         self.gravar_junto(principal, vec![p])?
             .pop()
-            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
     fn notario(&self) -> Result<&Notario, HeraclitusError> {
@@ -350,7 +350,7 @@ impl Engine {
         let notario = self.notario()?;
         let log = self.log.so_v6()?;
         let Some(ultimo) = lsns.iter().max() else {
-            return Err(HeraclitusError::Query("nenhum registo pedido".into()));
+            return Err(HeraclitusError::Query("nenhum registro pedido".into()));
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;

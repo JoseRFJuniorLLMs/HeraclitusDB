@@ -247,7 +247,7 @@ class Client:
         `valid_from` e `valid_to` dizem quando o facto vale: `date`, `datetime`, texto
         ISO 8601 ou milissegundos. O fim não entra.
 
-        `expect=("of-12", 41)` só grava se o último registo do documento `of-12` ainda
+        `expect=("of-12", 41)` só grava se o último registro do documento `of-12` ainda
         for o LSN 41; `expect=("of-12", heraclitusdb.NEW)`, se ele ainda não existir.
 
         `receipt=True` devolve um dicionário com o comprovante assinado em `receipt`.
@@ -382,7 +382,7 @@ class Client:
 
     # ── provas ───────────────────────────────────────────────────────────
     def prove(self, lsns):
-        """O pacote de evidência destes registos, em texto JSON: guarde-o num ficheiro
+        """O pacote de evidência destes registros, em texto JSON: guarde-o num ficheiro
         e confira-o com o `heraclitus-verify`, noutra máquina."""
         try:
             return self._stub.Prove(
@@ -395,7 +395,7 @@ class Client:
 
     def signed_state(self, known_size=0):
         """O estado assinado de agora, com a prova de que continua o que tinha
-        `known_size` registos. É o que o `heraclitus-auditor` pede a cada volta."""
+        `known_size` registros. É o que o `heraclitus-auditor` pede a cada volta."""
         try:
             return self._stub.SignedState(
                 pb.SignedStateRequest(known_size=int(known_size)),
@@ -422,7 +422,7 @@ class Client:
         return self.admin(f"shred:{agent_id}")
 
     def seal(self):
-        """Fecha o segmento atual do log (papel admin). A partir daí cada registo
+        """Fecha o segmento atual do log (papel admin). A partir daí cada registro
         dele tem prova de inclusão. Devolve o segmento selado, ou None."""
         res = self.admin("seal")
         if not res["ok"]:

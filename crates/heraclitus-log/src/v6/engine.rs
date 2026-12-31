@@ -3078,7 +3078,7 @@ impl V6Log {
     ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
         self.append_inner_locked(state, vec![episode], expected_lsn)?
             .pop()
-            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
     /// Grava e publica os episódios numa só escrita; devolve o LSN de cada um e o
@@ -4512,7 +4512,7 @@ mod tests {
         assert_eq!(
             log.read(0).unwrap().unwrap().1.content,
             b"payload-0".to_vec(),
-            "a leitura do primeiro registo não pode depender do fim do ficheiro"
+            "a leitura do primeiro registro não pode depender do fim do ficheiro"
         );
         assert!(
             log.verify_sealed(IntegrityLevel::Physical).is_err(),
@@ -4714,7 +4714,7 @@ mod tests {
         // Sem pelo menos um segmento com 2+ registos o teste seria vazio.
         assert!(
             manifest.segments_v2.iter().any(|s| s.record_count >= 2),
-            "a montagem tem de produzir segmentos com varios registos"
+            "a montagem tem de produzir segmentos com varios registros"
         );
 
         // Para todo o `to`, [0, to) tem exactamente `to` registos, 0..to-1.
@@ -4799,7 +4799,7 @@ mod tests {
         let tamanho_primeiro = primeiro.active().unwrap().physical_size;
         assert!(
             primeiro.record_count >= 3 * JANELA as u64,
-            "o primeiro segmento tem de ter muito mais do que uma janela ({} registos)",
+            "o primeiro segmento tem de ter muito mais do que uma janela ({} registros)",
             primeiro.record_count
         );
         let (linhas, contadores) = log.varrer_com_contadores(0, head, JANELA).unwrap();
@@ -5015,7 +5015,7 @@ mod tests {
         assert_eq!(
             lsns,
             (0..head).collect::<Vec<Lsn>>(),
-            "a varredura podada perdeu os registos que estavam na cauda"
+            "a varredura podada perdeu os registros que estavam na cauda"
         );
     }
 
@@ -5452,7 +5452,7 @@ mod tests {
         assert_eq!(
             log.head(),
             12,
-            "registos duraveis ficaram inacessiveis por causa do toco"
+            "registros duraveis ficaram inacessiveis por causa do toco"
         );
         assert_eq!(
             log.read(0).unwrap().unwrap().1.content,

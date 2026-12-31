@@ -515,7 +515,7 @@ mod tests {
         };
         let mut w = RawSegmentWriter::create(path, init).unwrap();
         for i in 0..n {
-            let p = format!("registo {i} com conteudo").into_bytes();
+            let p = format!("registro {i} com conteudo").into_bytes();
             w.append(500 + i, 10 + i, &p, &hasher(500 + i, 10 + i, &p).unwrap())
                 .unwrap();
         }
@@ -616,7 +616,7 @@ mod tests {
         };
         let mut w = RawSegmentWriter::create(&raw, init).unwrap();
         for i in 0..20u64 {
-            let p = format!("registo {i} com conteudo").into_bytes();
+            let p = format!("registro {i} com conteudo").into_bytes();
             w.append(500 + i, 10 + i, &p, &hasher(500 + i, 10 + i, &p).unwrap())
                 .unwrap();
         }

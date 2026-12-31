@@ -49,7 +49,7 @@ diff -r "$p/credentials" "$t/credentials" && cmp "$p/heraclitus.toml" "$t/heracl
 [ -x "$p/bin/heraclitus-server.anterior" ] || falha "não guardou o programa anterior"
 iniciar
 curl -fsS -H "authorization: Bearer $(cat "$p/credentials/admin.token")" -H 'content-type: application/json' \
-  $url/v1/query -d '{"gql":"HISTORY(\"of-1\")"}' | grep -qF "segredo do ofício" || falha "o registo não sobreviveu à atualização"
+  $url/v1/query -d '{"gql":"HISTORY(\"of-1\")"}' | grep -qF "segredo do ofício" || falha "o registro não sobreviveu à atualização"
 parar
 ok "atualização: dados, credenciais e configuração como estavam"
 

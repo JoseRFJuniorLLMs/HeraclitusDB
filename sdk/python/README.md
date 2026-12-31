@@ -75,7 +75,7 @@ for ev in db.subscribe(from_lsn=db.head()):
 | Método | O quê |
 |---|---|
 | `connect(addr, *, tls, root_certificates, private_key, certificate_chain, token)` | abre conexão (gRPC) |
-| `append(kind, content, *, attrs, parents, agent_id, session_id, idempotency_key, valid_from, valid_to, expect, receipt)` | grava um registo → LSN, ou um dicionário com o comprovante |
+| `append(kind, content, *, attrs, parents, agent_id, session_id, idempotency_key, valid_from, valid_to, expect, receipt)` | grava um registro → LSN, ou um dicionário com o comprovante |
 | `append_many(events, *, atomic=False, receipt=False)` | grava vários; com `atomic`, todos ou nenhum |
 | `history(doc_id, *, attr, valid_at, as_of, proof)` | todas as versões de um documento |
 | `why(event_id, *, valid_at, as_of)` | a cadeia de causas |

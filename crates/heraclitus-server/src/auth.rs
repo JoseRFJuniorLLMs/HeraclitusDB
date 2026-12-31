@@ -238,7 +238,7 @@ pub fn vincular_aprovador<'a>(
 ) -> Result<&'a str, String> {
     match pedido {
         Some(p) if p != identidade => Err(format!(
-            "approver '{p}' nao coincide com a identidade autenticada '{identidade}' —              uma aprovacao so pode ser registada em nome de quem a faz"
+            "approver '{p}' nao coincide com a identidade autenticada '{identidade}' —              uma aprovacao so pode ser registrada em nome de quem a faz"
         )),
         _ => Ok(identidade),
     }

@@ -322,7 +322,7 @@ async fn shadow_regista_mas_deixa_passar() {
     let rows = h.runtime.scan().unwrap();
     let decisoes = projection::project_policy_decisions(&rows);
     let deny = decisoes.iter().find(|d| d.decision == "deny").unwrap();
-    assert!(!deny.enforced, "shadow tem de registar enforced=false");
+    assert!(!deny.enforced, "shadow tem de registrar enforced=false");
     assert!(!rows
         .iter()
         .any(|r| r.evidence.kind == AgentEvidenceKindV1::ToolDenied));

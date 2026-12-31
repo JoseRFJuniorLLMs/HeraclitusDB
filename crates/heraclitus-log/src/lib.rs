@@ -1086,7 +1086,7 @@ fn ler_exato_em(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Resul
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "fim de ficheiro a meio do registo",
+                "fim de ficheiro a meio do registro",
             ));
         }
         buf = &mut buf[n..];
@@ -1243,9 +1243,9 @@ impl Log {
                     return Err(HeraclitusError::Corruption {
                         context: format!("segmento {id} ({})", path.display()),
                         detail: format!(
-                            "registo ilegível no offset {} de um segmento NÃO-ativo \
+                            "registro ilegível no offset {} de um segmento NÃO-ativo \
                              (bit rot / falha de hardware). Recuso truncar: perderia os \
-                             registos seguintes e reescreveria a raiz Merkle sobre o que \
+                             registros seguintes e reescreveria a raiz Merkle sobre o que \
                              sobrasse. Restaure este segmento de backup ou de uma réplica.",
                             scan.valid_len
                         ),
@@ -1268,9 +1268,9 @@ impl Log {
                         return Err(HeraclitusError::Corruption {
                             context: format!("segmento {id} ({})", path.display()),
                             detail: format!(
-                                "registo ilegível no offset {} do segmento ativo que não é uma \
+                                "registro ilegível no offset {} do segmento ativo que não é uma \
                                  escrita interrompida ({motivo}). Recuso truncar: apagaria \
-                                 registos confirmados e reutilizaria os seus LSN. Restaure este \
+                                 registros confirmados e reutilizaria os seus LSN. Restaure este \
                                  segmento de backup ou de uma réplica.",
                                 scan.valid_len
                             ),
@@ -2122,7 +2122,7 @@ impl Log {
             }
             _ => Err(HeraclitusError::Corruption {
                 context: format!("Segmento: {seg}"),
-                detail: "CRC-32C violado no registo".into(),
+                detail: "CRC-32C violado no registro".into(),
             }),
         }
     }
@@ -2325,7 +2325,7 @@ impl Log {
                                 return Err(HeraclitusError::Corruption {
                                     context: format!("Segmento: {}", container.meta.id),
                                     detail: format!(
-                                        "registo ilegível no LSN {scan_lsn} durante o scan \
+                                        "registro ilegível no LSN {scan_lsn} durante o scan \
                                          (CRC-32C violado?) — recuso devolver um histórico \
                                          com buracos silenciosos"
                                     ),

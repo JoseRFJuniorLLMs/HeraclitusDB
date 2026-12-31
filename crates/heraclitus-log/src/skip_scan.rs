@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(
             obtido.len(),
             esperado.len(),
-            "o sidecar corrompido fez a query perder registos"
+            "o sidecar corrompido fez a query perder registros"
         );
     }
 }

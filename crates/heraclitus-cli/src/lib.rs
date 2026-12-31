@@ -166,7 +166,7 @@ pub fn recuperar_cauda(
     };
     let descrever = |d: &duravel::CaudaDanificada| {
         format!(
-            "segmento {}: {}\nperdem-se os registos a partir do LSN {} ({} bytes a partir do offset {})",
+            "segmento {}: {}\nperdem-se os registros a partir do LSN {} ({} bytes a partir do offset {})",
             d.segmento, d.motivo, d.primeiro_lsn_perdido, d.bytes, d.offset
         )
     };
@@ -175,7 +175,7 @@ pub fn recuperar_cauda(
             None => "o fim do log não tem dano que impeça o arranque; nada a fazer".into(),
             Some(d) => format!(
                 "{}\nNada foi alterado. Se houver cópia ou réplica, restaure-a. Para continuar \
-                 sem estes registos, repita com --accept-loss.",
+                 sem estes registros, repita com --accept-loss.",
                 descrever(&d)
             ),
         });
@@ -206,7 +206,7 @@ fn tem_segmentos_legados(dir: &std::path::Path) -> std::io::Result<bool> {
 
 fn sem_registos(dir: &std::path::Path) -> heraclitus_core::HeraclitusError {
     heraclitus_core::HeraclitusError::Config(format!(
-        "o log em {} não tem nenhum registo: nada foi verificado",
+        "o log em {} não tem nenhum registro: nada foi verificado",
         dir.display()
     ))
 }
@@ -253,7 +253,7 @@ fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
             hex32(&s.logical_root)
         );
     }
-    out += &format!("registos ainda por selar: {}\n", a.registos_por_selar);
+    out += &format!("registros ainda por selar: {}\n", a.registos_por_selar);
     Ok(out)
 }
 
@@ -329,7 +329,7 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
         return Err(sem_registos(raiz));
     }
     let mut out = format!(
-        "HRKL v6: conferência completa de {}\nregistos lidos: {}\n",
+        "HRKL v6: conferência completa de {}\nregistros lidos: {}\n",
         raiz.display(),
         a.registos()
     );
@@ -337,13 +337,13 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
         out += "segmentos selados: 0 — nenhuma raiz para conferir\n";
     } else {
         out += &format!(
-            "segmentos selados: {} ({} ficheiros), com {} registos; raízes recalculadas e iguais às do catálogo\n",
+            "segmentos selados: {} ({} ficheiros), com {} registros; raízes recalculadas e iguais às do catálogo\n",
             a.segmentos_selados, a.geracoes, a.registos_selados
         );
     }
     if a.registos_por_selar > 0 {
         out += &format!(
-            "por selar: {} registos, só com CRC e sem prova até o segmento fechar\n",
+            "por selar: {} registros, só com CRC e sem prova até o segmento fechar\n",
             a.registos_por_selar
         );
     }
@@ -364,7 +364,7 @@ fn catalogo_conferido(dir: &std::path::Path) -> Result<(DatabaseManifest, String
                 return Err(sem_registos(&raiz).to_string());
             }
             let resumo = format!(
-                "segmentos {} · registos selados {} · por selar {}",
+                "segmentos {} · registros selados {} · por selar {}",
                 a.segmentos_selados, a.registos_selados, a.registos_por_selar
             );
             Ok((a.manifesto.unwrap_or_default(), resumo))
@@ -377,7 +377,7 @@ fn catalogo_conferido(dir: &std::path::Path) -> Result<(DatabaseManifest, String
                 return Err(sem_registos(&raiz).to_string());
             }
             let resumo = format!(
-                "segmentos {} · registos {} · merkle recalculado {}",
+                "segmentos {} · registros {} · merkle recalculado {}",
                 r.segments, r.records, r.merkle_ok
             );
             Ok((heraclitus_log::EpisodeLog::manifest(&log), resumo))
@@ -731,7 +731,7 @@ origem:  {}
 destino: {}
 namespace: {}
 segmentos: {}
-registos: {}
+registros: {}
 lsn: [{}, {}]
 manifest generation: {}
 cauda activa legada selada: {}
@@ -759,7 +759,7 @@ equivalencia verificada: {}
     );
     for s in &relatorio.segments {
         out.push_str(&format!(
-            "segment {:>6}  v{}  lsn [{}, {}]  registos {:>8}  raiz legada {}  recibo {}
+            "segment {:>6}  v{}  lsn [{}, {}]  registros {:>8}  raiz legada {}  recibo {}
 ",
             s.segment_id,
             s.legacy_format,

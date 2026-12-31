@@ -201,7 +201,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
         let max = pedaco.min((fim - de) as usize);
         let lidos = match log.conferir_com_a_arvore(&mut p, max) {
             Ok(0) => {
-                vigia.falha(engine, de, fim, "faltam registos no disco");
+                vigia.falha(engine, de, fim, "faltam registros no disco");
                 break;
             }
             Ok(n) => n,
@@ -224,7 +224,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
                 engine,
                 lsn,
                 lsn + 1,
-                "o registo não confere com a árvore de histórico",
+                "o registro não confere com a árvore de histórico",
             );
         }
         vigia.mudar(|r| {
@@ -241,7 +241,7 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
             engine,
             estado.base,
             fim,
-            "os registos estão certos, mas o ficheiro da árvore de histórico não",
+            "os registros estão certos, mas o ficheiro da árvore de histórico não",
         );
     }
     vigia.mudar(|r| {

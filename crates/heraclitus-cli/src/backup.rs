@@ -288,7 +288,7 @@ pub fn conferir(copia: &Path) -> Res<String> {
     let (m, n) = conferir_ficheiros(copia, FORMATO)?;
     let payload = copia.join("data");
     let log = if m["head_lsn"] == json!(0) {
-        "a base ainda não tinha registos".into()
+        "a base ainda não tinha registros".into()
     } else {
         crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
     };
@@ -497,7 +497,7 @@ fn apagar_outra_vez(base: &Path, chaves: &Chaves) -> Res<String> {
         }
         if ilegiveis > 0 && chaves.apagamentos.is_empty() {
             nota = format!(
-                "ATENÇÃO: a base registou {ilegiveis} apagamentos de titulares que esta cópia das \
+                "ATENÇÃO: a base registrou {ilegiveis} apagamentos de titulares que esta cópia das \
                  chaves é antiga demais para ler. Esses titulares voltaram a ler-se. Repita os \
                  apagamentos ou restaure com --erasures-from\n"
             );
@@ -527,7 +527,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
     let aqui = log.estado_duravel().map_err(|e| e.to_string())?;
     if aqui.base != e.base_lsn || aqui.tamanho < e.tamanho {
         return Err(format!(
-            "o estado assinado tem {} registos e a cópia só tem {}: é anterior a ele",
+            "o estado assinado tem {} registros e a cópia só tem {}: é anterior a ele",
             e.tamanho, aqui.tamanho
         ));
     }
@@ -536,7 +536,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
         return Err("a cópia NÃO confere com o estado assinado: o histórico não é o mesmo".into());
     }
     Ok(format!(
-        "confere com o estado assinado de {}: os {} registos dele são estes\n",
+        "confere com o estado assinado de {}: os {} registros dele são estes\n",
         e.hora, e.tamanho
     ))
 }

@@ -139,7 +139,7 @@ fn main() {
     println!("\n=== Sonda de otimizacao da LEITURA ===\n");
     println!("segmento : {}", path.display());
     println!(
-        "tamanho  : {:.1} MB · {} registos · FORMAT v{version}\n",
+        "tamanho  : {:.1} MB · {} registros · FORMAT v{version}\n",
         tam as f64 / 1e6,
         offs.len()
     );
@@ -151,7 +151,7 @@ fn main() {
         .map(|i| offs[(i * passo) % offs.len()])
         .collect();
 
-    println!("-- LEITURA PONTUAL · {amostras} registos do MESMO segmento -------");
+    println!("-- LEITURA PONTUAL · {amostras} registros do MESMO segmento -------");
 
     let mut l1 = Vec::with_capacity(amostras);
     let t = Instant::now();
@@ -267,7 +267,7 @@ fn main() {
     {
         let seg = MappedSegment::open(&path).expect("mmap");
         for rec in seg.records() {
-            let (_lsn, _hlc, p) = rec.expect("registo integro");
+            let (_lsn, _hlc, p) = rec.expect("registro integro");
             bytes6 += p.len();
             n6 += 1;
         }
@@ -276,7 +276,7 @@ fn main() {
 
     let mbps = |bytes: usize, d: Duration| bytes as f64 / 1e6 / d.as_secs_f64();
     println!(
-        "  4. como esta (File cru, 2 read_exact/registo) : {n4:>7} reg · {d4:>9.2?} · {:>8.0} reg/s · {:>6.0} MB/s",
+        "  4. como esta (File cru, 2 read_exact/registro) : {n4:>7} reg · {d4:>9.2?} · {:>8.0} reg/s · {:>6.0} MB/s",
         n4 as f64 / d4.as_secs_f64(),
         mbps(bytes4, d4)
     );
