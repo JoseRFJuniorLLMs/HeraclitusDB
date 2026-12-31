@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use heraclitus_author::{
     abrir_chave, agora_ms, assinar, criar_chave, data, nome_da_base, Acto, Declaracao,
 };
-use heraclitus_client::Client;
+use heraclitus_client::{Client, Servidor};
 use heraclitus_crypto::assinatura::{base64, ChaveComNome, Papel, Publica};
 use heraclitus_proto::json::{ler_eventos, Autor, Evento};
 use heraclitus_proto::v1::{AppendBatchRequest, AppendRequest};
@@ -113,22 +113,6 @@ struct Assinar {
     database: String,
 }
 
-#[derive(Args)]
-struct Servidor {
-    /// Como http://127.0.0.1:7474.
-    #[arg(long)]
-    server: String,
-    /// Ficheiro com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
-    #[arg(long)]
-    token_file: Option<PathBuf>,
-    /// Autoridade que assinou o certificado do servidor, em PEM.
-    #[arg(long)]
-    ca: Option<PathBuf>,
-    /// O nome no certificado, se não for o do endereço.
-    #[arg(long)]
-    tls_name: Option<String>,
-}
-
 enum Erro {
     Pedido(String),
     Servidor(String),
@@ -163,23 +147,6 @@ async fn main() -> ExitCode {
 
 fn ler(p: &Path) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
-}
-
-impl Servidor {
-    async fn ligar(&self) -> Result<Client, String> {
-        let token = match &self.token_file {
-            Some(f) => Some(ler(f)?),
-            None => std::env::var("HERACLITUS_TOKEN").ok(),
-        };
-        let ca = self.ca.as_deref().map(ler).transpose()?;
-        Client::open(
-            &self.server,
-            ca.map(String::into_bytes),
-            self.tls_name.as_deref(),
-            token.as_deref(),
-        )
-        .await
-    }
 }
 
 /// O que o servidor sabe de um autor.

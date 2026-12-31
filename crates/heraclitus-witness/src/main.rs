@@ -2,7 +2,7 @@
 //! assinaturas para a nossa.
 
 use clap::{Args, Parser, Subcommand};
-use heraclitus_client::Client;
+use heraclitus_client::Servidor;
 use heraclitus_http::aviso::Destino;
 use heraclitus_proof::registo::data_ms;
 use heraclitus_proof::ChavePublica;
@@ -65,7 +65,8 @@ enum Cmd {
         #[command(flatten)]
         pasta: Pasta,
     },
-    /// Do lado da base: recolhe as assinaturas e entrega-as ao servidor.
+    /// Do lado da base: recolhe as assinaturas e entrega-as ao servidor. O token de
+    /// acesso tem de ser de papel Auditor.
     Collect(Box<Recolher>),
 }
 
@@ -79,22 +80,11 @@ struct Pasta {
 
 #[derive(Args)]
 struct Recolher {
-    /// O servidor, como http://127.0.0.1:7474.
-    #[arg(long)]
-    server: String,
+    #[command(flatten)]
+    servidor: Servidor,
     /// A chave pública da base, ou @ficheiro com ela.
     #[arg(long)]
     key: String,
-    /// Ficheiro com o token de acesso, de papel Auditor. Também pode vir em
-    /// HERACLITUS_TOKEN.
-    #[arg(long)]
-    token_file: Option<PathBuf>,
-    /// Autoridade que assinou o certificado do servidor, em PEM.
-    #[arg(long)]
-    ca: Option<PathBuf>,
-    /// O nome no certificado, se não for o do endereço.
-    #[arg(long)]
-    tls_name: Option<String>,
     /// Ficheiro com as testemunhas: um endereço e uma chave por linha.
     #[arg(long)]
     witnesses: PathBuf,
@@ -222,21 +212,6 @@ fn dizer(r: &Recolha) {
 }
 
 impl Recolher {
-    async fn ligar(&self) -> Result<Client, String> {
-        let token = match &self.token_file {
-            Some(f) => Some(ler(f)?),
-            None => std::env::var("HERACLITUS_TOKEN").ok(),
-        };
-        let ca = self.ca.as_ref().map(ler).transpose()?;
-        Client::open(
-            &self.server,
-            ca.map(String::into_bytes),
-            self.tls_name.as_deref(),
-            token.as_deref(),
-        )
-        .await
-    }
-
     async fn uma(
         &self,
         chave: &ChavePublica,
@@ -244,7 +219,7 @@ impl Recolher {
         minimo: usize,
         memoria: &mut Memoria,
     ) -> Result<Recolha, String> {
-        let mut base = self.ligar().await?;
+        let mut base = self.servidor.ligar().await?;
         let r = recolher(&mut base, chave, testemunhas, minimo, memoria).await?;
         if let (Some(f), Some(nota)) = (&self.out, &r.nota) {
             heraclitus_core::ficheiros::trocar(f, nota.as_bytes())
@@ -309,8 +284,8 @@ async fn sempre(
         let corpo = serde_json::json!({
             "event": evento,
             "severity": if evento == "recovered" { "info" } else { "critical" },
-            "server": r.server,
-            "text": format!("HeraclitusDB {}: {motivo}", r.server),
+            "server": r.servidor.server,
+            "text": format!("HeraclitusDB {}: {motivo}", r.servidor.server),
             "at": agora(),
         });
         let destino = destino.clone();

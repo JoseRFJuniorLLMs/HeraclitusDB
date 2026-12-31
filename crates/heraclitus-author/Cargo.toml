@@ -8,7 +8,7 @@ authors.workspace = true
 description = "A chave de quem envia registos ao HeraclitusDB: criar, inscrever, trocar, cancelar e assinar"
 
 [dependencies]
-heraclitus-client = { workspace = true }
+heraclitus-client = { workspace = true, features = ["clap"] }
 heraclitus-core = { workspace = true }
 heraclitus-crypto = { workspace = true }
 heraclitus-proto = { workspace = true }
