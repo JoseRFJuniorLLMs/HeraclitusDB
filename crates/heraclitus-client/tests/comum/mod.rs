@@ -17,6 +17,7 @@ pub fn cred(quem: &str, papel: AccessRole, scopes: Option<Vec<AccessScope>>) -> 
         token_blake3: blake3::hash(token(quem).as_bytes()).to_hex().to_string(),
         roles: vec![papel],
         scopes,
+        databases: None,
     }
 }
 

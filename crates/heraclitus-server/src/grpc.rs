@@ -26,15 +26,23 @@ pub struct Service {
     sentinel: Option<Arc<SentinelRuntime>>,
     autenticador: Option<Arc<crate::auth::Authenticator>>,
     a_parar: Option<tokio::sync::watch::Receiver<bool>>,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 }
 
 impl Service {
+    /// Os outros bancos do servidor, para quem os administra.
+    pub fn com_bancos(mut self, bancos: std::sync::Weak<crate::bancos::Bancos>) -> Self {
+        self.bancos = bancos;
+        self
+    }
+
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
             sentinel: None,
             autenticador: None,
             a_parar: None,
+            bancos: Default::default(),
         }
     }
 
@@ -44,6 +52,7 @@ impl Service {
             sentinel,
             autenticador: None,
             a_parar: None,
+            bancos: Default::default(),
         }
     }
 
@@ -713,7 +722,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 .as_ref()
                 .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
         };
-        const REVOGADA: &str = "a credencial desta subscrição foi revogada";
+        const REVOGADA: &str =
+            "a credencial desta subscrição foi revogada, ou o banco foi suspenso";
         let (saida, a_parar) = (tx.clone(), self.a_parar.clone());
         let entregar = async move {
             let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -737,7 +747,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let engine_scan = engine.clone();
                     let start = next;
                     let batch = match tokio::task::spawn_blocking(move || {
-                        let lidos = engine_scan.log.scan(start, start.saturating_add(256))?;
+                        let mut lidos = engine_scan.log.scan(start, start.saturating_add(256))?;
+                        engine_scan.sem_o_que_saiu(&mut lidos)?;
                         if let (true, Some((ultimo, _))) = (durable, lidos.last()) {
                             engine_scan.log.no_disco(*ultimo)?;
                         }
@@ -873,6 +884,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
             | "deferred-anchor-prepare"
             | "deferred-anchors"
             | "model-bundles" => AccessRole::Auditor,
+            op if crate::grpc_servidor::DE_LEITURA.contains(&op) => AccessRole::Auditor,
             _ => AccessRole::Admin,
         };
         let principal = crate::auth::require(&req, required)?;
@@ -882,6 +894,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // tokio (o mesmo padrão já corrigido no `append`/`query`).
         let engine = self.engine.clone();
         let sentinel = self.sentinel.clone();
+        let bancos = self.bancos.upgrade();
         let operation = r.op.clone();
         let audit_principal = principal.name.clone();
         let admin_ctx = crate::trusted_admin::AdminContext::new(
@@ -898,6 +911,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 let result = engine.external_rpc(&admin_ctx, &r.op, &r.arg);
                 engine.audit_admin(&operation, result.is_ok(), &audit_principal);
                 return match result { Ok(value) => (true, value), Err(error) => (false, error.to_string()) };
+            }
+            if let Some(r) = crate::grpc_servidor::executar(&engine, bancos, &principal, &r.op, &r.arg) {
+                return r;
             }
             let dispatch = |token: Option<&crate::trusted_admin::AdminExecutionToken>| {
                 match r.op.as_str() {
@@ -1663,6 +1679,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1677,6 +1694,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1700,6 +1718,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1838,6 +1857,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Reader]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         };
 
         let mut req = Request::new(pb::RecallRequest {
@@ -1915,6 +1935,7 @@ mod testes_dimensao_do_embedding {
                 roles: Arc::new(vec![AccessRole::Reader]),
                 credencial: None,
                 scopes: Default::default(),
+                databases: Default::default(),
             });
             req
         };

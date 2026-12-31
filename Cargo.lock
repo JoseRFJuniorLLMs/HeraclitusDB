@@ -3428,6 +3428,7 @@ dependencies = [
  "clap",
  "crossterm 0.28.1",
  "heraclitus-agent",
+ "heraclitus-client",
  "heraclitus-compliance",
  "heraclitus-core",
  "heraclitus-crypto",
@@ -3436,6 +3437,7 @@ dependencies = [
  "heraclitus-log",
  "heraclitus-manifold",
  "heraclitus-proof",
+ "heraclitus-server",
  "heraclitus-tier",
  "rand 0.8.7",
  "ratatui",
@@ -3902,6 +3904,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
 ]
 
 [[package]]

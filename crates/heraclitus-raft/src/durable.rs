@@ -678,7 +678,22 @@ impl FileRaftLog {
         // meio do lote deixa uma cauda meia-escrita, que é exactamente o que o
         // `replay` já trata — e nenhuma dessas entradas foi reconhecida.
         let mut escreveu = false;
+        let mut anterior = inner.last_log_id().map(|l| l.index);
         for e in entries {
+            // Um nó com outra versão pode ainda mandar um buraco (ver
+            // `try_get_log_entries`): antes parar do que ficar diferente dos outros.
+            let i = e.log_id.index;
+            if anterior.is_some_and(|a| i > a + 1) {
+                return Err(StorageIOError::write_log_entry(
+                    e.log_id,
+                    openraft::AnyError::error(format!(
+                        "a entrada {i} não vem a seguir à {}",
+                        anterior.unwrap_or(0)
+                    )),
+                )
+                .into());
+            }
+            anterior = Some(i);
             inner.write_record(&LogRecord::Insert(e.clone()))?;
             inner.entries.insert(e.log_id.index, e);
             escreveu = true;
@@ -736,7 +751,23 @@ impl RaftLogReader<TypeConfig> for FileRaftLog {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+        use std::ops::Bound;
         let inner = self.inner.lock().unwrap();
+        let de = match range.start_bound() {
+            Bound::Included(i) => *i,
+            Bound::Excluded(i) => i + 1,
+            Bound::Unbounded => 0,
+        };
+        // O princípio já se deitou fora: não se dá o resto como se fosse tudo.
+        //
+        // Quem foi líder pode ainda ter um envio à espera de vez quando, já seguidor,
+        // limpa o log. O openraft lia então o que sobrava e mandava-o como a
+        // continuação do que o outro nó tinha. Esse nó gravava-o com um buraco no
+        // meio e ficava diferente dos outros para sempre (achado pelo simulador).
+        // Vazio é um batimento, e a resposta diz-lhe que já não é líder.
+        if inner.last_purged.is_some_and(|p| de <= p.index) && de > 0 {
+            return Ok(Vec::new());
+        }
         Ok(inner.entries.range(range).map(|(_, e)| e.clone()).collect())
     }
 }
@@ -979,6 +1010,21 @@ mod tests {
             FileRaftLog::open(dir.path()).is_err(),
             "meta corrompido tem de recusar arrancar, não repor o voto a None"
         );
+    }
+
+    /// Um envio de quando este nó era líder, que acorda depois de o log ser limpo.
+    #[tokio::test]
+    async fn o_que_ja_se_limpou_nao_se_le_a_meio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = FileRaftLog::open(dir.path()).unwrap();
+        append(&mut log, (1..=6).map(|i| entry(i, 1, "x")).collect()).await;
+        log.purge(entry(4, 1, "x").log_id).await.unwrap();
+        assert!(log.try_get_log_entries(3..7).await.unwrap().is_empty());
+        let resto = log.try_get_log_entries(5..7).await.unwrap();
+        assert_eq!(resto.len(), 2);
+        // E o buraco não se grava, venha de onde vier.
+        assert!(log.append_sync([entry(9, 1, "x")]).is_err());
+        log.append_sync([entry(7, 1, "x")]).unwrap();
     }
 
     #[tokio::test]

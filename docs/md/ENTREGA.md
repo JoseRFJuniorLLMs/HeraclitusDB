@@ -103,6 +103,9 @@ Nos dois casos decida o que fazer com o destino antes de recomeçar. A posição
 
 - **O que saiu, saiu.** Apagar um titular na base não apaga a cópia no destino. O recibo do apagamento
   também é entregue, como registro do tipo `PrivacyErasureReceipt`, para o destino fazer a parte dele.
+- **A retenção** pode descartar um registro antes de ele ser entregue. Ele chega na mesma, com o tipo
+  `Discarded` e sem conteúdo. A passagem que o descartou também é entregue, como `RetentionApplied`. Uma
+  credencial com alcance não vê nenhum dos dois.
 - **Em um cluster**, cada servidor tem o seu histórico. Aponte a entrega sempre para o mesmo.
 - **Com a auditoria de consultas ligada**, os registros `AuditQuery` também são entregues, menos com
   `--evidence`, porque cada prova pedida criaria outro.

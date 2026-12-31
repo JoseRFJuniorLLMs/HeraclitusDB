@@ -3,6 +3,7 @@
 "use strict";
 
 let credencial = null; // só na memória desta aba
+let banco = ""; // vazio: o da credencial
 
 const $ = (id) => document.getElementById(id);
 
@@ -22,6 +23,7 @@ class Falha extends Error {
 async function pedir(caminho, corpo) {
   const cab = {};
   if (credencial) cab.authorization = "Bearer " + credencial;
+  if (banco) cab["x-heraclitus-database"] = banco;
   if (corpo) cab["content-type"] = "application/json";
   let r;
   try {
@@ -42,7 +44,7 @@ async function pedir(caminho, corpo) {
     const j = JSON.parse(texto);
     mensagem = j.message || j.error || texto;
   } catch { /* não era JSON */ }
-  if (r.status === 401) mensagem = "Credencial recusada.";
+  if (r.status === 401) mensagem = "Credencial recusada" + (banco ? " neste banco." : ".");
   throw new Falha(r.status, mensagem || "Erro " + r.status);
 }
 
@@ -77,7 +79,7 @@ async function resumo() {
     if (e.codigo !== 403) throw e; // a credencial lê, mas não é de auditoria
   }
   const nota = estado.state;
-  $("base").textContent = nota.split("\n")[0];
+  $("base").textContent = [banco, nota.split("\n")[0]].filter(Boolean).join(" · ");
   const total = Number(nota.split("\n")[1]);
   const caixas = [caixa("Registros", numero(total))];
   $("aviso").hidden = true;
@@ -228,6 +230,7 @@ async function abrir() {
 $("entrar").onsubmit = async (e) => {
   e.preventDefault();
   credencial = $("credencial").value.trim();
+  banco = $("banco").value.trim();
   try {
     await abrir();
   } catch (erro) {

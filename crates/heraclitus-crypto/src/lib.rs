@@ -48,6 +48,13 @@ pub mod autoria;
 pub mod provider;
 pub use provider::*;
 
+/// Um segredo novo de 32 bytes, em hexadecimal: o token de um utilizador.
+pub fn segredo_novo() -> String {
+    let mut b = [0u8; 32];
+    aleatorio(&mut b);
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Magic prefix do envelope v1 (legado, só leitura): AAD = contexto do agente.
 pub const ENC_MAGIC: &[u8; 8] = b"HRKLENC1";
 /// Magic prefix do envelope v2: AAD = [`RecordContext`] (agente + `event_id`

@@ -110,7 +110,7 @@ struct Assinar {
     /// A chave pública da base, @ficheiro com ela, ou só o nome. Não a peça ao
     /// próprio servidor: uma assinatura feita para outra base serve lá.
     #[arg(long)]
-    database: String,
+    database_key: String,
 }
 
 enum Erro {
@@ -336,9 +336,9 @@ impl Assinar {
     #[allow(clippy::type_complexity)]
     fn eventos(&self) -> Result<(Vec<(Evento, AppendRequest)>, bool, bool), String> {
         let chave: ChaveComNome = abrir_chave(&self.key)?;
-        let base = nome_da_base(&match self.database.strip_prefix('@') {
+        let base = nome_da_base(&match self.database_key.strip_prefix('@') {
             Some(f) => ler(Path::new(f))?,
-            None => self.database.clone(),
+            None => self.database_key.clone(),
         })?;
         let texto = match self.file.as_os_str() == "-" {
             true => std::io::read_to_string(std::io::stdin()).map_err(|e| e.to_string())?,

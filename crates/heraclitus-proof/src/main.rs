@@ -177,12 +177,14 @@ fn correr() -> Result<String, Erro> {
                     .map(|(c, autor)| {
                         serde_json::json!({
                             "lsn": c.registo.lsn,
-                            "event_id": ulid(&c.registo.id),
+                            "event_id": (c.conteudo != Conteudo::Descartado)
+                                .then(|| ulid(&c.registo.id)),
                             "record_hash": heraclitus_proof::hex(&c.resumo),
                             "content": match &c.conteudo {
                                 Conteudo::EmClaro => "plain",
                                 Conteudo::Aberto(_) => "opened",
                                 Conteudo::Fechado => "sealed",
+                                Conteudo::Descartado => "discarded",
                             },
                             "record": c.legivel().map(em_json),
                             "author": autor.as_ref().map(em_json_autor),
@@ -205,6 +207,15 @@ fn correr() -> Result<String, Erro> {
             );
             s.push_str(&em_texto_testemunhos(&viram));
             for (c, autor) in registos.iter().zip(&autores) {
+                if c.conteudo == Conteudo::Descartado {
+                    s.push_str(&format!(
+                        "\nRegisto {}\n  conteúdo     descartado pela retenção; prova-se que \
+                         existiu\n  resumo       {}\n",
+                        c.registo.lsn,
+                        heraclitus_proof::hex(&c.resumo),
+                    ));
+                    continue;
+                }
                 s.push_str(&format!(
                     "\nRegisto {} ({})\n  gravado em   {}\n",
                     c.registo.lsn,

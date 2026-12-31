@@ -114,6 +114,9 @@ struct Ligacao {
     /// O nome no certificado, se não for o do endereço.
     #[arg(long)]
     tls_name: Option<String>,
+    /// O banco, se não for o da credencial.
+    #[arg(long)]
+    database: Option<String>,
 }
 
 fn ler(p: &PathBuf) -> Result<String, String> {
@@ -135,13 +138,17 @@ impl Ligacao {
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
         let ca = self.ca.as_ref().map(ler).transpose()?;
-        Client::open(
+        let c = Client::open(
             &self.server,
             ca.map(String::into_bytes),
             self.tls_name.as_deref(),
             token.as_deref(),
         )
-        .await
+        .await?;
+        match &self.database {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
     }
 }
 
