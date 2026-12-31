@@ -352,7 +352,7 @@ impl PathSource {
     pub fn new(path: &Path) -> V6Result<Self> {
         Ok(Self {
             path: path.to_path_buf(),
-            len: std::fs::metadata(path)?.len(),
+            len: heraclitus_core::mundo::fs::metadata(path)?.len(),
         })
     }
 }

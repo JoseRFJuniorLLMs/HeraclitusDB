@@ -30,8 +30,8 @@
 //! ```
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use heraclitus_log::io_backend::{LogIoBackend, PortableFileIo};
 use heraclitus_core::mundo::fs::OpenOptions;
+use heraclitus_log::io_backend::{LogIoBackend, PortableFileIo};
 use std::path::Path;
 
 /// Os payloads da §10.
