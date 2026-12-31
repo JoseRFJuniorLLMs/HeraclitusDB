@@ -31,6 +31,7 @@ pub struct Relatorio {
     pub quedas: u64,
     pub recusas_justas: u64,
     pub operacoes: u64,
+    pub mensagens: u64,
     /// Igual em duas voltas da mesma semente.
     pub rasto: u64,
 }

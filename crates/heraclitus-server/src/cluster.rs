@@ -179,12 +179,13 @@ pub async fn spawn(
         None => Err(HeraclitusError::StorageEngine("servidor a encerrar".into())),
     });
 
-    let store = FileRaftLog::open(&raft_dir)
-        .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?;
     let sm = EpisodeStateMachine::open_durable(log.clone(), &sm_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft sm durável: {e}")))?
         .with_apply_hook(hook)
         .with_condition_hook(condicao);
+    let store = FileRaftLog::open(&raft_dir)
+        .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?
+        .seguindo(&sm);
 
     // Transporte: TCP (referência) ou gRPC/tonic (superfície unificada do
     // servidor). Ambos correm os mesmos RPCs de raft sobre os mesmos tipos serde.
