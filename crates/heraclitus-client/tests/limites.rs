@@ -136,3 +136,25 @@ async fn pedidos_em_curso_e_ligacoes_largam_o_lugar() {
     }
     s.parar().await;
 }
+
+/// Uma subscrição aberta não impede o servidor de parar.
+#[tokio::test(flavor = "multi_thread")]
+async fn o_servidor_para_com_quem_le_ainda_ligado() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = Servidor::em(tmp.path(), HeraclitusConfig::default()).await;
+    let mut c = s.cliente().await;
+    let mut fio = c.subscribe(0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), s.parar())
+        .await
+        .expect("o servidor ficou à espera de quem lê");
+    let fim = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match fio.message().await {
+                Ok(Some(_)) => {}
+                fim => break fim,
+            }
+        }
+    });
+    let e = fim.await.unwrap().unwrap_err();
+    assert_eq!(e.code(), heraclitus_client::tonic::Code::Unavailable, "{e}");
+}
