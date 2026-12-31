@@ -257,7 +257,7 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -euo pipefail
-          cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-qualifier
+          cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private -p heraclitus-qualifier
           v="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "heraclitus-server") | .version')"
           pacote="$(bash packaging/montar-pacote.sh target/debug "$v" "" "$RUNNER_TEMP/dist")"
           bash packaging/test_instalar.sh "$pacote"
@@ -295,9 +295,9 @@ jobs:
           toolchain: 1.96.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - name: tests — armazenamento, cópia, servidor e auditor
-        run: cargo test --locked --no-fail-fast -p heraclitus-core -p heraclitus-log -p heraclitus-crypto -p heraclitus-cli -p heraclitus-server -p heraclitus-client -p heraclitus-auditor -p heraclitus-intake
+        run: cargo test --locked --no-fail-fast -p heraclitus-core -p heraclitus-log -p heraclitus-crypto -p heraclitus-cli -p heraclitus-server -p heraclitus-client -p heraclitus-auditor -p heraclitus-intake -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private
       - name: programas
-        run: cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake
+        run: cargo build --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private
       - name: instalador — serviço, atualização, cópia ligada e remoção (PowerShell 5.1)
         shell: powershell
         run: |

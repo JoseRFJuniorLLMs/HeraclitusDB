@@ -19,7 +19,7 @@ Um programa pequeno, `heraclitus-witness`, em um computador da outra instituiç�
 ```
 heraclitus-witness init --dir testemunha --name orgao.exemplo/testemunha
 heraclitus-witness trust --dir testemunha --key @chave-da-base.txt
-heraclitus-witness serve --dir testemunha --listen 127.0.0.1:7480
+heraclitus-witness serve --dir testemunha --listen 127.0.0.1:7481
 ```
 
 1. `init` cria a chave e mostra a parte pública. Entregue-a ao dono da base e a quem vai conferir provas.

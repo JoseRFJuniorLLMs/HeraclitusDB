@@ -16,7 +16,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/heraclitus-packages.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$out" "$work/payload/usr/bin" "$work/payload/usr/lib/systemd/system" "$work/payload/usr/lib/heraclitusdb" \
   "$work/payload/usr/share/doc/heraclitusdb" "$work/payload/etc/heraclitusdb" "$work/debian"
-programs="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-qualifier"
+programs="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private heraclitus-qualifier"
 for binary in $programs; do
   install -m 0755 "$dist/bin/$binary" "$work/payload/usr/bin/$binary"
 done

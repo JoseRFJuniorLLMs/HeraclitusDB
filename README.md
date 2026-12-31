@@ -26,6 +26,8 @@ que já existem, sem substituir nenhum.
 |---|---|
 | Este registro é o mesmo que foi gravado? | [Comprovante](#o-comprovante-na-hora) conferido fora do banco |
 | Alguém mexeu no histórico depois? | [Auditor](#vigiar-de-fora) em outra máquina, que guarda o último estado assinado |
+| Quem mais confirma, além de vocês? | [Testemunhas](#testemunhas-de-outra-instituição): outra instituição assina que viu este histórico |
+| Foi mesmo esta pessoa que enviou? | [Assinatura de quem envia](#assinatura-de-quem-envia), feita no computador dela |
 | Quais foram as versões deste documento, e qual vale? | [`HISTORY`](#o-histórico-de-um-documento) |
 | O que valia no dia 10? E o que se sabia no dia 10? | [`VALID AT` e `AS OF`](#as-duas-datas) |
 | O que levou a esta decisão? | [`WHY`](#por-que-aconteceu) |
@@ -35,6 +37,7 @@ que já existem, sem substituir nenhum.
 **Sumário:** [Instalar](#instalar) · [Primeiros cinco minutos](#primeiros-cinco-minutos) ·
 [Gravar](#gravar) · [Consultar](#consultar) · [Provar](#provar) ·
 [Trazer dados de outros sistemas](#trazer-dados-de-outros-sistemas) ·
+[Entregar a outros sistemas](#entregar-a-outros-sistemas) ·
 [Segurança](#segurança) · [Operar](#operar) · [Vários servidores](#vários-servidores) ·
 [Edição completa](#edição-completa) · [Como funciona](#como-funciona-por-dentro) ·
 [O que ele não faz](#o-que-ele-não-faz) · [Compilar e testar](#compilar-e-testar) ·
@@ -319,6 +322,7 @@ flowchart LR
   B -->|comprovante| C[Quem gravou]
   C -->|anos depois| D[heraclitus-verify]
   B -->|estado assinado, a cada minuto| E[heraclitus-auditor<br/>em outra máquina]
+  B <-->|estado, e a assinatura dela| T[heraclitus-witness<br/>em outra instituição]
   E -->|o histórico mudou| F[Aviso]
   D -->|confere, sem o banco| G[Perito, juiz, cidadão]
 ```
@@ -355,6 +359,35 @@ apagado ou reescrito, avisa, guarda a prova e sai com código 1. Rode em outra m
 dono. Dois auditores comparam os seus estados com `heraclitus-auditor compare`, para apanhar um
 servidor que mostre um histórico diferente a cada um.
 
+### Testemunhas de outra instituição
+
+Uma testemunha confere que o histórico só cresceu e assina o que viu. A prova passa a trazer essa
+assinatura, e vale mesmo para quem não confia em quem opera o banco. A testemunha **não vê os dados**: só
+quantos registros há, um resumo e a data.
+
+```bash
+heraclitus-witness serve --dir testemunha                                 # na outra instituição
+heraclitus-witness collect --server http://127.0.0.1:7474 --key @chave.txt \
+  --token-file auditor.token --witnesses testemunhas.txt --need 2         # aqui
+heraclitus-verify prova.json --key @chave.txt --witness @testemunhas.txt --need 2
+```
+
+Os passos completos estão em [Testemunhas](docs/md/TESTEMUNHAS.md).
+
+### Assinatura de quem envia
+
+Por padrão, quem gravou fica escrito, mas é o servidor que o diz. Com `[authorship]` na configuração,
+cada pessoa ou sistema assina o que envia com uma chave que só ele tem, e o servidor confere antes de
+gravar. O `heraclitus-verify` mostra quem assinou e recusa uma assinatura que não confira.
+
+```bash
+heraclitus-author send --key maria.chave --database @chave.txt --server http://127.0.0.1:7474 \
+  --token-file writer.token evento.json
+```
+
+Troca, perda e roubo de chave, e de quem era cada chave em cada data, estão em
+[Assinatura de quem enviou](docs/md/ASSINATURA_DE_AUTORIA.md). Não é uma assinatura ICP-Brasil.
+
 ### Trocar a chave
 
 ```bash
@@ -362,6 +395,8 @@ heraclitus signing rotate /var/lib/heraclitusdb      # com o servidor parado
 ```
 
 A troca vai assinada pelas duas chaves, e quem confiava na antiga segue sozinho para a nova.
+
+A chave do servidor também pode nascer e ficar em um [HSM](docs/md/HSM.md), de onde não sai.
 
 ### Carimbo do tempo
 
@@ -413,6 +448,25 @@ alterações de uma transação entram juntas no HeraclitusDB.
 
 O contrato gRPC está em
 [heraclitus.proto](crates/heraclitus-proto/proto/heraclitus.proto).
+
+---
+
+## Entregar a outros sistemas
+
+O `heraclitus-delivery` leva cada registro novo para um endereço HTTP seu ou para uma tabela no
+PostgreSQL, na ordem. Só avança depois que o outro lado confirma. Se algo cair, retoma onde parou, sem
+pular nenhum.
+
+```bash
+heraclitus-delivery webhook --server http://127.0.0.1:7474 --token-file leitor.token \
+  --to https://sistema.exemplo/heraclitus --secret-file segredo.txt --state /var/lib/entrega
+heraclitus-delivery postgres --server http://127.0.0.1:7474 --token-file leitor.token \
+  --dsn-file ligacao.txt
+```
+
+No PostgreSQL cada registro entra uma vez só. Por HTTP, um registro pode ser repetido se a resposta se
+perder, e o número dele permite descartar a repetição. Filtros, recusas e provas junto com cada
+registro estão em [Entrega](docs/md/ENTREGA.md).
 
 ---
 
@@ -471,6 +525,23 @@ um sistema com defeito não derrubar os outros.
 Com `encryption_at_rest`, que o instalador liga, conteúdo e atributos ficam cifrados com
 ChaCha20-Poly1305 e uma chave por `agent_id`. Ficam legíveis a ordem, a hora,
 o `kind`, o `session_id` e o próprio `agent_id`: não ponha neles nada que identifique uma pessoa.
+
+### Dados que nem o servidor lê
+
+A cifra em disco protege contra quem leva a máquina, mas o servidor lê o conteúdo. Quando nem ele deve
+ver, o `heraclitus-private` cifra antes de enviar, e ainda deixa procurar depois:
+
+```bash
+heraclitus-private new-key --key privado.chave
+heraclitus-private append --server http://127.0.0.1:7474 --token-file writer.token --key privado.chave \
+  --agent t-8f2c --kind Pagamento --content "Pagamento da obra da escola" --attr cpf=123.456.789-01 --index cpf
+heraclitus-private search --server http://127.0.0.1:7474 --token-file writer.token --key privado.chave \
+  --field cpf=12345678901
+```
+
+O servidor não vê o conteúdo nem o que se procura, mas vê quais registros têm o mesmo valor. Leia
+[o que ele ainda vê](docs/md/DADOS_PRIVADOS.md#o-que-o-servidor-ainda-vê) antes de escolher os campos. Quem
+perde a chave perde os dados.
 
 ### Apagar uma pessoa (LGPD)
 
@@ -533,6 +604,16 @@ Um vigia interno relê a base inteira aos poucos, por padrão uma vez por dia, e
 com a árvore do histórico. Se o disco devolver um byte diferente, ele avisa no log, nas métricas e no
 painel, e diz em que registro começa.
 
+Se houver outra cópia do histórico, o segmento estragado é refeito, e só entra se der exatamente o mesmo
+resumo. Em um cluster isso acontece sozinho, com os registros dos outros servidores. Com um servidor só, a
+partir de uma cópia de segurança:
+
+```bash
+heraclitus repair /var/lib/heraclitusdb --from /copias/dados/<cópia>     # com o servidor parado
+```
+
+O que ele faz e o que não faz está em [Reparo do disco](docs/md/REPARO.md).
+
 Uma gravação só é confirmada depois de estar no disco. Depois de uma queda de energia, o servidor
 separa o que ficou pela metade e nunca foi confirmado, e inicia. Se faltar algo que **foi**
 confirmado, ele não inicia sozinho: `heraclitus recover-tail` mostra o que se perderia.
@@ -561,7 +642,7 @@ variável de ambiente de cada uma. Um nome errado impede o início, em vez de pa
 
 Três ou mais servidores com o mesmo histórico, por consenso Raft, na edição completa. Uma gravação só
 é confirmada quando a maioria a tem no disco. Se um cai, os outros continuam; quando volta, ele se
-atualiza sozinho.
+atualiza sozinho. Se o disco de um estraga um segmento, ele o refaz com os registros dos outros.
 
 ```toml
 [replication]
@@ -639,7 +720,13 @@ flowchart TB
 | `heraclitus-proof` | o conferidor independente |
 | `heraclitus-auditor` | o auditor externo |
 | `heraclitus-intake` | a entrada por HTTP e pelo PostgreSQL |
+| `heraclitus-delivery` | a entrega a outros sistemas |
+| `heraclitus-witness` | a testemunha, e a recolha das assinaturas dela |
+| `heraclitus-author` | a chave e a assinatura de quem envia |
+| `heraclitus-private` | os dados cifrados antes de enviar, e a busca neles |
+| `heraclitus-hsm` | a chave do servidor em um HSM (PKCS#11) |
 | `heraclitus-client`, `sdk/python` | os clientes em Rust e Python |
+| `heraclitus-http`, `heraclitus-pg` | o HTTP e o PostgreSQL dos programas à parte |
 | `heraclitus-raft` | a replicação |
 | `heraclitus-compliance` | carimbo do tempo, guarda legal, retenção |
 | `heraclitus-index-*`, `-retrieval`, `-memtable`, `-activation` | busca, grafo e índices |
@@ -655,9 +742,9 @@ flowchart TB
 - **Não prova que o conteúdo é verdade.** Prova que foi isso que se gravou, e quando o servidor diz
   que foi.
 - **Não impede quem controla a máquina de destruir tudo.** Torna a mudança visível para quem guardou
-  um comprovante ou roda um auditor. Quem não tem nenhum dos dois não tem como perceber.
-- **Não assina com a identidade de quem gravou.** A assinatura é da base. Quem gravou fica no
-  registro, pela credencial usada.
+  um comprovante, roda um auditor ou tem testemunhas. Quem não tem nenhum dos três não tem como perceber.
+- **Não assina com ICP-Brasil.** A assinatura de quem envia usa uma chave que a sua instituição
+  reconhece. Um documento já assinado com certificado pode ir no conteúdo do registro.
 - **Não descarta registros por prazo.** O histórico só cresce; dá para apagar o conteúdo de um
   titular, e não o registro dele.
 - **Não guarda bem arquivos grandes.** Um pedido vai até 64 MB. Guarde o arquivo em outro lugar e
@@ -675,7 +762,8 @@ flowchart TB
 Precisa do [Rust](https://rustup.rs); a versão certa é escolhida pelo `rust-toolchain.toml`.
 
 ```bash
-cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake
+cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake \
+  -p heraclitus-delivery -p heraclitus-witness -p heraclitus-author -p heraclitus-private
 cargo build --release -p heraclitus-server --features full      # a edição completa
 cargo test --workspace --all-features
 ```
@@ -700,6 +788,12 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 |---|---|
 | [Guia de migração para a versão 4](docs/md/MIGRACAO_v4.md) | o que muda para quem vem da 3 |
 | [Formato das provas](docs/md/FORMATO_DAS_PROVAS.md) | para conferir sem o nosso programa |
+| [Testemunhas](docs/md/TESTEMUNHAS.md) | outra instituição confirma o histórico |
+| [Assinatura de quem enviou](docs/md/ASSINATURA_DE_AUTORIA.md) | chaves, troca, perda e o que a prova mostra |
+| [Dados privados](docs/md/DADOS_PRIVADOS.md) | cifrar antes de enviar, e procurar |
+| [Entrega a outros sistemas](docs/md/ENTREGA.md) | por HTTP e em PostgreSQL |
+| [Chave em HSM](docs/md/HSM.md) | o que o equipamento precisa ter |
+| [Reparo do disco](docs/md/REPARO.md) | com outro servidor ou com uma cópia |
 | [Procedimentos de operação](docs/runbooks/README.md) | instalar, atualizar, copiar, restaurar, trocar um nó, responder a um incidente |
 | [Configuração](config.toml.example) | todas as chaves |
 | [Cliente Python](sdk/python/README.md) | |

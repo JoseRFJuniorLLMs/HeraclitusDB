@@ -42,7 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev rpm cpio
       - name: Compile release binaries in GitHub
-        run: cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-qualifier
+        run: cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private -p heraclitus-qualifier
       - name: Build and inspect native package payloads
         run: |
           set -euo pipefail

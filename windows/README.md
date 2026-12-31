@@ -29,7 +29,7 @@ Cópias: `heraclitus backup`, com o serviço ligado. Ver
 ## Compilar
 
 ```powershell
-cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake
+cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private
 .\windows\montar-pacote.ps1 -Programas target\release -Versao <versão> -Saida dist
 .\windows\instalar.ps1 -Arquivo dist\<pacote>.zip
 ```

@@ -17,7 +17,8 @@ set -eu
 umask 022
 
 REPO=https://github.com/JoseRFJuniorLLMs/HeraclitusDB
-PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake"
+PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake
+  heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private"
 edicao="" painel=false versao="" arquivo="" pasta="" remover=false
 
 diga() { printf '%s\n' "$*"; }
@@ -121,7 +122,8 @@ fi
 mkdir -p "$bin"
 for p in $PROGRAMAS; do
   # O de antes fica ao lado, para voltar atrás. A troca é por renomeação: um
-  # servidor a correr continua com o seu.
+  # servidor a correr continua com o seu. As versões antes da 6 têm menos programas.
+  [ -e "$tmp/p/bin/$p" ] || continue
   if [ -e "$bin/$p" ]; then cp -p "$bin/$p" "$bin/$p.anterior"; fi
   install -m 0755 "$tmp/p/bin/$p" "$bin/$p.novo"
   mv -f "$bin/$p.novo" "$bin/$p"

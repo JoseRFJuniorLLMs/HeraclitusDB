@@ -43,6 +43,8 @@ $repo = 'https://github.com/JoseRFJuniorLLMs/HeraclitusDB'
 $servico = 'HeraclitusDB'
 $conta = "NT SERVICE\$servico"
 $programas = 'heraclitus-service', 'heraclitus-server', 'heraclitus', 'heraclitus-verify', 'heraclitus-auditor', 'heraclitus-intake'
+# Os pacotes antes da versão 6 não os trazem.
+$desdeA6 = 'heraclitus-witness', 'heraclitus-author', 'heraclitus-delivery', 'heraclitus-private'
 $bin = Join-Path $env:ProgramFiles 'HeraclitusDB'
 $base = Join-Path $env:ProgramData 'HeraclitusDB'
 $dados = Join-Path $base 'data'
@@ -74,7 +76,7 @@ if ($Remover) {
         Stop-Service $servico
         Invoke-Programa $servicoExe @('uninstall')
     }
-    foreach ($p in $programas) {
+    foreach ($p in $programas + $desdeA6) {
         Remove-Item -LiteralPath (Join-Path $bin "$p.exe"), (Join-Path $bin "$p.anterior.exe") -Force -ErrorAction SilentlyContinue
     }
     Write-Host 'Serviço e programas removidos. Ficaram:'
@@ -118,6 +120,7 @@ try {
     foreach ($p in $programas) {
         if (-not (Test-Path -LiteralPath (Join-Path $pacote "bin\$p.exe"))) { throw "O pacote não traz $p.exe; nada foi instalado." }
     }
+    $programas += @($desdeA6 | Where-Object { Test-Path -LiteralPath (Join-Path $pacote "bin\$_.exe") })
     $versaoNova = (& (Join-Path $pacote 'bin\heraclitus-server.exe') --version | Out-String).Trim() -replace ' \(.*', ''
     if ($LASTEXITCODE -ne 0) { throw 'O programa não roda neste Windows; nada foi instalado.' }
 
