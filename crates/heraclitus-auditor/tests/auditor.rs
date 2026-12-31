@@ -241,11 +241,16 @@ async fn a_vigiar_avisa_do_silencio_uma_vez_e_de_quando_volta() {
     let receber = || async {
         let (mut t, _) = l.accept().await.unwrap();
         let mut b = vec![0u8; 4096];
-        let mut pedido = String::new();
-        while !pedido.ends_with('}') {
+        let mut bytes = Vec::new();
+        loop {
             let n = t.read(&mut b).await.unwrap();
-            pedido.push_str(std::str::from_utf8(&b[..n]).unwrap());
+            assert_ne!(n, 0, "conexão fechada antes do fim do JSON");
+            bytes.extend_from_slice(&b[..n]);
+            if bytes.last() == Some(&b'}') {
+                break;
+            }
         }
+        let pedido = String::from_utf8(bytes).expect("pedido HTTP UTF-8 completo");
         t.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         let corpo = pedido.split_once("\r\n\r\n").unwrap().1;
         serde_json::from_str::<serde_json::Value>(corpo).unwrap()["event"].clone()
