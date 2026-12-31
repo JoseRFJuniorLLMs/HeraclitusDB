@@ -193,7 +193,7 @@ mod tests {
 
     fn ficheiro() -> (tempfile::TempDir, File) {
         let dir = tempfile::tempdir().unwrap();
-        let f = std::fs::OpenOptions::new()
+        let f = heraclitus_core::mundo::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)

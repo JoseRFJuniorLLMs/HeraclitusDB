@@ -207,6 +207,18 @@ impl From<real::File> for File {
     }
 }
 
+/// Um ficheiro simulado não tem descritor. O -1 faz o sistema recusar a operação, em vez
+/// de ela ir parar ao ficheiro de outro.
+#[cfg(unix)]
+impl std::os::fd::AsRawFd for File {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        match &self.0 {
+            DeFicheiro::Real(r) => r.as_raw_fd(),
+            DeFicheiro::Simulado { .. } => -1,
+        }
+    }
+}
+
 impl File {
     pub fn open(p: impl AsRef<Path>) -> io::Result<Self> {
         OpenOptions::new().read(true).open(p)
@@ -557,8 +569,10 @@ pub fn remove_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+type Partes = Vec<String>;
+
 /// Um caminho de verdade e um simulado não se misturam.
-fn dois(de: &Path, para: &Path) -> io::Result<Option<(Disco, Vec<String>, Vec<String>)>> {
+fn dois(de: &Path, para: &Path) -> io::Result<Option<(Disco, Partes, Partes)>> {
     match (onde(de)?, onde(para)?) {
         (None, None) => Ok(None),
         (Some((d, a)), Some((_, b))) => Ok(Some((d, a, b))),
