@@ -83,7 +83,15 @@ pub fn router(
     cors_origins: Vec<String>,
     allow_erasure: bool,
 ) -> Router {
-    router_with_sentinel(engine, None, basic_auth, cors_origins, allow_erasure, None)
+    router_with_sentinel(
+        engine,
+        None,
+        basic_auth,
+        cors_origins,
+        allow_erasure,
+        None,
+        Default::default(),
+    )
 }
 
 /// Build the REST surface with an optional live Sentinel handle.  The legacy
@@ -97,6 +105,7 @@ pub fn router_with_sentinel(
     cors_origins: Vec<String>,
     allow_erasure: bool,
     autenticador: Option<Arc<Authenticator>>,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 ) -> Router {
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -126,7 +135,11 @@ pub fn router_with_sentinel(
         .route("/hvm/upsert", axum::routing::post(hvm_upsert))
         .route("/hvm/delete", axum::routing::post(hvm_delete))
         .route("/hvm/checkpoint", axum::routing::post(hvm_checkpoint));
-    let routes = routes.merge(v1::rotas(engine.clone()));
+    let mut servico = crate::grpc::Service::new(engine.clone()).com_bancos(bancos);
+    if let Some(a) = &autenticador {
+        servico = servico.com_autenticador(a.clone());
+    }
+    let routes = routes.merge(v1::rotas(engine.clone(), servico));
     #[cfg(feature = "soc")]
     let routes = soc::rotas(routes);
     // SPEC-016 (feature `analytics`): data plane Flight — o log inteiro como um
@@ -224,7 +237,9 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
     match segmentos.as_slice() {
         ["healthz"] => None,
         // O serviço por trás de `/v1` volta a exigir o papel que cada pedido pede.
+        ["v1", "events"] if !escrita => Some(AccessRole::Reader),
         ["v1", "events"] => Some(AccessRole::Writer),
+        ["v1", "admin"] => Some(AccessRole::Auditor),
         ["v1", "files", _, "content"] => Some(AccessRole::Reader),
         ["v1", "files", ..] => Some(AccessRole::Writer),
         ["v1", "query" | "prove" | "state"] => Some(AccessRole::Reader),
@@ -321,9 +336,23 @@ pub(crate) fn sem_credencial() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")],
-        "unauthorized",
+        Json(serde_json::json!({
+            "error": "unauthenticated",
+            "message": "falta uma credencial válida",
+        })),
     )
         .into_response()
+}
+
+/// Uma recusa antes de chegar à rota, com a forma dos erros de `/v1`.
+pub(crate) fn recusado(codigo: StatusCode, mensagem: &str) -> Response {
+    let nome = match codigo {
+        StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::NOT_FOUND => "not_found",
+        _ => "unavailable",
+    };
+    let corpo = serde_json::json!({ "error": nome, "message": mensagem });
+    (codigo, Json(corpo)).into_response()
 }
 
 /// Como o REST decide QUEM esta a chamar.
@@ -666,32 +695,19 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                 {
                     let r = recusa_rest(&req, Some(&principal));
                     crate::recusas::registar(&engine, r).await;
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "a credencial '{}' tem alcance limitado e o REST não o aplica; \
-                                 use /v1 ou o gRPC",
-                                principal.name
-                            )
-                        })),
-                    )
-                        .into_response();
+                    let m = format!(
+                        "a credencial '{}' tem alcance limitado e o REST não o aplica; \
+                         use /v1 ou o gRPC",
+                        principal.name
+                    );
+                    return recusado(StatusCode::FORBIDDEN, &m);
                 }
                 (Some(papel), Some(principal)) => {
                     if !principal.allows(papel) {
                         let r = recusa_rest(&req, Some(&principal));
                         crate::recusas::registar(&engine, r).await;
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(serde_json::json!({
-                                "error": format!(
-                                    "principal '{}' nao possui papel {papel:?}",
-                                    principal.name
-                                )
-                            })),
-                        )
-                            .into_response();
+                        let m = format!("'{}' não tem o papel {papel:?}", principal.name);
+                        return recusado(StatusCode::FORBIDDEN, &m);
                     }
                     principal
                 }
@@ -2480,6 +2496,7 @@ mod rbac_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2743,6 +2760,7 @@ mod meta_auditoria_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

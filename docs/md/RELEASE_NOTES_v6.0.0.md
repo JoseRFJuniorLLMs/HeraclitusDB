@@ -20,7 +20,8 @@ não quiser nada disto atualiza e continua como estava.
 
 - **[Entrega a outros sistemas](ENTREGA.md).** O `heraclitus-delivery` leva cada registro novo para um endereço
   HTTP ou para o PostgreSQL, em ordem, e só avança com a confirmação do outro lado. Retoma onde parou.
-- **Subscrição do que já está no disco** (`durable`), para quem escreve o seu próprio leitor por gRPC.
+- **Subscrição do que já está no disco** (`durable`), para quem escreve o seu próprio leitor, por gRPC ou
+  por HTTP.
 
 **Privacidade**
 

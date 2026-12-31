@@ -171,6 +171,7 @@ fn episode_json(lsn: u64, e: &Episode) -> String {
         "attrs": e.attrs,
         "parents": e.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "ts_hlc": e.ts_hlc,
+        "recorded_at": heraclitus_core::data::iso_ms_utc((e.ts_hlc >> 16) as i64),
         "valid_from": e.valid_from,
         "valid_to": e.valid_to,
     })

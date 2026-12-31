@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.joserfjuniorllms</groupId>
+  <artifactId>heraclitusdb-client</artifactId>
+  <version>5.0.0</version>
+  <name>HeraclitusDB</name>
+  <description>Cliente do HeraclitusDB, o banco de auditoria que só cresce e se prova</description>
+  <url>https://github.com/JoseRFJuniorLLMs/HeraclitusDB</url>
+  <licenses>
+    <license>
+      <name>GPL-2.0-only</name>
+      <url>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</url>
+    </license>
+  </licenses>
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+</project>
