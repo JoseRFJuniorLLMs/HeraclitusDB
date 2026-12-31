@@ -641,15 +641,15 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let mut live = engine.log.tail_subscribe();
         let autenticador = self.autenticador.clone();
         let quem_le = principal.clone();
-        let acabou = move || {
-            let a = autenticador.as_ref()?;
-            if a.fechado() {
-                return Some(Status::unavailable("o banco deixou de estar disponível"));
-            }
-            (!a.ainda_vale(&principal, AccessRole::Reader))
-                .then(|| Status::unauthenticated("a credencial desta subscrição foi revogada"))
+        let a_fechar = autenticador.as_ref().map(|a| a.a_fechar());
+        let revogada = move || {
+            autenticador
+                .as_ref()
+                .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
         };
-        tokio::spawn(async move {
+        const REVOGADA: &str = "a credencial desta subscrição foi revogada";
+        let saida = tx.clone();
+        let entregar = async move {
             let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
             conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // History first, then bridge the live tail. Audit #6: when the
@@ -658,8 +658,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
             let mut next = from;
             'catchup: loop {
                 loop {
-                    if let Some(s) = acabou() {
-                        let _ = tx.send(Err(s)).await;
+                    if revogada() {
+                        let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
                         return;
                     }
                     // `log.scan` é BLOQUEANTE (abre e lê ficheiros de segmento).
@@ -716,8 +716,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let recebido = tokio::select! {
                         r = live.recv() => r,
                         _ = conferir.tick() => {
-                            if let Some(s) = acabou() {
-                                let _ = tx.send(Err(s)).await;
+                            if revogada() {
+                                let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
                                 return;
                             }
                             continue;
@@ -749,6 +749,23 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     }
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let parar = async {
+                match a_fechar {
+                    Some(mut p) => drop(p.wait_for(|p| *p).await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = entregar => {}
+                // Quem lia foi-se embora.
+                () = saida.closed() => {}
+                () = parar => {
+                    let s = Status::unavailable("o banco deixou de estar disponível");
+                    let _ = saida.try_send(Err(s));
                 }
             }
         });
