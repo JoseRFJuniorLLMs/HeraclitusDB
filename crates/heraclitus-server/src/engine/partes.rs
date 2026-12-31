@@ -308,12 +308,12 @@ impl Aberto {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::retencao::Regra;
     use heraclitus_core::{AccessRole, AccessScope, HeraclitusConfig};
 
-    fn quem(nome: &str, scopes: Vec<AccessScope>) -> Principal {
+    pub(crate) fn quem(nome: &str, scopes: Vec<AccessScope>) -> Principal {
         Principal {
             name: nome.into(),
             roles: Arc::new(vec![AccessRole::Writer]),
@@ -327,7 +327,7 @@ mod tests {
         hex(&Sha256::digest(b))
     }
 
-    fn conclusao(envio: &str, partes: u32, tudo: &[u8]) -> Conclusao {
+    pub(crate) fn conclusao(envio: &str, partes: u32, tudo: &[u8]) -> Conclusao {
         let kind = EventKind::Custom(FICHEIRO_KIND.into());
         Conclusao {
             registo: Pedido::novo(

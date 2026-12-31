@@ -16,6 +16,7 @@
 use crate::consensus::{
     ConsensusNode, EpisodeStateMachine, HeraclitusRaft, MemRaftLog, NodeId, TypeConfig,
 };
+use crate::entrega::ComEntrega;
 use crate::net::Grupos;
 use heraclitus_log::AnyLog;
 use heraclitus_proto::raft_v1::{
@@ -139,22 +140,22 @@ impl GrpcTlsConfig {
 pub struct GrpcNetworkFactory {
     grupo: Arc<str>,
     tls: Option<GrpcTlsConfig>,
-    /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
+    /// De quanto em quanto tempo dar sinal de vida durante um envio demorado.
     batimento: std::time::Duration,
 }
 
 impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
-    type Network = GrpcConnection;
+    type Network = ComEntrega<GrpcConnection>;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> GrpcConnection {
-        GrpcConnection {
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        let fio = GrpcConnection {
             target,
             addr: node.addr.clone(),
             grupo: self.grupo.clone(),
             tls: self.tls.clone(),
             canal: None,
-            batimento: self.batimento,
-        }
+        };
+        ComEntrega::new(fio, self.batimento)
     }
 }
 
@@ -167,7 +168,6 @@ impl RaftNetworkFactory<TypeConfig> for GrpcNetworkFactory {
 /// RPC seguinte voltar a resolver e ligar.
 #[derive(Clone)]
 pub struct GrpcConnection {
-    batimento: std::time::Duration,
     target: NodeId,
     addr: String,
     grupo: Arc<str>,
@@ -267,20 +267,6 @@ impl GrpcConnection {
 }
 
 impl RaftNetwork<TypeConfig> for GrpcConnection {
-    async fn full_snapshot(
-        &mut self,
-        vote: openraft::Vote<NodeId>,
-        snapshot: openraft::storage::Snapshot<TypeConfig>,
-        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
-        option: RPCOption,
-    ) -> Result<
-        openraft::raft::SnapshotResponse<NodeId>,
-        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
-    > {
-        let batimento = self.batimento;
-        crate::fotografia::enviar(self, vote, snapshot, cancel, option, batimento).await
-    }
-
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,

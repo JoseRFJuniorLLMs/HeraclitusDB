@@ -740,7 +740,7 @@ pub async fn lancar(
                     (
                         instalar_guarda_de_soberania(
                             cliente,
-                            &config,
+                            config,
                             engine.log.clone(),
                             engine.clone(),
                         )?,

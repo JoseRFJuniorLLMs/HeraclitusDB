@@ -57,10 +57,57 @@ struct Meta {
     committed: Option<LogId<NodeId>>,
 }
 
+/// Uma entrada maior do que isto fica no WAL e lê-se quando for precisa. As partes
+/// de um ficheiro grande são milhares de entradas de 4 MiB, e o openraft só esquece
+/// as que passam das últimas mil.
+///
+/// Nos testes e no simulador quase todas passam do limite, para o caminho ser andado.
+const MAIOR_EM_MEMORIA: usize = if cfg!(any(test, feature = "simulacao")) {
+    64
+} else {
+    64 << 10
+};
+/// Quanto se manda de uma vez a um nó atrasado. O transporte recusa mensagens de mais
+/// de 256 MiB, e quem recebe não faz mais nada enquanto as grava.
+const MAIOR_ENVIO: usize = if cfg!(feature = "simulacao") {
+    4 << 10
+} else {
+    8 << 20
+};
+
+struct Guardada {
+    log_id: LogId<NodeId>,
+    /// O tamanho do registo no WAL, com cabeçalho e soma.
+    tamanho: usize,
+    onde: Onde,
+}
+
+enum Onde {
+    Memoria(Entry<TypeConfig>),
+    /// No WAL, a partir deste byte.
+    Disco(u64),
+}
+
+impl Guardada {
+    fn nova(e: Entry<TypeConfig>, tamanho: usize, pos: u64) -> Self {
+        Self {
+            log_id: e.log_id,
+            tamanho,
+            onde: if tamanho > MAIOR_EM_MEMORIA {
+                Onde::Disco(pos)
+            } else {
+                Onde::Memoria(e)
+            },
+        }
+    }
+}
+
 struct Inner {
     dir: PathBuf,
     wal: File,
-    entries: BTreeMap<u64, Entry<TypeConfig>>,
+    /// Onde acaba o WAL, que é onde se escreve a seguir.
+    fim: u64,
+    entries: BTreeMap<u64, Guardada>,
     last_purged: Option<LogId<NodeId>>,
     meta: Meta,
     /// O `committed` que está no `meta.bin` e quando foi escrito (O7).
@@ -157,13 +204,80 @@ impl Inner {
     }
 
     /// Escreve sem sincronizar. O `fsync` fica a cargo de quem fecha o lote.
-    fn write_record(&mut self, rec: &LogRecord) -> Result<(), StorageError<NodeId>> {
+    /// Devolve onde o registo começa e o tamanho dele.
+    fn write_record(&mut self, rec: &LogRecord) -> Result<(u64, usize), StorageError<NodeId>> {
         let framed = Self::encode_record(rec)?;
         self.em_estado()?;
         self.wal.write_all(&framed).map_err(|e| {
             self.estragado = true;
             StorageError::from(StorageIOError::write_logs(io_err(e)))
-        })
+        })?;
+        let pos = self.fim;
+        self.fim += framed.len() as u64;
+        Ok((pos, framed.len()))
+    }
+
+    /// Os bytes de um registo que já está no WAL, com a soma conferida.
+    fn reler(&mut self, pos: u64, tamanho: usize) -> Result<Vec<u8>, StorageError<NodeId>> {
+        let falha = |e| StorageError::from(StorageIOError::read_logs(e));
+        let mut b = vec![0u8; tamanho];
+        let lido = self
+            .wal
+            .seek(SeekFrom::Start(pos))
+            .and_then(|_| self.wal.read_exact(&mut b));
+        // As gravações continuam no fim, e não onde a leitura parou.
+        if self.wal.seek(SeekFrom::Start(self.fim)).is_err() {
+            self.estragado = true;
+        }
+        lido.map_err(|e| falha(io_err(e)))?;
+        let corpo = &b[FRAME_HEADER..tamanho - 4];
+        if b[..4] != WAL_MAGIC[..] || crc32fast::hash(corpo).to_le_bytes() != b[tamanho - 4..] {
+            return Err(falha(io_err(format!(
+                "a entrada no byte {pos} do WAL do raft não se lê"
+            ))));
+        }
+        Ok(b)
+    }
+
+    fn entrada(&mut self, indice: u64) -> Result<Option<Entry<TypeConfig>>, StorageError<NodeId>> {
+        let (pos, tamanho) = match self.entries.get(&indice) {
+            None => return Ok(None),
+            Some(g) => match &g.onde {
+                Onde::Memoria(e) => return Ok(Some(e.clone())),
+                Onde::Disco(pos) => (*pos, g.tamanho),
+            },
+        };
+        let b = self.reler(pos, tamanho)?;
+        match bincode::serde::decode_from_slice(&b[FRAME_HEADER..tamanho - 4], BINCODE_CFG) {
+            Ok((LogRecord::Insert(e), _)) if e.log_id.index == indice => Ok(Some(e)),
+            _ => Err(StorageError::from(StorageIOError::read_logs(io_err(
+                format!("o byte {pos} do WAL do raft não é a entrada {indice}"),
+            )))),
+        }
+    }
+
+    /// As entradas de `range`, até ao tecto de bytes; pelo menos uma, se a houver.
+    fn entradas(
+        &mut self,
+        range: impl RangeBounds<u64>,
+        tecto: usize,
+    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+        let mut bytes = 0usize;
+        let indices: Vec<u64> = self
+            .entries
+            .range(range)
+            .take_while(|(_, g)| {
+                let cabe = bytes == 0 || bytes + g.tamanho <= tecto;
+                bytes = bytes.saturating_add(g.tamanho);
+                cabe
+            })
+            .map(|(i, _)| *i)
+            .collect();
+        let mut v = Vec::with_capacity(indices.len());
+        for i in indices {
+            v.extend(self.entrada(i)?);
+        }
+        Ok(v)
     }
 
     /// Um `fsync` do WAL. Tem de correr ANTES do ack — é o que torna a
@@ -215,16 +329,40 @@ impl Inner {
     fn reescrever(&mut self) -> Result<(), StorageError<NodeId>> {
         let wal_path = self.dir.join(WAL_NAME);
         let tmp = self.dir.join("entries.v2.wal.tmp");
+        let mut novas = BTreeMap::new();
         {
             let mut f = File::create(&tmp)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
+            let mut pos = 0u64;
+            let mut por = |f: &mut File, b: &[u8]| {
+                f.write_all(b)
+                    .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
+                pos += b.len() as u64;
+                Ok::<_, StorageError<NodeId>>(pos - b.len() as u64)
+            };
             if let Some(p) = self.last_purged {
-                f.write_all(&Self::encode_record(&LogRecord::Purge(p))?)
-                    .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
+                por(&mut f, &Self::encode_record(&LogRecord::Purge(p))?)?;
             }
-            for e in self.entries.values() {
-                f.write_all(&Self::encode_record(&LogRecord::Insert(e.clone()))?)
-                    .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
+            let indices: Vec<u64> = self.entries.keys().copied().collect();
+            for i in indices {
+                let g = &self.entries[&i];
+                let nova = match &g.onde {
+                    // Os bytes são os mesmos: não é preciso abrir a entrada.
+                    Onde::Disco(de) => {
+                        let (de, tamanho, log_id) = (*de, g.tamanho, g.log_id);
+                        let pos = por(&mut f, &self.reler(de, tamanho)?)?;
+                        Guardada {
+                            log_id,
+                            tamanho,
+                            onde: Onde::Disco(pos),
+                        }
+                    }
+                    Onde::Memoria(e) => {
+                        let b = Self::encode_record(&LogRecord::Insert(e.clone()))?;
+                        Guardada::nova(e.clone(), b.len(), por(&mut f, &b)?)
+                    }
+                };
+                novas.insert(i, nova);
             }
             f.sync_all()
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
@@ -245,6 +383,8 @@ impl Inner {
             .seek(SeekFrom::End(0))
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         self.wal = wal;
+        self.fim = tamanho;
+        self.entries = novas;
         self.publicar_limite(tamanho)
     }
 
@@ -375,8 +515,10 @@ impl FileRaftLog {
                 f.write_all(&Inner::encode_record(&LogRecord::Purge(p))?)
                     .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             }
-            for entry in entries.values() {
-                f.write_all(&Inner::encode_record(&LogRecord::Insert(entry.clone()))?)
+            for g in entries.values() {
+                // Do formato antigo vêm todas em memória.
+                let Onde::Memoria(e) = &g.onde else { continue };
+                f.write_all(&Inner::encode_record(&LogRecord::Insert(e.clone()))?)
                     .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             }
             f.sync_all()
@@ -420,6 +562,7 @@ impl FileRaftLog {
         let mut inner = Inner {
             dir,
             wal,
+            fim,
             entries,
             last_purged,
             committed_persistido: meta.committed,
@@ -489,16 +632,9 @@ impl FileRaftLog {
         wal_path: &Path,
         legacy: bool,
         confirmado: Option<u64>,
-    ) -> Result<
-        (
-            BTreeMap<u64, Entry<TypeConfig>>,
-            Option<LogId<NodeId>>,
-            u64,
-            bool,
-        ),
-        StorageError<NodeId>,
-    > {
-        let mut entries: BTreeMap<u64, Entry<TypeConfig>> = BTreeMap::new();
+    ) -> Result<(BTreeMap<u64, Guardada>, Option<LogId<NodeId>>, u64, bool), StorageError<NodeId>>
+    {
+        let mut entries: BTreeMap<u64, Guardada> = BTreeMap::new();
         let mut last_purged: Option<LogId<NodeId>> = None;
         let mut valid_len: u64 = 0;
         let mut saw_compaction = false;
@@ -625,7 +761,18 @@ impl FileRaftLog {
                 LogRecord::Insert(e) => {
                     // Um Insert que SUBSTITUI um índice existente também é lixo
                     // morto no ficheiro (entrada antiga sobrescrita).
-                    if entries.insert(e.log_id.index, e).is_some() {
+                    let i = e.log_id.index;
+                    let tamanho = header_len + len + trailer_len as usize;
+                    let g = if legacy {
+                        Guardada {
+                            log_id: e.log_id,
+                            tamanho,
+                            onde: Onde::Memoria(e),
+                        }
+                    } else {
+                        Guardada::nova(e, tamanho, pos)
+                    };
+                    if entries.insert(i, g).is_some() {
                         saw_compaction = true;
                     }
                 }
@@ -694,8 +841,11 @@ impl FileRaftLog {
                 .into());
             }
             anterior = Some(i);
-            inner.write_record(&LogRecord::Insert(e.clone()))?;
-            inner.entries.insert(e.log_id.index, e);
+            let rec = LogRecord::Insert(e);
+            let (pos, tamanho) = inner.write_record(&rec)?;
+            if let LogRecord::Insert(e) = rec {
+                inner.entries.insert(i, Guardada::nova(e, tamanho, pos));
+            }
             escreveu = true;
         }
         if escreveu {
@@ -752,7 +902,7 @@ impl RaftLogReader<TypeConfig> for FileRaftLog {
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
         use std::ops::Bound;
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         let de = match range.start_bound() {
             Bound::Included(i) => *i,
             Bound::Excluded(i) => i + 1,
@@ -768,7 +918,20 @@ impl RaftLogReader<TypeConfig> for FileRaftLog {
         if inner.last_purged.is_some_and(|p| de <= p.index) && de > 0 {
             return Ok(Vec::new());
         }
-        Ok(inner.entries.range(range).map(|(_, e)| e.clone()).collect())
+        inner.entradas(range, usize::MAX)
+    }
+
+    async fn limited_get_log_entries(
+        &mut self,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+        let mut inner = self.inner.lock().unwrap();
+        // Ver `try_get_log_entries`.
+        if inner.last_purged.is_some_and(|p| start <= p.index) && start > 0 {
+            return Ok(Vec::new());
+        }
+        inner.entradas(start..end, MAIOR_ENVIO)
     }
 }
 
@@ -918,6 +1081,81 @@ mod tests {
         // E um ficheiro mais curto do que o confirmado também perdeu entradas.
         std::fs::write(&caminho, &certo).unwrap();
         assert!(FileRaftLog::open(dir.path()).is_err());
+    }
+
+    /// As entradas grandes ficam só no ficheiro. Têm de voltar iguais depois de o
+    /// ficheiro crescer, encolher e reabrir, e um nó atrasado recebe-as aos poucos.
+    #[tokio::test]
+    async fn as_entradas_grandes_ficam_no_ficheiro_e_voltam_iguais() {
+        let texto = |i: u64| {
+            if i.is_multiple_of(5) {
+                "p".into()
+            } else {
+                format!("{i} ").repeat(9000)
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = FileRaftLog::open(dir.path()).unwrap();
+        let mut certas = BTreeMap::new();
+        for i in 1..=20 {
+            let e = entry(i, 1, &texto(i));
+            certas.insert(i, bincode::serde::encode_to_vec(&e, BINCODE_CFG).unwrap());
+            log.append_sync([e]).unwrap();
+        }
+        let confere = |v: &[Entry<TypeConfig>], indices: Vec<u64>| {
+            assert_eq!(
+                v.iter().map(|e| e.log_id.index).collect::<Vec<_>>(),
+                indices
+            );
+            for e in v {
+                let b = bincode::serde::encode_to_vec(e, BINCODE_CFG).unwrap();
+                assert!(certas[&e.log_id.index] == b, "{}", e.log_id.index);
+            }
+        };
+        {
+            let mut inner = log.inner.lock().unwrap();
+            let no_disco = |g: &Guardada| matches!(g.onde, Onde::Disco(_));
+            assert!(inner.entries.values().filter(|g| no_disco(g)).count() >= 16);
+            // Pelo menos uma, mesmo que não caiba; depois, só as que cabem.
+            confere(&inner.entradas(2..9, 1).unwrap(), vec![2]);
+            let tres = inner.entries[&2].tamanho * 3;
+            confere(&inner.entradas(2..9, tres).unwrap(), vec![2, 3, 4]);
+        }
+        let algumas = log.limited_get_log_entries(4, 9).await.unwrap();
+        confere(&algumas, (4..9).take(algumas.len().max(1)).collect());
+        log.purge(LogId::new(CommittedLeaderId::new(1, 0), 7))
+            .await
+            .unwrap();
+        log.append_sync([entry(21, 1, "a"), entry(22, 1, "b")])
+            .unwrap();
+        log.truncate(LogId::new(CommittedLeaderId::new(1, 0), 21))
+            .await
+            .unwrap();
+        confere(
+            &log.try_get_log_entries(8..).await.unwrap(),
+            (8..21).collect(),
+        );
+        drop(log);
+        let mut log = FileRaftLog::open(dir.path()).unwrap();
+        confere(
+            &log.try_get_log_entries(8..).await.unwrap(),
+            (8..21).collect(),
+        );
+
+        // Um byte trocado no disco depois de abrir não passa por entrada boa.
+        let pos = match log.inner.lock().unwrap().entries[&9].onde {
+            Onde::Disco(p) => p as usize,
+            Onde::Memoria(_) => unreachable!(),
+        };
+        let caminho = dir.path().join(WAL_NAME);
+        let mut bytes = std::fs::read(&caminho).unwrap();
+        bytes[pos + 200] ^= 1;
+        std::fs::write(&caminho, &bytes).unwrap();
+        assert!(log.try_get_log_entries(9..10).await.is_err());
+        confere(
+            &log.try_get_log_entries(10..12).await.unwrap(),
+            vec![10, 11],
+        );
     }
 
     #[test]
