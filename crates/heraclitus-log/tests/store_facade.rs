@@ -74,7 +74,8 @@ fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.path();
             if entry.file_type().unwrap().is_dir() {
                 visit(base, &path, out);
-            } else {
+            // Em Windows a trava não se lê enquanto a base está aberta.
+            } else if entry.file_name() != ".heraclitus.lock" {
                 out.insert(
                     path.strip_prefix(base).unwrap().to_path_buf(),
                     std::fs::read(path).unwrap(),

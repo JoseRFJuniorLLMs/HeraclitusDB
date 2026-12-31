@@ -31,7 +31,7 @@ impl Busca {
         &self,
         _: Lsn,
         _: Lsn,
-        _: &dyn Fn(&ProductPoint) -> Option<f64>,
+        _: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> heraclitus_query::backend::ResidentVectorKeys {
         match *self {}
     }

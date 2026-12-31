@@ -15,6 +15,20 @@ pub struct Pedido {
     pub condicao: Option<Condicao>,
     /// A assinatura de quem o envia.
     pub autoria: Option<Autoria>,
+    /// O envio que este registo conclui. Só o põe quem já conferiu as partes.
+    pub(crate) ficheiro: Option<String>,
+}
+
+impl Pedido {
+    pub fn novo(episodio: Episode, chave: String, condicao: Option<Condicao>) -> Self {
+        Self {
+            episodio,
+            chave,
+            condicao,
+            autoria: None,
+            ficheiro: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +225,9 @@ impl Engine {
                 Some(a) => self.marcar_autor(&mut p.episodio, a),
                 None => propria,
             });
+            if let Some(envio) = p.ficheiro {
+                p.episodio.attrs.insert(FICHEIRO_ATTR.into(), envio);
+            }
             episodios.push(p.episodio);
             autorias.push(p.autoria);
             if let Some(c) = p.condicao {
@@ -391,7 +408,7 @@ impl Engine {
         if p.condicao.is_none() && p.autoria.is_none() {
             self.exigir_autoria(&p.episodio.kind)?;
             return self
-                .append_de(principal, p.episodio, &p.chave)
+                .append_de_com(principal, p.episodio, &p.chave, p.ficheiro)
                 .map(|(lsn, repetido, id)| Gravado { lsn, repetido, id });
         }
         let chave = p.chave.clone();
@@ -602,16 +619,7 @@ pub(super) mod tests {
         );
         assert_eq!(engine.log.head(), 2);
 
-        let lote = |chaves: [&str; 2]| {
-            chaves
-                .map(|k| Pedido {
-                    episodio: e(k),
-                    chave: k.into(),
-                    condicao: None,
-                    autoria: None,
-                })
-                .into()
-        };
+        let lote = |chaves: [&str; 2]| chaves.map(|k| Pedido::novo(e(k), k.into(), None)).into();
         antes(vec![gravado_antes("k3", "k3"), gravado_antes("k4", "k4")]);
         let r = engine.gravar_junto(&quem, lote(["k3", "k4"])).unwrap();
         assert!(r.iter().all(|g| g.repetido), "{r:?}");

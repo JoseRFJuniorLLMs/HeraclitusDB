@@ -21,11 +21,13 @@ fn sentinel_op(_: Option<&SentinelRuntime>, _: &str, _: &str, _: &str) -> (bool,
     (false, Modulo::Soc.ausente().to_string())
 }
 
+#[path = "grpc_ficheiros.rs"]
+mod ficheiros;
+
 pub struct Service {
     engine: Arc<Engine>,
     sentinel: Option<Arc<SentinelRuntime>>,
     autenticador: Option<Arc<crate::auth::Authenticator>>,
-    a_parar: Option<tokio::sync::watch::Receiver<bool>>,
     bancos: std::sync::Weak<crate::bancos::Bancos>,
 }
 
@@ -41,7 +43,6 @@ impl Service {
             engine,
             sentinel: None,
             autenticador: None,
-            a_parar: None,
             bancos: Default::default(),
         }
     }
@@ -51,7 +52,6 @@ impl Service {
             engine,
             sentinel,
             autenticador: None,
-            a_parar: None,
             bancos: Default::default(),
         }
     }
@@ -59,13 +59,6 @@ impl Service {
     /// Para as subscrições abertas se fecharem quando a credencial é revogada.
     pub fn com_autenticador(mut self, a: Arc<crate::auth::Authenticator>) -> Self {
         self.autenticador = Some(a);
-        self
-    }
-
-    /// Para as subscrições abertas acabarem quando o servidor pára. Sem isto ele
-    /// espera que quem as abriu se vá embora.
-    pub fn com_paragem(mut self, a_parar: tokio::sync::watch::Receiver<bool>) -> Self {
-        self.a_parar = Some(a_parar);
         self
     }
 }
@@ -301,10 +294,8 @@ impl Service {
             })
             .transpose()?;
         Ok(Pedido {
-            episodio: e,
-            chave: r.idempotency_key,
-            condicao,
             autoria,
+            ..Pedido::novo(e, r.idempotency_key, condicao)
         })
     }
 }
@@ -687,6 +678,36 @@ impl pb::heraclitus_server::Heraclitus for Service {
         }))
     }
 
+    async fn put_part(
+        &self,
+        req: Request<pb::PutPartRequest>,
+    ) -> Result<Response<pb::PutPartResponse>, Status> {
+        self.guardar_parte(req).await
+    }
+
+    async fn list_parts(
+        &self,
+        req: Request<pb::ListPartsRequest>,
+    ) -> Result<Response<pb::ListPartsResponse>, Status> {
+        self.listar_partes(req).await
+    }
+
+    async fn complete_file(
+        &self,
+        req: Request<pb::CompleteFileRequest>,
+    ) -> Result<Response<pb::AppendResponse>, Status> {
+        self.concluir(req).await
+    }
+
+    type ReadFileStream = ReceiverStream<Result<pb::FileChunk, Status>>;
+
+    async fn read_file(
+        &self,
+        req: Request<pb::ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        self.ler_ficheiro(req).await
+    }
+
     type SubscribeStream = ReceiverStream<Result<pb::EventMessage, Status>>;
 
     async fn subscribe(
@@ -717,14 +738,14 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let mut live = engine.log.tail_subscribe();
         let autenticador = self.autenticador.clone();
         let quem_le = principal.clone();
+        let a_fechar = autenticador.as_ref().map(|a| a.a_fechar());
         let revogada = move || {
             autenticador
                 .as_ref()
                 .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
         };
-        const REVOGADA: &str =
-            "a credencial desta subscrição foi revogada, ou o banco foi suspenso";
-        let (saida, a_parar) = (tx.clone(), self.a_parar.clone());
+        const REVOGADA: &str = "a credencial desta subscrição foi revogada";
+        let saida = tx.clone();
         let entregar = async move {
             let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
             conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -836,7 +857,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         };
         tokio::spawn(async move {
             let parar = async {
-                match a_parar {
+                match a_fechar {
                     Some(mut p) => drop(p.wait_for(|p| *p).await),
                     None => std::future::pending().await,
                 }
@@ -846,7 +867,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 // Quem lia foi-se embora.
                 () = saida.closed() => {}
                 () = parar => {
-                    let _ = saida.try_send(Err(Status::unavailable("o servidor está a parar")));
+                    let s = Status::unavailable("o banco deixou de estar disponível");
+                    let _ = saida.try_send(Err(s));
                 }
             }
         });

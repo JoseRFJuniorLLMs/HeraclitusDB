@@ -50,8 +50,6 @@ pub struct Bancos {
     abertos: RwLock<BTreeMap<String, Arc<Banco>>>,
     /// Porque é que um banco activo não está aberto.
     falhas: Mutex<BTreeMap<String, String>>,
-    /// Passa a `true` quando o servidor vai parar.
-    a_parar: tokio::sync::watch::Receiver<bool>,
     /// Uma reconciliação de cada vez.
     vez: tokio::sync::Mutex<()>,
     /// Este servidor no cluster, se estiver num.
@@ -79,7 +77,6 @@ impl Bancos {
         principal: Arc<Engine>,
         autenticador: Arc<Authenticator>,
         sentinel: Option<Arc<modulos::SentinelRuntime>>,
-        a_parar: tokio::sync::watch::Receiver<bool>,
         #[cfg(feature = "replication")] no: Option<crate::cluster::No>,
     ) -> Result<Arc<Self>, HeraclitusError> {
         let b = Arc::new(Self {
@@ -88,7 +85,6 @@ impl Bancos {
             autenticador,
             abertos: Default::default(),
             falhas: Default::default(),
-            a_parar,
             vez: Default::default(),
             #[cfg(feature = "replication")]
             no,
@@ -147,7 +143,6 @@ impl Bancos {
         let autenticador = Arc::new(self.autenticador.do_banco(nome));
         let servico = grpc::Service::new_with_sentinel(engine.clone(), sentinel.clone())
             .com_autenticador(autenticador.clone())
-            .com_paragem(self.a_parar.clone())
             .com_bancos(Arc::downgrade(self));
         let entrar = autenticador.clone();
         #[allow(clippy::result_large_err)]
@@ -333,6 +328,14 @@ impl Bancos {
         })
         .await;
         tracing::info!(banco = %nome, "banco fechado");
+    }
+
+    /// O servidor vai parar: as subscrições acabam, ou a paragem ficava à espera de
+    /// quem as tem abertas.
+    pub(crate) fn despedir(&self) {
+        for (_, b) in self.abertos() {
+            b.autenticador.fechar();
+        }
     }
 
     /// Fecha todos menos o principal, que é de quem o abriu.

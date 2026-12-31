@@ -1031,7 +1031,7 @@ impl TelemetryHealthGraph {
         let mut latest = BTreeMap::new();
         let mut cursor = 0;
         while cursor < exclusive_lsn {
-            let rows = source.0.scan_capped(cursor, exclusive_lsn, 16)?;
+            let rows = source.0.scan_leve(cursor, exclusive_lsn, 16)?;
             let Some((last, _)) = rows.last() else {
                 break;
             };

@@ -580,7 +580,8 @@ impl ManifestStore {
     /// digest, o caminho recusado — para o varrimento de recuperacao o poder
     /// saltar em vez de o aceitar logo a seguir.
     fn load_from_current(&self) -> V6Result<(Option<LoadedManifest>, Option<PathBuf>)> {
-        let raw = match heraclitus_core::mundo::fs::read_to_string(self.current_path()) {
+        let ler = || heraclitus_core::mundo::fs::read_to_string(self.current_path());
+        let raw = match heraclitus_core::ficheiros::insistir(ler) {
             Ok(s) => s,
             Err(_) => return Ok((None, None)),
         };
@@ -749,6 +750,8 @@ impl ManifestStore {
             match heraclitus_core::mundo::fs::remove_file(&path) {
                 Ok(()) => removed.push(path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Em Windows, quem o está a ler segura-o. Fica para a próxima.
+                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {}
                 Err(e) => return Err(e.into()),
             }
         }

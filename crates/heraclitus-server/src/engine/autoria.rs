@@ -448,10 +448,8 @@ mod tests {
             let base = self.base();
             let a = Autoria::assinar(k, &base, envio, &Envio::de(&e), agora()).unwrap();
             Pedido {
-                episodio: e,
-                chave: envio.into(),
-                condicao: None,
                 autoria: Some(a),
+                ..Pedido::novo(e, envio.into(), None)
             }
         }
         fn gravar(&self, p: Pedido) -> Result<Gravado, HeraclitusError> {
@@ -759,12 +757,8 @@ mod tests {
         b.inscrever(&k);
         let solto = |tipo: &str| {
             let kind = EventKind::Custom(tipo.into());
-            Pedido {
-                episodio: Episode::new("a", kind, b"x".to_vec()),
-                chave: String::new(),
-                condicao: None,
-                autoria: None,
-            }
+            let e = Episode::new("a", kind, b"x".to_vec());
+            Pedido::novo(e, String::new(), None)
         };
         b.gravar(solto("Nota")).unwrap();
         recusado(b.gravar(solto("Decisao")), "só entra assinado");
@@ -795,6 +789,32 @@ mod tests {
         let lote = vec![b.pedido(&k, "e3", "x"), mau];
         recusado(b.engine.gravar_junto(&b.quem, lote), "não é da chave ativa");
         assert_eq!(b.engine.head(), 6);
+    }
+
+    /// O registo de um ficheiro não se assina, e nem por isso escapa à exigência.
+    #[test]
+    fn um_ficheiro_nao_passa_ao_lado_da_assinatura() {
+        use crate::engine::partes::tests::conclusao;
+        let enviar = |exigidos: &[&str]| {
+            let b = Banca::nova(|c| {
+                let a = c.authors.as_mut().unwrap();
+                a.require = exigidos.iter().map(|t| t.to_string()).collect();
+            });
+            let parte = b
+                .engine
+                .gravar_parte(&b.quem, "e", "titular", 1, b"abc".to_vec());
+            let fim = b
+                .engine
+                .concluir_ficheiro(&b.quem, conclusao("e", 1, b"abc"));
+            (parte, fim)
+        };
+        let (parte, fim) = enviar(&["Decisao"]);
+        assert!(parte.is_ok() && fim.is_ok(), "{fim:?}");
+        let (parte, fim) = enviar(&["File"]);
+        assert!(parte.is_ok());
+        recusado(fim, "só entra assinado");
+        // Com tudo assinado, a recusa vem antes de se mandar o ficheiro.
+        recusado(enviar(&["*"]).0, "só entra assinado");
     }
 
     #[test]

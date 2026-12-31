@@ -644,8 +644,9 @@ pub trait QueryBackend {
         Ok(None)
     }
     /// Chaves de ordenação por distância calculadas sobre os vetores
-    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto))` por vetor
-    /// indexado com LSN em `[from, to)`. É o que deixa `ORDER BY DIST_*(...)
+    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto, norma))` por
+    /// vetor indexado com LSN em `[from, to)`, em que `norma` é a da parte
+    /// hiperbólica do ponto, que o índice já tem calculada. É o que deixa `ORDER BY DIST_*(...)
     /// LIMIT k` sair sem descodificar a janela inteira do log.
     ///
     /// Contrato, de que depende o top-k exacto do planner:
@@ -661,7 +662,7 @@ pub trait QueryBackend {
         &self,
         _from: Lsn,
         _to: Lsn,
-        _key: &dyn Fn(&ProductPoint) -> Option<f64>,
+        _key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
     ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
         Ok(None)
     }
@@ -1245,7 +1246,7 @@ impl LogBackend {
         // LSN que ainda não existia — quando ele era escrito, o guard
         // `bundle.lsn >= head` dava o bundle como fresco e o episódio ficava
         // invisível para sempre nos índices (confirmado por sonda).
-        let delta = self.log.scan_capped(start_lsn, pinned_head, usize::MAX)?;
+        let delta = self.log.scan_leve(start_lsn, pinned_head, usize::MAX)?;
         for (lsn, ep) in delta {
             if lsn >= start_lsn && lsn < pinned_head {
                 updated_graph.apply_episode(lsn, &ep);
@@ -1331,11 +1332,11 @@ impl QueryBackend for LogBackend {
     }
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         let bound = self.resolve_as_of_bound(as_of)?;
-        complete_query_rows(self.log.scan_capped(0, bound, QUERY_SCAN_CAP + 1)?)
+        complete_query_rows(self.log.scan_leve(0, bound, QUERY_SCAN_CAP + 1)?)
     }
 
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
-        complete_query_rows(self.log.scan_capped(from, to, QUERY_SCAN_CAP + 1)?)
+        complete_query_rows(self.log.scan_leve(from, to, QUERY_SCAN_CAP + 1)?)
     }
 
     fn head(&self) -> Result<Lsn, HeraclitusError> {
@@ -1973,7 +1974,7 @@ impl LogChunkIterator {
             return Ok(None);
         }
 
-        let batch = self.log.scan_capped(self.current_lsn, self.to_lsn, 2048)?;
+        let batch = self.log.scan_leve(self.current_lsn, self.to_lsn, 2048)?;
         if batch.is_empty() {
             self.current_lsn += 1;
             return Ok(None);
@@ -2268,7 +2269,7 @@ where
     let head = log.head();
     let mut cur: Lsn = 0;
     while cur < head {
-        let batch = log.scan_capped(cur, head, 2048)?;
+        let batch = log.scan_leve(cur, head, 2048)?;
         let Some(&(last_lsn, _)) = batch.last() else {
             break;
         };
@@ -2289,7 +2290,7 @@ where
     let head = log.head();
     let mut cur: Lsn = 0;
     while cur < head {
-        let batch = log.scan_capped(cur, head, 2048)?;
+        let batch = log.scan_leve(cur, head, 2048)?;
         let Some(&(last_lsn, _)) = batch.last() else {
             break;
         };

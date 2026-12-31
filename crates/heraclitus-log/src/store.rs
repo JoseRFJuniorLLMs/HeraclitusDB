@@ -89,6 +89,27 @@ pub trait EpisodeLog: Send + Sync {
         self.scan_capped(from, to, usize::MAX)
     }
 
+    /// Como [`Self::scan_capped`], com as partes de ficheiros sem conteúdo.
+    fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        self.scan_capped(from, to, max)
+    }
+
+    /// Como [`Self::scan_capped`], até `bytes` lidos.
+    fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        _bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        self.scan_capped(from, to, max)
+    }
+
     fn manifest(&self) -> DatabaseManifest;
 
     fn dir(&self) -> &Path;
@@ -212,6 +233,25 @@ impl EpisodeLog for V6Log {
         V6Log::scan_capped(self, from, to, max)
     }
 
+    fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        V6Log::scan_leve(self, from, to, max)
+    }
+
+    fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        V6Log::scan_ate(self, from, to, max, bytes)
+    }
+
     fn manifest(&self) -> DatabaseManifest {
         V6Log::manifest(self)
     }
@@ -274,6 +314,25 @@ impl<T: EpisodeLog + ?Sized> EpisodeLog for Arc<T> {
         max: usize,
     ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         (**self).scan_capped(from, to, max)
+    }
+
+    fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        (**self).scan_leve(from, to, max)
+    }
+
+    fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        (**self).scan_ate(from, to, max, bytes)
     }
 
     fn manifest(&self) -> DatabaseManifest {
@@ -494,6 +553,25 @@ impl AnyLog {
         EpisodeLog::scan_capped(self, from, to, max)
     }
 
+    pub fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        EpisodeLog::scan_leve(self, from, to, max)
+    }
+
+    pub fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        EpisodeLog::scan_ate(self, from, to, max, bytes)
+    }
+
     pub fn manifest(&self) -> DatabaseManifest {
         EpisodeLog::manifest(self)
     }
@@ -569,6 +647,31 @@ impl EpisodeLog for AnyLog {
         match self {
             Self::Legacy(log) => log.scan_capped(from, to, max),
             Self::V6(log) => log.scan_capped(from, to, max),
+        }
+    }
+
+    fn scan_leve(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        match self {
+            Self::Legacy(log) => log.scan_capped(from, to, max),
+            Self::V6(log) => log.scan_leve(from, to, max),
+        }
+    }
+
+    fn scan_ate(
+        &self,
+        from: Lsn,
+        to: Lsn,
+        max: usize,
+        bytes: usize,
+    ) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+        match self {
+            Self::Legacy(log) => log.scan_capped(from, to, max),
+            Self::V6(log) => log.scan_ate(from, to, max, bytes),
         }
     }
 

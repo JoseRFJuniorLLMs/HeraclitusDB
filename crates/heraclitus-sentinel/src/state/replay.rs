@@ -32,7 +32,7 @@ where
             "replay batch must be greater than zero".into(),
         ));
     }
-    let rows = log.scan_capped(cursor.next_lsn, to_exclusive, batch)?;
+    let rows = log.scan_leve(cursor.next_lsn, to_exclusive, batch)?;
     let mut report = ReplayReport::default();
     for (lsn, episode) in rows {
         if report.first_lsn.is_none() {

@@ -340,6 +340,32 @@ impl BlockSource for FileSource {
     }
 }
 
+/// Um ficheiro aberto só enquanto se lê. É o que os leitores em cache usam: abrir
+/// custa microssegundos ao lado de descomprimir um bloco, e guardar o descritor
+/// fazia-os crescer com o tamanho da base. Quem lê tem a geração pinada.
+pub struct PathSource {
+    path: std::path::PathBuf,
+    len: u64,
+}
+
+impl PathSource {
+    pub fn new(path: &Path) -> V6Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: heraclitus_core::mundo::fs::metadata(path)?.len(),
+        })
+    }
+}
+
+impl BlockSource for PathSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, len: usize) -> V6Result<Vec<u8>> {
+        FileSource::open(&self.path)?.read_at(offset, len)
+    }
+}
+
 /// Contadores do que uma consulta leu e do que evitou ler — a matéria-prima do
 /// `EXPLAIN` de §151.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

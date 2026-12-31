@@ -12,6 +12,9 @@ use heraclitus_proto::json::{ler, Corpo};
 use heraclitus_proto::v1::{self as pb, heraclitus_server::Heraclitus};
 use tonic::Code;
 
+#[path = "ficheiros.rs"]
+mod ficheiros;
+
 pub(super) fn rotas(engine: Arc<Engine>) -> Router<Arc<Engine>> {
     use axum::routing::post;
     Router::new()
@@ -21,6 +24,7 @@ pub(super) fn rotas(engine: Arc<Engine>) -> Router<Arc<Engine>> {
         .route("/v1/state", get(estado))
         .route("/v1/authors", post(declarar))
         .route("/v1/authors/*name", get(autor))
+        .merge(ficheiros::rotas())
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         // Uma recusa por alcance só se sabe depois de o serviço responder.
         .layer(middleware::from_fn(move |req: Request, next: Next| {

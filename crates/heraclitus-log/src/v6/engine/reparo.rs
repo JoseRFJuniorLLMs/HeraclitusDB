@@ -24,7 +24,7 @@ use std::ops::RangeInclusive;
 const CTX: &str = "reparo HRKL v6";
 /// Registos que se pedem de cada vez a outra cópia.
 const PEDIDO: u64 = 1_000;
-/// Bytes que uma resposta pode levar, se tiver mais do que um registo.
+/// Passados estes bytes, a resposta fica por aí, e os outros registos pedem-se depois.
 const MAX_RESPOSTA: usize = 8 << 20;
 
 /// Um registo tal como está no disco de quem o tem.
@@ -35,7 +35,7 @@ pub struct RegistoBruto {
     pub payload: Vec<u8>,
 }
 
-/// Vai buscar a outra cópia os registos `[de, ate)`. Tem de os trazer todos ou falhar.
+/// Vai buscar a outra cópia os registos `[de, ate)`. Pode trazer só os primeiros.
 pub type Trazer<'a> = dyn FnMut(Lsn, Lsn) -> Result<Vec<RegistoBruto>, HeraclitusError> + 'a;
 
 /// De onde se podem trazer registos.
@@ -208,14 +208,19 @@ fn salvar(root: &Path, desc: &SegmentDescriptorV2, fora: &Intervalos) -> Registo
 
 /// Traz `[de, ate)`. Se a outra cópia não os tem todos, parte ao meio até se saber qual
 /// falta.
-fn pedir(de: Lsn, ate: Lsn, trazer: &mut Trazer<'_>, r: &mut Registos) -> V6Result<()> {
-    let erro = match trazer(de, ate) {
-        Ok(v) if v.iter().map(|r| r.lsn).eq(de..ate) => {
-            r.extend(v.into_iter().map(|r| (r.lsn, (r.hlc, r.payload))));
+fn pedir(mut de: Lsn, ate: Lsn, trazer: &mut Trazer<'_>, r: &mut Registos) -> V6Result<()> {
+    let erro = loop {
+        if de == ate {
             return Ok(());
         }
-        Ok(_) => "a outra cópia não os tem todos".to_string(),
-        Err(e) => e.to_string(),
+        match trazer(de, ate) {
+            Ok(v) if !v.is_empty() && v.iter().map(|r| r.lsn).eq((de..ate).take(v.len())) => {
+                de += v.len() as Lsn;
+                r.extend(v.into_iter().map(|r| (r.lsn, (r.hlc, r.payload))));
+            }
+            Ok(_) => break "a outra cópia não os tem todos".to_string(),
+            Err(e) => break e.to_string(),
+        }
     };
     if ate - de <= 1 {
         return Err(corrupt(
@@ -498,22 +503,20 @@ impl Feito {
 
 impl V6Log {
     /// Os registos `[de, ate)` como estão no disco, para os dar a quem perdeu os dele.
+    /// Se forem muitos ou grandes, só os primeiros.
     pub fn registos_brutos(&self, de: Lsn, ate: Lsn) -> Result<Vec<RegistoBruto>, HeraclitusError> {
-        let max = ate.saturating_sub(de).min(PEDIDO) as usize;
-        let (v, _) = self.varrer(de, ate, max, |lsn, hlc, payload| {
+        let tecto = Tecto {
+            registos: ate.saturating_sub(de).min(PEDIDO) as usize,
+            bytes: MAX_RESPOSTA,
+        };
+        let (v, _) = self.varrer(de, ate, tecto, |lsn, hlc, payload| {
             Ok(RegistoBruto {
                 lsn,
                 hlc,
                 payload: payload.to_vec(),
             })
         })?;
-        let v: Vec<RegistoBruto> = v.into_iter().map(|(_, r)| r).collect();
-        if v.len() > 1 && v.iter().map(|r| r.payload.len()).sum::<usize>() > MAX_RESPOSTA {
-            return Err(HeraclitusError::Query(
-                "peça menos registos de cada vez".into(),
-            ));
-        }
-        Ok(v)
+        Ok(v.into_iter().map(|(_, r)| r).collect())
     }
 
     /// Repara o segmento onde está `lsn`, sem parar as leituras nem a escrita dos
@@ -900,6 +903,43 @@ mod tests {
 
     fn de(b: &V6Log) -> Fontes<'_> {
         vec![Box::new(|de, ate| b.registos_brutos(de, ate))]
+    }
+
+    /// Um ficheiro grande são registos de vários MiB, e não se levam todos de uma vez.
+    #[test]
+    fn registos_grandes_vem_aos_poucos() {
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let abrir = |d: &Path| V6Log::open(d, 64 << 20, FsyncPolicy::Always).unwrap();
+        let (a, b) = (abrir(da.path()), abrir(db.path()));
+        for i in 0..9u32 {
+            let conteudo: Vec<u8> = (0..3 << 18)
+                .flat_map(|k| (k * 7 + i).to_le_bytes())
+                .collect();
+            let e = Episode::new("a", EventKind::Observation, conteudo);
+            a.append(e).unwrap();
+        }
+        for lsn in 0..9 {
+            let (_, e) = a.read(lsn).unwrap().unwrap();
+            b.append_replicated(lsn, e).unwrap();
+        }
+        a.seal_active().unwrap();
+        assert_eq!(b.registos_brutos(0, 9).unwrap().len(), 3);
+        let s = a.manifest().segments_v2[0].clone();
+        for f in ficheiros(da.path(), &s) {
+            std::fs::write(f, b"nada").unwrap();
+        }
+        let mut pedidos = 0;
+        let mut fontes: Fontes<'_> = vec![Box::new(|de, ate| {
+            pedidos += 1;
+            b.registos_brutos(de, ate)
+        })];
+        let r = a.reparar_segmento(0, &nada(), &mut fontes).unwrap();
+        drop(fontes);
+        assert_eq!((r.unwrap().trazidos, pedidos), (9, 3));
+        for lsn in 0..9 {
+            let bruto = |l: &V6Log| l.registos_brutos(lsn, lsn + 1).unwrap();
+            assert!(bruto(&a) == bruto(&b), "LSN {lsn}");
+        }
     }
 
     #[test]

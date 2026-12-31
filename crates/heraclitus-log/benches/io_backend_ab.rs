@@ -30,7 +30,7 @@
 //! ```
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use heraclitus_core::mundo::fs::{File, OpenOptions};
+use heraclitus_core::mundo::fs::OpenOptions;
 use heraclitus_log::io_backend::{LogIoBackend, PortableFileIo};
 use std::path::Path;
 
@@ -54,7 +54,7 @@ const DURABILIDADES: [(&str, usize); 4] = [
     ("strict", 1),
 ];
 
-fn ficheiro_novo(dir: &Path, nome: &str) -> File {
+fn ficheiro_novo(dir: &Path, nome: &str) -> heraclitus_core::mundo::fs::File {
     OpenOptions::new()
         .create(true)
         .read(true)

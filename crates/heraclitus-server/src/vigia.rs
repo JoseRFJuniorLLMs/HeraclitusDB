@@ -404,7 +404,9 @@ mod tests {
                     .flatten()
                     .map(|e| e.unwrap().path()),
             )
-            .find(|p| p.is_file() && std::fs::read(p).unwrap().windows(10).any(|w| w == alvo))
+            // Em Windows a trava não se lê enquanto a base está aberta.
+            .filter(|p| p.is_file() && !p.ends_with(".heraclitus.lock"))
+            .find(|p| std::fs::read(p).unwrap().windows(10).any(|w| w == alvo))
             .expect("o segmento");
         trocar(&segmento, |b| {
             b.windows(10).position(|w| w == alvo).unwrap() + 9

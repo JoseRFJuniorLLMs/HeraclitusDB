@@ -34,6 +34,10 @@ pub mod consensus;
 #[cfg(feature = "replication")]
 pub mod durable;
 
+/// Mensagens que não cabem no prazo de um batimento.
+#[cfg(feature = "replication")]
+pub mod entrega;
+
 /// O snapshot que apanha um nó atrasado.
 #[cfg(feature = "replication")]
 pub mod fotografia;
