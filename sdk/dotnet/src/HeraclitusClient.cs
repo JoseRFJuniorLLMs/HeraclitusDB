@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
@@ -24,6 +25,12 @@ public sealed class HeraclitusException(int status, string code, string message,
 
     /// <summary>Vale a pena tentar outra vez.</summary>
     public bool Retryable => Status is 0 or 429 or 503;
+
+    /// <summary>Passou do limite de pedidos. O servidor recusou-o sem o correr: nada foi gravado.</summary>
+    public bool RateLimited => Code == "too_many_requests";
+
+    /// <summary>Quanto o servidor manda esperar, se o disse.</summary>
+    public TimeSpan RetryAfter { get; init; }
 }
 
 /// <summary>
@@ -212,14 +219,17 @@ public sealed partial class HeraclitusClient
         {
             var texto = await r.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
             var (codigo, mensagem) = ("internal", texto.Length > 0 ? texto : r.ReasonPhrase ?? "");
+            var esperar = TimeSpan.Zero;
             try
             {
                 var j = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(texto);
                 codigo = j?.GetValueOrDefault("error").ToString() ?? codigo;
                 if (j is not null && j.TryGetValue("message", out var m)) mensagem = m.ToString();
+                if (j is not null && j.TryGetValue("retry_after_ms", out var ms) && ms.TryGetInt64(out var n))
+                    esperar = TimeSpan.FromMilliseconds(n);
             }
-            catch (JsonException) { }
-            throw new HeraclitusException((int)r.StatusCode, codigo, mensagem);
+            catch (Exception e) when (e is JsonException or InvalidOperationException) { }
+            throw new HeraclitusException((int)r.StatusCode, codigo, mensagem) { RetryAfter = esperar };
         }
     }
 
@@ -228,14 +238,24 @@ public sealed partial class HeraclitusClient
 
     private async Task<HttpResponseMessage> Pedir(Pedido p, CancellationToken ct)
     {
-        for (var i = 0; ; i++)
+        var inicio = Stopwatch.StartNew();
+        for (int i = 0, limitado = 0; ;)
         {
+            TimeSpan? espera = null;
             try
             {
                 return await Tentar(p, ct).ConfigureAwait(false);
             }
+            // O que passou do limite não correu: repete-se sempre, até ao prazo.
+            catch (HeraclitusException e) when (e.RateLimited && _o.Retries > 0)
+            {
+                var ms = Math.Max(e.RetryAfter.TotalMilliseconds, 50 << Math.Min(limitado++, 4));
+                espera = TimeSpan.FromMilliseconds(ms * (1 + Random.Shared.NextDouble()));
+                if (!p.SemPrazo && inicio.Elapsed + espera > _o.Timeout + p.Mais) throw;
+            }
             catch (HeraclitusException e) when (!p.UmaVez && e.Retryable && i < _o.Retries) { }
-            await Dormir(i, ct).ConfigureAwait(false);
+            if (espera is { } t) await Task.Delay(t, ct).ConfigureAwait(false);
+            else await Dormir(i++, ct).ConfigureAwait(false);
         }
     }
 

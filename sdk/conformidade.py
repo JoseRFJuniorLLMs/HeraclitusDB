@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -60,6 +61,10 @@ def main():
                     f'grpc_addr = "127.0.0.1:{grpc}"',
                     f'rest_addr = "127.0.0.1:{rest}"',
                     f"credentials_file = {json.dumps(str(t / 'cred' / 'credentials.json'))}",
+                    # Apertado, para cada cliente passar dele: têm de esperar e repetir.
+                    "[client_limits]",
+                    "requests_per_second = 100",
+                    "burst = 50",
                 ]
             )
         )
@@ -86,10 +91,29 @@ def main():
             ambiente = {**os.environ, "HERACLITUS_URL": url, "HERACLITUS_TOKEN": token}
             ambiente["HERACLITUS_TEST_ADDR"] = f"127.0.0.1:{grpc}"
             falharam = []
+
+            def recusados():
+                r = urllib.request.Request(url + "/metrics", headers={"Authorization": f"Bearer {token}"})
+                for _ in range(20):
+                    try:
+                        linhas = urllib.request.urlopen(r, timeout=5).read().decode().splitlines()
+                    except urllib.error.HTTPError:  # também conta para o limite
+                        time.sleep(0.5)
+                        continue
+                    return sum(
+                        int(x.split()[-1])
+                        for x in linhas
+                        if x.startswith("heraclitus_requests_limited_total")
+                    )
+                sys.exit("o servidor não mostra as métricas")
+
             for c in pedidos:
+                antes = recusados()
                 print(f"── {c}", flush=True)
                 r = subprocess.run(CLIENTES[c][1], check=False, cwd=RAIZ / "sdk" / c, env=ambiente)
-                if r.returncode:
+                n = recusados() - antes
+                print(f"{n} pedidos recusados por passarem do limite, e repetidos", flush=True)
+                if r.returncode or n == 0:
                     falharam.append(c)
         finally:
             servidor.terminate()

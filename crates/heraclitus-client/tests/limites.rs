@@ -45,16 +45,37 @@ async fn ritmo_por_credencial_no_grpc_e_no_rest() {
         ..Default::default()
     };
     let s = Servidor::em(dir.path(), config(limites)).await;
-    let mut ana = s.como("ana").await;
+    // Sem o cliente, que esperava e repetia. O que passa pouco do ritmo espera no
+    // servidor; por isso vêm todos ao mesmo tempo.
+    let canal = tonic::transport::Endpoint::new(format!("http://{}", s.addr))
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let ana = heraclitus_proto::v1::heraclitus_client::HeraclitusClient::new(canal);
+    let pedir_um = || {
+        let mut ana = ana.clone();
+        let mut r = tonic::Request::new(heraclitus_proto::v1::AppendRequest {
+            agent_id: "a".into(),
+            content: b"x".to_vec(),
+            ..Default::default()
+        });
+        r.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {}", token("ana")).parse().unwrap(),
+        );
+        async move { ana.append(r).await }
+    };
+    let todos: Vec<_> = (0..40).map(|_| tokio::spawn(pedir_um())).collect();
     let (mut certos, mut erro) = (0, None);
-    for i in 0..40 {
-        match ana.append("a", b"x", Default::default()).await {
+    for t in todos {
+        match t.await.unwrap() {
             Ok(_) => certos += 1,
-            Err(e) => erro = Some((i, e)),
+            Err(e) => erro = Some(e),
         }
     }
     assert!((10..30).contains(&certos), "{certos}");
-    let (_, erro) = erro.unwrap();
+    let erro = erro.unwrap();
     assert_eq!(erro.code(), Code::ResourceExhausted);
     assert!(erro.message().contains("5 pedidos por segundo"), "{erro}");
     let ms: u64 = erro
@@ -68,20 +89,26 @@ async fn ritmo_por_credencial_no_grpc_e_no_rest() {
     assert!(ms <= 200, "{ms}");
     // É a mesma conta no REST; a da Bia é outra. Se a conta fosse nova, os
     // primeiros dez passavam; assim, só o que se ganhou entretanto.
-    let mut r = pedir(&s.rest, "ana").await.unwrap();
-    for _ in 0..4 {
-        if r.0 != 429 {
-            r = pedir(&s.rest, "ana").await.unwrap();
+    let todos: Vec<_> = (0..8)
+        .map(|_| {
+            let rest = s.rest.clone();
+            tokio::spawn(async move { pedir(&rest, "ana").await.unwrap() })
+        })
+        .collect();
+    let mut recusado = None;
+    for t in todos {
+        let (codigo, texto) = t.await.unwrap();
+        if codigo == 429 {
+            recusado = Some(texto);
         }
     }
-    let (codigo, texto) = r;
-    assert_eq!(codigo, 429, "{texto}");
+    let texto = recusado.expect("a conta é a mesma");
     assert!(texto.to_lowercase().contains("retry-after: 1"), "{texto}");
     assert!(texto.contains("too_many_requests"));
     assert_eq!(pedir(&s.rest, "bia").await.unwrap().0, 200);
     // Esperando o que foi dito, volta a entrar.
     tokio::time::sleep(Duration::from_millis(ms + 250)).await;
-    ana.append("a", b"x", Default::default()).await.unwrap();
+    pedir_um().await.unwrap();
 
     // E ficou registado, sem encher o log.
     let v = s
@@ -96,6 +123,59 @@ async fn ritmo_por_credencial_no_grpc_e_no_rest() {
     s.parar().await;
 }
 
+/// O cliente espera e repete: sem chave de idempotência, e sem perder nem gravar
+/// duas vezes um registo.
+#[tokio::test(flavor = "multi_thread")]
+async fn acima_do_limite_o_cliente_entrega_tudo_uma_vez() {
+    let dir = tempfile::tempdir().unwrap();
+    let limites = ClientLimits {
+        requests_per_second: 100,
+        burst: 20,
+        max_in_flight: 30,
+        ..Default::default()
+    };
+    let s = Servidor::em(dir.path(), config(limites)).await;
+    let ana = s.como("ana").await;
+    let todos: Vec<_> = (0..400)
+        .map(|i: u32| {
+            let mut ana = ana.clone();
+            tokio::spawn(async move {
+                ana.append("a", format!("n{i}").as_bytes(), Default::default())
+                    .await
+            })
+        })
+        .collect();
+    for t in todos {
+        t.await.unwrap().unwrap();
+    }
+    let v = s
+        .como("bia")
+        .await
+        .query(r#"MATCH (n) WHERE n.agent_id = "a" RETURN n LIMIT 1000"#)
+        .await
+        .unwrap();
+    let v: Vec<_> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(v.len(), 400);
+    assert_eq!(
+        v.iter().collect::<std::collections::HashSet<_>>().len(),
+        400
+    );
+    // O limite foi mesmo passado: o servidor regista quem recusa.
+    let r = s
+        .como("bia")
+        .await
+        .query(r#"MATCH (n:AuditDenied) WHERE n.reason = "limit" RETURN n"#)
+        .await
+        .unwrap();
+    assert!(!r.as_array().unwrap().is_empty());
+    s.parar().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn pedidos_em_curso_e_ligacoes_largam_o_lugar() {
     let dir = tempfile::tempdir().unwrap();
@@ -105,8 +185,12 @@ async fn pedidos_em_curso_e_ligacoes_largam_o_lugar() {
         ..Default::default()
     };
     let s = Servidor::em(dir.path(), config(limites)).await;
-    // Dois `subscribe` abertos ocupam os dois lugares da Ana.
-    let mut ana = s.como("ana").await;
+    // Dois `subscribe` abertos ocupam os dois lugares da Ana, e o prazo curto
+    // impede o cliente de ficar a repetir.
+    let mut ana = s
+        .como("ana")
+        .await
+        .with_request_timeout(Duration::from_millis(50));
     let um = ana.subscribe(0).await.unwrap();
     let dois = ana.subscribe(0).await.unwrap();
     let e = ana.snapshot().await.unwrap_err();

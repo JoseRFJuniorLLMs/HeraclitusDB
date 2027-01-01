@@ -44,3 +44,14 @@ default_utc_offset = "Z"
 # Vazio é só o núcleo. Exigem a edição completa: "search" (texto e vetores),
 # "graph" (grafo temporal), "soc" (eventos de segurança), "agent" (agentes de IA).
 modules = []
+
+# ── Limites por cliente ──────────────────────────────────────────────────────
+
+# O que cada cliente pode pedir; 0 é sem limite. Um cliente é uma credencial, ou um
+# endereço sem credencial. Quem passa muito recebe 429 e tem de esperar e repetir; um
+# lote conta como um pedido. Se a aplicação precisa de mais, suba estes números. Atrás
+# de um proxy noutra máquina, suba o das conexões.
+[client_limits]
+max_connections_per_ip = 256
+requests_per_second = 500
+burst = 1000

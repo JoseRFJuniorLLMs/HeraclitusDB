@@ -7,6 +7,7 @@ HERACLITUS_TEST_ADDR=127.0.0.1:7474 pytest sdk/python/tests/test_servidor_real.p
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,18 @@ def ligar(**mais):
 def db():
     with ligar() as c:
         yield c
+
+
+def test_acima_do_limite_de_pedidos_nada_se_perde_nem_se_repete(db):
+    x = uuid.uuid4().hex
+    with ThreadPoolExecutor(150) as fios:
+        envios = [
+            fios.submit(db.append, "Nota", f"n{i}", agent_id="a", attrs={"rajada": x})
+            for i in range(300)
+        ]
+        assert len({e.result() for e in envios}) == 300
+    gravados = db.query(f'MATCH (n) WHERE n.rajada = "{x}" RETURN n LIMIT 1000')
+    assert len(gravados) == len({n["content"] for n in gravados}) == 300
 
 
 def test_documento_com_versoes_condicao_lote_e_provas(db):

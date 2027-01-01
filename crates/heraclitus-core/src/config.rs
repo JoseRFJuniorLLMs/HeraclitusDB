@@ -431,11 +431,13 @@ pub enum FsyncPolicy {
 pub struct ClientLimits {
     /// Ligações abertas ao mesmo tempo, gRPC e REST somados.
     pub max_connections: u32,
-    /// Ligações abertas por endereço.
+    /// Ligações abertas por endereço. As desta máquina não contam: um proxy ou um
+    /// gateway ao lado do servidor traz por um endereço só os clientes todos.
     pub max_connections_per_ip: u32,
     /// Pedidos em curso por cliente. Um `Subscribe` conta enquanto estiver aberto.
     pub max_in_flight: u32,
-    /// Pedidos por segundo por cliente.
+    /// Pedidos por segundo por cliente. Um lote é um pedido. Quem passa um pouco
+    /// do ritmo espera; quem passa muito recebe um 429 (`RESOURCE_EXHAUSTED`).
     pub requests_per_second: u32,
     /// Quantos se aceitam de seguida antes de o ritmo contar. `0`: o dobro do
     /// ritmo.
@@ -443,13 +445,16 @@ pub struct ClientLimits {
 }
 
 impl Default for ClientLimits {
+    /// Ligados, para uma credencial roubada ou um laço mal feito não levarem o
+    /// servidor inteiro. A entrada do PostgreSQL grava milhares de registos por
+    /// segundo em lotes, que são uns dez pedidos por segundo.
     fn default() -> Self {
         Self {
             max_connections: 4096,
-            max_connections_per_ip: 0,
+            max_connections_per_ip: 256,
             max_in_flight: 1024,
-            requests_per_second: 0,
-            burst: 0,
+            requests_per_second: 500,
+            burst: 1000,
         }
     }
 }

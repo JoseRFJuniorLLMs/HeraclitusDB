@@ -782,7 +782,10 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                 let mut r = recusa_rest(&req, quem);
                 let conta = crate::recusas::cliente(&r.principal, &r.origem);
                 match engine.limites().entrar(&conta) {
-                    Ok(v) => Some(v),
+                    Ok(v) => {
+                        v.vez().await;
+                        Some(v)
+                    }
                     Err(e) => {
                         r.limite = true;
                         crate::recusas::registar(&engine, r).await;

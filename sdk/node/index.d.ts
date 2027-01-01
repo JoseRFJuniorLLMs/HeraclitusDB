@@ -79,8 +79,10 @@ export interface Options {
 export class HeraclitusError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterMs?: number;
   get conditionFailed(): boolean;
   get retryable(): boolean;
+  get rateLimited(): boolean;
 }
 
 export class Heraclitus {

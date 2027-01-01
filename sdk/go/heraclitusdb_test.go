@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -54,6 +55,35 @@ func recusa(t *testing.T, err error, codigo string) {
 	var e *Error
 	if !errors.As(err, &e) || e.Code != codigo {
 		t.Fatalf("queria %s, veio %v", codigo, err)
+	}
+}
+
+func TestAcimaDoLimiteDePedidosNadaSePerdeNemSeRepete(t *testing.T) {
+	db, x := servidor(t)
+	ctx := context.Background()
+	const n = 300
+	erros := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			_, err := db.Append(ctx, Event{
+				AgentID: "a", Content: []byte("n" + strconv.Itoa(i)), Attrs: map[string]string{"rajada": x},
+			})
+			erros <- err
+		}(i)
+	}
+	for i := 0; i < n; i++ {
+		if err := <-erros; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gravados []struct{ Content string }
+	err := db.QueryInto(ctx, `MATCH (n) WHERE n.rajada = "`+x+`" RETURN n LIMIT 1000`, &gravados)
+	unicos := map[string]bool{}
+	for _, g := range gravados {
+		unicos[g.Content] = true
+	}
+	if err != nil || len(gravados) != n || len(unicos) != n {
+		t.Fatalf("%d gravados, %d diferentes, %v", len(gravados), len(unicos), err)
 	}
 }
 

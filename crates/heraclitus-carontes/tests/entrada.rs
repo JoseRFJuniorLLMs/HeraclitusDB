@@ -21,6 +21,12 @@ fn config() -> HeraclitusConfig {
             cred("entrada", AccessRole::Writer, None),
             cred("chefe", AccessRole::Admin, None),
         ],
+        // Apertado, para tudo o que estes testes fazem passar também pelo limite.
+        client_limits: heraclitus_core::config::ClientLimits {
+            requests_per_second: 30,
+            burst: 1,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

@@ -583,7 +583,11 @@ Fora de `127.0.0.1` o gRPC só atende com TLS e credenciais; sem eles, o servido
 fica em `127.0.0.1`, com um proxy na frente quando precisar sair.
 
 `[client_limits]` limita conexões, pedidos simultâneos e pedidos por segundo de cada cliente, para
-um sistema com defeito não derrubar os outros.
+um sistema com defeito não derrubar os outros. Sem configurar nada são 256 conexões por endereço e 500
+pedidos por segundo por credencial. Quem passa pouco do ritmo espera a vez; quem passa muito recebe
+`429` (`RESOURCE_EXHAUSTED` no gRPC) e quanto esperar, e o pedido não chega a ser executado. Os
+clientes de Java, .NET, Node, Go, Python e Rust esperam e repetem sozinhos. Para gravar mais do que
+isso, envie em lotes: um lote conta como um pedido.
 
 ### No disco
 
@@ -692,7 +696,7 @@ confirmado, ele não inicia sozinho: `heraclitus recover-tail` mostra o que se p
 | `GET /stats` | resumo em JSON |
 | `GET /docs` | a API HTTP, com exemplos para experimentar |
 | `heraclitus top` | tela ao vivo no terminal |
-| `heraclitus verify <dados>` | relê tudo e confere |
+| `heraclitus verify <dados>` | relê tudo e confere; sai com 1 se algo não confere e com 3 se tudo se lê mas alguém mexeu na pasta |
 | `heraclitus storage doctor <dados>` | diagnóstico dos arquivos |
 
 Em [deploy/monitoramento](deploy/monitoramento) há um painel pronto para o Grafana e os alertas para o

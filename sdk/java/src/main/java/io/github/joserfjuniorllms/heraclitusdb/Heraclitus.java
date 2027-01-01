@@ -150,14 +150,18 @@ public final class Heraclitus {
             }
             String codigo = "internal";
             String mensagem = texto.isEmpty() ? "HTTP " + r.statusCode() : texto;
+            long esperar = 0;
             try {
                 Map<?, ?> e = (Map<?, ?>) Json.parse(texto);
                 codigo = String.valueOf(e.get("error"));
                 mensagem = String.valueOf(e.get("message"));
+                if (e.get("retry_after_ms") instanceof Number) {
+                    esperar = ((Number) e.get("retry_after_ms")).longValue();
+                }
             } catch (IllegalArgumentException | ClassCastException e) {
                 // Não veio do banco: fica o texto como está.
             }
-            throw new HeraclitusException(r.statusCode(), codigo, mensagem, null);
+            throw new HeraclitusException(r.statusCode(), codigo, mensagem, null, esperar);
         } catch (IOException e) {
             throw semResposta(p, e);
         } catch (InterruptedException e) {
@@ -171,9 +175,17 @@ public final class Heraclitus {
     }
 
     private static void dormir(int tentativa) {
+        esperar(acaso(200L << Math.min(tentativa, 6)));
+    }
+
+    /** Entre {@code ms} e o dobro, para os clientes não voltarem todos ao mesmo tempo. */
+    private static long acaso(long ms) {
+        return ms + ThreadLocalRandom.current().nextLong(ms);
+    }
+
+    private static void esperar(long ms) {
         try {
-            long ms = 200L << Math.min(tentativa, 6);
-            Thread.sleep(ms + ThreadLocalRandom.current().nextLong(ms));
+            Thread.sleep(ms);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new HeraclitusException(0, "cancelled", "interrompido", e);
@@ -181,15 +193,27 @@ public final class Heraclitus {
     }
 
     private HttpResponse<InputStream> pedir(HttpRequest p, boolean repetir) {
-        for (int i = 0; ; i++) {
+        long inicio = System.nanoTime();
+        int limitado = 0;
+        for (int i = 0; ; ) {
             try {
                 return tentar(p);
             } catch (HeraclitusException e) {
+                // O que passou do limite não correu: repete-se sempre, até ao prazo.
+                if (e.rateLimited() && o.retries > 0) {
+                    long ms = acaso(Math.max(e.retryAfterMillis(), 50L << Math.min(limitado++, 4)));
+                    Duration passou = Duration.ofNanos(System.nanoTime() - inicio).plusMillis(ms);
+                    if (p.timeout().isPresent() && passou.compareTo(p.timeout().get()) > 0) {
+                        throw e;
+                    }
+                    esperar(ms);
+                    continue;
+                }
                 if (!repetir || !e.retryable() || e.code().equals("cancelled") || i >= o.retries) {
                     throw e;
                 }
             }
-            dormir(i);
+            dormir(i++);
         }
     }
 

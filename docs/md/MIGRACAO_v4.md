@@ -57,7 +57,8 @@ quem preferir o de antes escreve `fsync = { mode = "group_commit", interval_ms =
 `auditor` e `admin`. Com `audit_queries` ligado, uma leitura que não consiga ficar
 registrada não é entregue.
 
-**Limites.** Há um teto de 4096 ligações, e de 1024 pedidos em curso por cliente. Quem
+**Limites.** Há um teto de 4096 ligações, e de 1024 pedidos em curso por cliente. Desde a
+6.0.1 são também 256 ligações por endereço e 500 pedidos por segundo por credencial. Quem
 passa recebe `RESOURCE_EXHAUSTED`, ou 429, e quanto esperar. Mudam-se em
 `[client_limits]`.
 

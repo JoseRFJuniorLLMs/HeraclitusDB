@@ -44,6 +44,18 @@ fn config() -> HeraclitusConfig {
     }
 }
 
+/// Com poucos pedidos por segundo: ninguém pode perder nem repetir por passar do limite.
+fn apertado() -> HeraclitusConfig {
+    HeraclitusConfig {
+        client_limits: heraclitus_core::config::ClientLimits {
+            requests_per_second: 4,
+            burst: 1,
+            ..Default::default()
+        },
+        ..config()
+    }
+}
+
 fn programa(args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_heraclitus-delivery"));
     c.args(args)
@@ -235,7 +247,7 @@ async fn por_http_com_tudo_a_cair() {
         3 => Resposta::AceitaECala,
         _ => Resposta::Estado(200),
     });
-    let mut s = Servidor::em(tmp.0.path(), config()).await;
+    let mut s = Servidor::em(tmp.0.path(), apertado()).await;
     porta.para(Some(&s));
     let ligar = || {
         tmp.webhook(&porta.addr, &r, &["--batch", "20"])
@@ -260,7 +272,7 @@ async fn por_http_com_tudo_a_cair() {
         if volta % 2 == 0 {
             porta.para(None);
             s.parar().await;
-            s = Servidor::em(tmp.0.path(), config()).await;
+            s = Servidor::em(tmp.0.path(), apertado()).await;
             porta.para(Some(&s));
         }
     }
