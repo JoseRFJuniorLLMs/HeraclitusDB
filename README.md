@@ -789,6 +789,7 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 | [Especificações](docs/md/SPEC-new/STATUS.md) | o estado de cada uma |
 | [O que falta para produção regulada](docs/BLOQUEIOS-PRODUCAO.md) | e de quem depende |
 | [Notas da versão 5.0.0](docs/md/RELEASE_NOTES_v5.0.0.md) | |
+| [Notas da versão 4.1.1](docs/md/RELEASE_NOTES_v4.1.1.md) | |
 | [Notas da versão 4.1.0](docs/md/RELEASE_NOTES_v4.1.0.md) | |
 | [Notas da versão 4.0.0](docs/md/RELEASE_NOTES_v4.0.0.md) | |
 

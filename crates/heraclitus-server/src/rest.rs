@@ -209,22 +209,6 @@ pub fn router_com_bind(
     aplicar_cors(protegido, cors_origins)
 }
 
-fn host_sem_porta(addr: &str) -> &str {
-    let addr = addr.trim();
-    if let Some(resto) = addr.strip_prefix('[') {
-        return resto.split(']').next().unwrap_or(resto);
-    }
-    match addr.rsplit_once(':') {
-        Some((h, porta)) if !porta.is_empty() && porta.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => addr,
-    }
-}
-
-fn host_e_loopback(host: &str) -> bool {
-    let h = host_sem_porta(host).to_ascii_lowercase();
-    h == "localhost" || h == "::1" || h.starts_with("127.")
-}
-
 /// CSRF/DNS-rebinding (auditoria 2027-01-01 #4).
 ///
 /// Sem credenciais, o REST loopback resolve Admin implicito; o CORS so
@@ -253,7 +237,7 @@ pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[St
                 .map(str::to_owned);
             if host_local {
                 let permitido = host.as_deref().is_some_and(|h| {
-                    host_e_loopback(h)
+                    heraclitus_core::rede::e_loopback(h)
                         || origens.iter().any(|o| {
                             o.split_once("://")
                                 .map(|(_, resto)| resto.split('/').next().unwrap_or(resto))
@@ -3049,16 +3033,19 @@ mod meta_auditoria_tests {
         )
         .await;
         assert_eq!(status, 403, "mutacao cross-site tem de ser recusada");
-        // DNS rebinding: Host do atacante, com credencial valida.
-        let status = pedir_cru(
-            addr,
-            format!(
-                "GET /stats HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
-                b64(b"auditora:s-auditora")
-            ),
-        )
-        .await;
-        assert_eq!(status, 403, "Host nao-loopback tem de ser recusado");
+        // DNS rebinding: Host do atacante, com credencial valida. Um nome que só
+        // começa por um endereço local também é dele.
+        for host in ["evil.example", "127.evil.example", "127.0.0.1.evil.example"] {
+            let status = pedir_cru(
+                addr,
+                format!(
+                    "GET /stats HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
+                    b64(b"auditora:s-auditora")
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "{host} tem de ser recusado");
+        }
         // Legitimo: Host loopback continua a funcionar.
         assert_eq!(get(addr, "/stats").await, 200);
     }

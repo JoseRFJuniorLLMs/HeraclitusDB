@@ -1,7 +1,8 @@
 # HeraclitusDB v5.0.0
 
-Data: 2027-01-01. Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md). A base da versão 3 e a da 4
-abrem sem conversão. Quem vem da 3 deve ler antes o [guia de migração](MIGRACAO_v4.md).
+Data: 2027-01-01. Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md) e na
+[4.1.1](RELEASE_NOTES_v4.1.1.md). A base da versão 3 e a da 4 abrem sem conversão. Quem vem da 3 deve ler
+antes o [guia de migração](MIGRACAO_v4.md).
 
 **Plataforma:** Linux de 64 bits.
 
