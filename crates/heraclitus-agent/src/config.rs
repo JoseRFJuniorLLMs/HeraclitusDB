@@ -20,6 +20,7 @@
 
 use crate::evidence::CaptureModeV1;
 use crate::otlp::IngestLimits;
+use heraclitus_core::rede::e_loopback;
 use serde::{Deserialize, Serialize};
 
 /// `[agent_black_box]`.
@@ -389,7 +390,7 @@ impl AgentBlackBoxConfig {
         if production
             && self.console.enabled
             && !self.console.addr.is_empty()
-            && !is_loopback(&self.console.addr)
+            && !e_loopback(&self.console.addr)
             && (!tls_configured || !auth_configured)
         {
             return Err(ConfigError::Invalid(format!(
@@ -403,7 +404,7 @@ impl AgentBlackBoxConfig {
         }
         if self.console.enabled
             && !self.console.addr.is_empty()
-            && !is_loopback(&self.console.addr)
+            && !e_loopback(&self.console.addr)
             && !auth_configured
             && !self.console.allow_anonymous
         {
@@ -448,7 +449,7 @@ impl AgentBlackBoxConfig {
             ("otlp.http_addr", &self.otlp.http_addr),
             ("otlp.grpc_addr", &self.otlp.grpc_addr),
         ] {
-            if !addr.is_empty() && !is_loopback(addr) && !self.otlp.require_auth {
+            if !addr.is_empty() && !e_loopback(addr) && !self.otlp.require_auth {
                 return Err(ConfigError::Invalid(format!(
                     "{nome} = `{addr}` não é loopback e                      agent_black_box.otlp.require_auth=false; a porta de ingestão ficaria                      aberta a injecção de evidência. Use 127.0.0.1 ou ligue require_auth                      com console.basic_auth"
                 )));
@@ -459,7 +460,7 @@ impl AgentBlackBoxConfig {
                 ("otlp.http_addr", &self.otlp.http_addr),
                 ("otlp.grpc_addr", &self.otlp.grpc_addr),
             ] {
-                if !addr.is_empty() && !is_loopback(addr) && !self.otlp.require_auth {
+                if !addr.is_empty() && !e_loopback(addr) && !self.otlp.require_auth {
                     return Err(ConfigError::Invalid(format!(
                         "{nome} = `{addr}` não é loopback em produção e                          agent_black_box.otlp.require_auth=false; a porta de ingestão ficaria                          aberta a injecção de evidência (SPEC-0084)"
                     )));
@@ -481,7 +482,7 @@ impl AgentBlackBoxConfig {
                 ("otlp.http_addr", &self.otlp.http_addr),
                 ("otlp.grpc_addr", &self.otlp.grpc_addr),
             ] {
-                if !addr.is_empty() && !is_loopback(addr) && (!tls_configured || !auth_configured) {
+                if !addr.is_empty() && !e_loopback(addr) && (!tls_configured || !auth_configured) {
                     return Err(ConfigError::Invalid(format!(
                         "{nome} = `{addr}` não é loopback e o perfil é de produção: \
                          exige TLS e autenticação (SPEC-0074 §23)"
@@ -535,7 +536,7 @@ impl AgentGatewayConfig {
         // Proxy MCP fora de loopback sem identidade OIDC = proxy aberto
         // para as tools do upstream, tambem em shadow/dev (#5).
         if !self.listen_addr.is_empty()
-            && !is_loopback(&self.listen_addr)
+            && !e_loopback(&self.listen_addr)
             && self.identity.mode != "oidc"
         {
             return Err(ConfigError::Invalid(format!(
@@ -577,7 +578,7 @@ impl AgentGatewayConfig {
                         .into(),
                 ));
             }
-            if !is_loopback(&self.listen_addr) && !tls_configured {
+            if !e_loopback(&self.listen_addr) && !tls_configured {
                 return Err(ConfigError::Invalid(format!(
                     "agent_gateway.listen_addr = `{}` não é loopback e não há TLS configurado",
                     self.listen_addr
@@ -602,12 +603,6 @@ impl AgentGatewayConfig {
         }
         Ok(())
     }
-}
-
-fn is_loopback(addr: &str) -> bool {
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    let host = host.trim_matches(|c| c == '[' || c == ']');
-    host == "127.0.0.1" || host == "localhost" || host == "::1" || host.starts_with("127.")
 }
 
 #[cfg(test)]
@@ -828,11 +823,11 @@ rfc3161 = false
 
     #[test]
     fn loopback_reconhece_as_formas_usuais() {
-        assert!(is_loopback("127.0.0.1:4318"));
-        assert!(is_loopback("localhost:8080"));
-        assert!(is_loopback("[::1]:8080"));
-        assert!(!is_loopback("0.0.0.0:4318"));
-        assert!(!is_loopback("10.0.0.5:4318"));
+        assert!(e_loopback("127.0.0.1:4318"));
+        assert!(e_loopback("localhost:8080"));
+        assert!(e_loopback("[::1]:8080"));
+        assert!(!e_loopback("0.0.0.0:4318"));
+        assert!(!e_loopback("10.0.0.5:4318"));
     }
 
     /// Auditoria 2027-01-01 #5: defaults de rede do plano de agentes.

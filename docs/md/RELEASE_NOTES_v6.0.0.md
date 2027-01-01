@@ -1,8 +1,8 @@
 # HeraclitusDB v6.0.0
 
-Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md) e na [5.0.0](RELEASE_NOTES_v5.0.0.md). As bases das
-versões 3, 4 e 5 abrem sem conversão. Tudo o que é novo vem desligado ou roda à parte: quem
-não quiser nada disto atualiza e continua como estava.
+Traz tudo o que saiu até a [4.1.1](RELEASE_NOTES_v4.1.1.md) e na [5.0.0](RELEASE_NOTES_v5.0.0.md). As bases das
+versões 3, 4 e 5 abrem sem conversão. Tudo o que é novo vem desligado ou roda à parte: quem não quiser nada
+disto atualiza e continua como estava.
 
 ## O que há de novo
 

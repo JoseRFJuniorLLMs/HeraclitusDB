@@ -273,6 +273,7 @@ const AUDIT_RESERVADO: &str =
 
 mod autoria;
 mod gravacao;
+mod indice;
 pub mod partes;
 pub mod registo;
 pub mod retencao;
@@ -280,6 +281,7 @@ mod testemunhas;
 #[cfg(feature = "replication")]
 pub(crate) use gravacao::episodio_por_gravar;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
+use indice::FioDoIndice;
 #[cfg(feature = "search")]
 mod busca;
 #[cfg(not(feature = "search"))]
@@ -362,6 +364,11 @@ pub struct Engine {
     /// para controlar o checkpoint/replay e o arranque rápido.
     attr: Arc<RwLock<AttrIndex>>,
     attr_dir: std::path::PathBuf,
+    /// Quem grava `attr`. Nenhuma escrita espera por ele.
+    gravador: FioDoIndice,
+    /// Uma gravação das views de cada vez, e nenhuma enquanto são refeitas.
+    /// Toma-se antes do `index_gate`.
+    vez_das_views: Mutex<()>,
     /// Raiz do cold tier (object store local); `demote` materializa segmentos aqui.
     #[cfg(feature = "tier")]
     cold_tier_path: std::path::PathBuf,
@@ -388,7 +395,7 @@ pub struct Engine {
     /// e não no `ViewRegistry` (auditoria 2026-09-05, A50): o índice de
     /// atributos é um componente à parte, e `view rebuild` materializa as views
     /// sem lhe tocar — logo baixar uma marca não pode baixar a outra.
-    attr_nao_materializado: std::sync::atomic::AtomicBool,
+    attr_nao_materializado: Arc<std::sync::atomic::AtomicBool>,
     /// Teto e política da memória dos índices (`index_memory_budget_bytes`,
     /// `index_memory_policy`), a última amostra e se ela passou do teto. A
     /// amostra é periódica (`amostrar_memoria_dos_indices`); as entradas de
@@ -434,7 +441,7 @@ pub struct Engine {
     /// custo zero), `write` no checkpoint. Truncar o watermark PERSISTIDO em
     /// watermarks.json não serviria: quem manda no arranque é o watermark do
     /// snapshot (`View::watermark`) e o do `AttrIndex`, não o JSON.
-    index_gate: std::sync::RwLock<()>,
+    index_gate: Arc<std::sync::RwLock<()>>,
     /// Serializa check+append de uma chave externa. O índice de atributos é
     /// persistente/reconstruível pelo log, portanto isto fecha tanto corridas
     /// concorrentes quanto retries depois de crash/restart.
@@ -609,6 +616,9 @@ impl<T: View> View for Shared<T> {
     // NENHUMA view persistia/restaurava — todo o boot era replay desde 0.
     fn checkpoint(&self, dir: &std::path::Path) -> Result<(), HeraclitusError> {
         self.0.read().unwrap().checkpoint(dir)
+    }
+    fn fotografar(&self) -> Option<Box<dyn heraclitus_views::Fotografia>> {
+        T::fotografar_partilhada(&self.0)
     }
     fn restore(&mut self, dir: &std::path::Path) -> Result<bool, HeraclitusError> {
         self.0.write().unwrap().restore(dir)
@@ -791,6 +801,17 @@ impl Engine {
         } else {
             AttrIndex::open_reportando(&attr_dir)
         };
+        // À frente do log só fica com um corte de energia numa base até à 4.1.0,
+        // que gravava o índice sem esperar pelo log (ver `log_no_disco_ate`).
+        // Esses LSNs vão ser de outros registos: refaz-se tudo.
+        if attr_indice.has_applied() && attr_indice.watermark() >= log.head() {
+            tracing::warn!(
+                indice = attr_indice.watermark(),
+                log = log.head(),
+                "o índice de atributos está à frente do log; vai ser reconstruído"
+            );
+            heraclitus_views::View::reset(&mut attr_indice);
+        }
         // A cauda do índice começa DEPOIS do watermark (inclusivo).
         let attr_desde = if attr_indice.has_applied() || !attr_indice.is_empty() {
             attr_indice.watermark().saturating_add(1)
@@ -799,7 +820,7 @@ impl Engine {
         };
         // Todas as ordens, também as que o índice já viu: uma queda pode ter deixado
         // nos segmentos em disco o que elas levam.
-        attr_indice.esquecer(&posteriores(&ordens, 0));
+        attr_indice.ordens_ao_abrir(posteriores(&ordens, 0));
         let mut attr_alimentado = false;
 
         // The slow phase on a big log: replay the tail into every view. The
@@ -940,6 +961,8 @@ impl Engine {
                         idx.save(&attr_dir)?;
                     }
                 }
+                // Daqui em diante há quem espere: sela-se fora do lock.
+                idx.selar_por_fora();
                 idx.keys()
             };
             if skip_replay {
@@ -984,7 +1007,17 @@ impl Engine {
                 .unwrap_or(0),
         );
 
+        let index_gate = Arc::new(std::sync::RwLock::new(()));
+        let attr_nao_materializado = Arc::new(std::sync::atomic::AtomicBool::new(skip_replay));
         let engine = Self {
+            gravador: FioDoIndice::novo(
+                attr.clone(),
+                index_gate.clone(),
+                log.clone(),
+                attr_dir.clone(),
+                attr_nao_materializado.clone(),
+            ),
+            vez_das_views: Mutex::new(()),
             log,
             modulos,
             views: Mutex::new(registry),
@@ -997,7 +1030,7 @@ impl Engine {
             attr_dir,
             keystore,
             log_only,
-            attr_nao_materializado: std::sync::atomic::AtomicBool::new(skip_replay),
+            attr_nao_materializado,
             memoria_teto: config.index_memory_budget_bytes,
             memoria_politica: config.index_memory_policy,
             memoria_amostra: Mutex::new(None),
@@ -1010,7 +1043,7 @@ impl Engine {
             replication: std::sync::OnceLock::new(),
             hvm_lock: Mutex::new(()),
             hvm_cache: Mutex::new(None),
-            index_gate: std::sync::RwLock::new(()),
+            index_gate,
             idempotency_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
             #[cfg(feature = "soc")]
             case_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
@@ -1238,7 +1271,14 @@ impl Engine {
             EventKind::Custom(kind) if kind == "AgentEvidence"
         );
         self.views.lock().unwrap().apply(lsn, episode);
-        self.attr.write().unwrap().apply(lsn, episode);
+        let selar = {
+            let mut attr = self.attr.write().unwrap();
+            attr.apply(lsn, episode);
+            attr.precisa_de_selar()
+        };
+        if selar {
+            self.gravador.selar_ao_lado();
+        }
         if let Some(ordem) = Ordem::ler(lsn, episode) {
             self.aplicar_ordem(&ordem);
         }
@@ -1435,44 +1475,10 @@ impl Engine {
 
     /// Grava o checkpoint do índice de atributos (o servidor pode chamar
     /// periodicamente / no shutdown para o arranque seguinte só replayar a cauda).
+    /// Quando volta está tudo no disco, mas as escritas não esperaram por isso:
+    /// ver [`indice`].
     pub fn checkpoint_attr(&self) -> Result<(), HeraclitusError> {
-        // Auditoria 2026-09-05, A47 — a irmã de A46, do lado do índice de
-        // atributos. No arranque com o replay saltado carrega-se o checkpoint
-        // (`AttrIndex::open`, com o watermark antigo) e salta-se o catch-up: o
-        // índice fica com um buraco. A primeira escrita ao vivo empurra o
-        // watermark para além dele (`watermark = max(watermark, lsn)`) e gravar
-        // aqui consolidava a mentira — o arranque normal seguinte parte de
-        // `idx.watermark()` e o intervalo perdido NUNCA mais é indexado.
-        // Zerar o watermark no arranque não resolveria (o próximo `apply`
-        // repõe-o, foi essa a lição de A46): a defesa tem de ser não persistir.
-        // Não gravar mantém o checkpoint anterior, que descreve fielmente um
-        // estado mais antigo — o boot seguinte replaya mais log, e acerta.
-        if self
-            .attr_nao_materializado
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "índice de atributos não materializado (replay saltado no arranque): \
-                 checkpoint RECUSADO para não consolidar um buraco permanente"
-            );
-            return Ok(());
-        }
-        // Auditoria 2026-09-05, A07 — barreira de consistência. Esperar pelo
-        // lado exclusivo do `index_gate` garante que NENHUM append está entre o
-        // log e o `index_applied`; tomar o lock do índice ANTES de largar a
-        // barreira impede que um append novo se intrometa. Larga-se a barreira
-        // logo a seguir para não bloquear a escrita durante o `save` inteiro:
-        // um append que entre a partir daí fica à espera do lock do índice, e o
-        // LSN dele é maior que o watermark gravado — o replay da cauda cobre-o.
-        let voo = self.index_gate.write().unwrap();
-        let idx = self.attr.read().unwrap();
-        drop(voo);
-        if !idx.is_dirty() {
-            // Nada aplicado desde o último save: o ficheiro em disco já
-            // descreve exactamente este estado.
-            return Ok(());
-        }
-        idx.save(&self.attr_dir)
+        self.gravador.gravar()
     }
 
     /// Fast boot: persiste o snapshot de TODAS as views (vector/text/graph/
@@ -1481,6 +1487,7 @@ impl Engine {
     /// arranque seguinte restaura e replaya só a cauda `(watermark, head]`.
     pub fn checkpoint_views(&self) -> Result<(), HeraclitusError> {
         {
+            let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
             // Auditoria 2026-09-05, A07 — barreira de consistência: esperar
             // pelo lado exclusivo do `index_gate` garante que nenhum append
             // está entre o log e o `index_applied`. Ordem única de locks em
@@ -1510,12 +1517,30 @@ impl Engine {
             // precisa dele) esperava pela soma. Cada snapshot leva o seu
             // watermark, que é a autoridade no arranque; a barreira por view
             // continua a garantir que esse watermark não salta um LSN em voo.
+            //
+            // 2027-01-01: nem sequer durante a serialização de UMA view. Tira-se
+            // a fotografia com o lock e grava-se sem ele; a pausa crescia com a
+            // base (1,5 s com 1,2 milhões de registos no grafo). As views que não
+            // se sabem fotografar (`View::fotografar`) ainda são gravadas aqui.
             let n = self.views.lock().unwrap().view_count();
             for i in 0..n {
-                let voo = self.index_gate.write().unwrap();
+                let fotografia = {
+                    let voo = self.index_gate.write().unwrap();
+                    let mut views = self.views.lock().unwrap();
+                    drop(voo);
+                    views.comecar_checkpoint(i)?
+                };
+                let Some(fotografia) = fotografia else {
+                    continue;
+                };
+                let ate = fotografia.watermark();
+                let gravada = self
+                    .gravador
+                    .log_no_disco_ate(ate)
+                    .and_then(|()| fotografia.gravar(&self.attr_dir));
                 let mut views = self.views.lock().unwrap();
-                drop(voo);
-                views.checkpoint_view(i)?;
+                views.acabar_checkpoint(i, gravada.is_ok().then_some(ate));
+                gravada?;
             }
             self.views.lock().unwrap().finish_checkpoint()?;
         }
@@ -2866,6 +2891,10 @@ impl Engine {
         let ks = self.keystore.as_ref().ok_or_else(|| {
             HeraclitusError::Config("encryption at rest is disabled; nothing to shred".into())
         })?;
+        // Uma gravação começada antes do apagamento não pode acabar depois dele:
+        // punha em disco o que se apagou.
+        let _vez_das_views = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
+        let _vez_do_indice = self.gravador.vez();
         let indexing = self.index_gate.write().unwrap();
         // Auditoria recursiva 2026-10-03, iteração 2: um titular shredded
         // ANTES de a marca `.shredded` existir não a tem. Se entretanto voltou
@@ -2955,6 +2984,7 @@ impl Engine {
             cur = last.saturating_add(1);
         }
         rebuilt.save(&self.attr_dir)?;
+        rebuilt.selar_por_fora();
         *self.attr.write().unwrap() = rebuilt;
         // Este é o único caminho que reconstrói AMBOS os lados do estado
         // derivado a partir do LSN 0 (views logo acima, índice de atributos
@@ -3639,6 +3669,7 @@ impl Engine {
         // que entrasse entre largar a barreira e essa leitura voltava a cair
         // na janela. Mesma ordem de locks que o `shred_effect`
         // (index_gate → views).
+        let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
         let _indexacao = self.index_gate.write().unwrap();
         self.views.lock().unwrap().rebuild(&self.log, view)?;
         Ok(())

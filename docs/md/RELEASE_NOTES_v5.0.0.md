@@ -1,7 +1,8 @@
 # HeraclitusDB v5.0.0
 
-Data: 2027-01-01. Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md). A base da versão 3 e a da 4
-abrem sem conversão. Quem vem da 3 deve ler antes o [guia de migração](MIGRACAO_v4.md).
+Data: 2027-01-01. Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md) e na
+[4.1.1](RELEASE_NOTES_v4.1.1.md). A base da versão 3 e a da 4 abrem sem conversão. Quem vem da 3 deve ler
+antes o [guia de migração](MIGRACAO_v4.md).
 
 **Plataforma:** Linux de 64 bits.
 
@@ -50,13 +51,10 @@ O simulador achou 24 defeitos raros. A maior parte já saiu corrigida na 4.0.0, 
 nesta versão: em cluster, um registro grande podia não chegar a um nó por uma rede lenta, porque o envio era
 cortado a meio e recomeçava sem fim.
 
-Nos índices em disco da 4.1.0, que só existem em bases com muitos atributos diferentes:
+Nos índices em disco, que vieram na 4.1.0 e só existem em bases com muitos atributos diferentes:
 
-- Uma queda logo depois de um arquivo do índice ser fechado podia deixar registros fora das buscas por
-  atributo, e uma chave de idempotência repetida ser aceita. O arranque agora refaz o que o último checkpoint
-  não cobre.
-- Um arquivo do índice que falta ou que já não se lê deixa de contar como "não há". O servidor recusa a
-  resposta e refaz o índice no arranque seguinte.
+- Um arquivo do índice que já não se lê deixa de contar como "não há". O servidor recusa a resposta e refaz o
+  índice no arranque seguinte.
 - O prazo de guarda retira os valores também desses arquivos.
 
 ## O que muda ao atualizar
