@@ -161,7 +161,36 @@ impl Engine {
         outros: &[AccessCredential],
     ) -> Result<Lsn, HeraclitusError> {
         let _vez = self.registo_vez.lock().unwrap_or_else(|e| e.into_inner());
-        let mut todos = self.registo()?.utilizadores;
+        self.gravar_utilizador(quem, u, self.registo()?, outros)
+    }
+
+    /// Como [`Self::definir_utilizador`], mas o nome tem de estar livre.
+    pub fn criar_utilizador(
+        &self,
+        quem: &str,
+        u: &UtilizadorRegistado,
+        outros: &[AccessCredential],
+    ) -> Result<Lsn, HeraclitusError> {
+        let _vez = self.registo_vez.lock().unwrap_or_else(|e| e.into_inner());
+        let registo = self.registo()?;
+        let nome = &u.credential.principal;
+        if registo.utilizadores.contains_key(nome) {
+            return Err(HeraclitusError::Config(format!(
+                "o usuário '{nome}' já existe"
+            )));
+        }
+        self.gravar_utilizador(quem, u, registo, outros)
+    }
+
+    /// Com a vez do registo na mão de quem chama.
+    fn gravar_utilizador(
+        &self,
+        quem: &str,
+        u: &UtilizadorRegistado,
+        registo: Registo,
+        outros: &[AccessCredential],
+    ) -> Result<Lsn, HeraclitusError> {
+        let mut todos = registo.utilizadores;
         todos.insert(u.credential.principal.clone(), u.clone());
         let mut credenciais = outros.to_vec();
         credenciais.extend(
@@ -182,14 +211,31 @@ impl Engine {
         mudar: impl FnOnce(&mut UtilizadorRegistado),
         outros: &[AccessCredential],
     ) -> Result<Lsn, HeraclitusError> {
-        let mut u = self.registo()?.utilizadores.remove(nome).ok_or_else(|| {
+        self.mudar_utilizador_se(quem, nome, |_, _| Ok(()), mudar, outros)
+    }
+
+    /// Como [`Self::mudar_utilizador`], se `pode` o aceitar. O que `pode` vê é o que
+    /// está em vigor na altura em que a mudança se grava: lido antes de esperar pela
+    /// vez, desfazia-se a mudança de quem passou à frente.
+    pub fn mudar_utilizador_se(
+        &self,
+        quem: &str,
+        nome: &str,
+        pode: impl FnOnce(&Registo, &UtilizadorRegistado) -> Result<(), HeraclitusError>,
+        mudar: impl FnOnce(&mut UtilizadorRegistado),
+        outros: &[AccessCredential],
+    ) -> Result<Lsn, HeraclitusError> {
+        let _vez = self.registo_vez.lock().unwrap_or_else(|e| e.into_inner());
+        let registo = self.registo()?;
+        let mut u = registo.utilizadores.get(nome).cloned().ok_or_else(|| {
             HeraclitusError::Config(format!(
                 "o usuário '{nome}' não está no registro; os da configuração mudam-se no \
                  arquivo de credenciais"
             ))
         })?;
+        pode(&registo, &u)?;
         mudar(&mut u);
-        self.definir_utilizador(quem, &u, outros)
+        self.gravar_utilizador(quem, &u, registo, outros)
     }
 }
 
@@ -256,5 +302,46 @@ mod tests {
         assert!(r.bancos["saude"].suspended);
         assert_eq!(r.utilizadores.len(), 1);
         assert!(r.credenciais().is_empty());
+    }
+
+    /// Um bloqueio pedido enquanto outro pedido muda o mesmo utilizador não se perde.
+    #[test]
+    fn duas_mudancas_ao_mesmo_tempo_valem_as_duas() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let e = Engine::open(&cfg).unwrap();
+        e.definir_utilizador("jose", &credencial("ana", 1), &[])
+            .unwrap();
+        let (leu, ja_leu) = channel();
+        let (bloqueou, ja_bloqueou) = channel::<()>();
+        let base = &e;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                base.mudar_utilizador(
+                    "rui",
+                    "ana",
+                    |u| {
+                        leu.send(()).unwrap();
+                        // Dá tempo ao bloqueio; se ele ficar à espera da vez, segue.
+                        let _ = ja_bloqueou.recv_timeout(Duration::from_millis(300));
+                        u.credential.token_blake3 = "02".repeat(32);
+                    },
+                    &[],
+                )
+                .unwrap();
+            });
+            ja_leu.recv().unwrap();
+            e.mudar_utilizador("jose", "ana", |u| u.blocked = true, &[])
+                .unwrap();
+            let _ = bloqueou.send(());
+        });
+        let ana = e.registo().unwrap().utilizadores["ana"].clone();
+        assert!(ana.blocked, "o bloqueio perdeu-se");
+        assert_eq!(ana.credential.token_blake3, "02".repeat(32));
     }
 }

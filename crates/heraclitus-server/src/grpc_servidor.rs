@@ -2,7 +2,7 @@
 
 use crate::auth::Principal;
 use crate::bancos::Bancos;
-use crate::engine::registo::UtilizadorRegistado;
+use crate::engine::registo::{Registo, UtilizadorRegistado};
 use crate::engine::retencao::Regra;
 use crate::Engine;
 use heraclitus_core::config::{BANCO_PRINCIPAL, TODOS_OS_BANCOS};
@@ -247,19 +247,13 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
             return Err(proibido());
         }
         let nome = u.credential.principal.clone();
-        if p.registo()?.utilizadores.contains_key(&nome) {
-            return Err(HeraclitusError::Config(format!(
-                "o usuário '{nome}' já existe"
-            )));
-        }
-        let lsn = p.definir_utilizador(&quem.name, &u, &da_configuracao)?;
+        let lsn = p.criar_utilizador(&quem.name, &u, &da_configuracao)?;
         aplicar(bancos)?;
         // O token só se vê aqui: o registo guarda o hash.
         return Ok(json!({ "principal": nome, "token": token, "lsn": lsn }));
     }
     let nome = arg.trim();
-    let registo = p.registo()?;
-    if let Some(u) = registo.utilizadores.get(nome) {
+    let pode = |registo: &Registo, u: &UtilizadorRegistado| {
         if !pode_gerir(quem, &u.credential) {
             return Err(proibido());
         }
@@ -275,7 +269,8 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
                 "'{nome}' é a última credencial que administra o servidor"
             )));
         }
-    }
+        Ok(())
+    };
     let mut token = None;
     let hash = match op {
         "user-token" => {
@@ -285,9 +280,10 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
         }
         _ => None,
     };
-    let lsn = p.mudar_utilizador(
+    let lsn = p.mudar_utilizador_se(
         &quem.name,
         nome,
+        pode,
         |u| match op {
             "user-block" => u.blocked = true,
             "user-unblock" => u.blocked = false,
