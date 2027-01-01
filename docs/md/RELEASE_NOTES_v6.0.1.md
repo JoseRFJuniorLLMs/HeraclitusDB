@@ -8,14 +8,14 @@ anterior. A base abre sem conversão e a API não muda. Uma coisa muda de fábri
 
 - **Memória de uma base cifrada.** O instalador liga a cifra em repouso, e com ela o índice das consultas por
   atributo ficava todo na memória, que crescia com a base. Agora ele vai para o disco, cifrado, como já ia numa
-  base sem cifra. Com 2 milhões de registros do PostgreSQL, a memória máxima caiu de 1,6 para 1,1 GB, e a
-  partir daí tem teto.
+  base sem cifra, e só a parte mais recente fica na memória. Com 2 milhões de registros do PostgreSQL, a
+  memória máxima caiu de 1,6 para 1,1 GB.
 - **Gravações paradas enquanto se apaga um titular.** Apagar uma pessoa relê a base inteira e refaz os índices, e
   até aqui ninguém gravava durante esse tempo. Com 1 milhão de registros, a maior espera de uma gravação caiu
   de 47,9 para 0,08 segundo. Quem pede o apagamento ainda espera por ele: 36 segundos na mesma base.
 - **Uma credencial gravava sem teto.** Os limites por cliente existiam, mas vinham desligados.
-- **Consultas SQL caras**, na edição completa. Cada uma tem um limite de tempo, que interrompe mesmo o trabalho.
-  São 30 segundos, e `HERACLITUS_SQL_TIMEOUT_SECS` muda isso.
+- **Consultas SQL caras**, na edição completa. Já eram interrompidas aos 30 segundos; agora
+  `HERACLITUS_SQL_TIMEOUT_SECS` deixa apertar esse limite, e um teste confere que o trabalho para mesmo.
 - **`heraclitus verify` e uma pasta mexida.** Se alguém trocar ou apagar o arquivo que diz qual é o catálogo
   atual, nenhum registro se perde e a conferência lê tudo, mas saía com 0. Agora avisa e sai com 3, também
   quando foi em outro banco da mesma pasta. O código 1 continua a ser para o que não confere.
@@ -53,6 +53,7 @@ a guardá-lo todo na memória.
 
 ## O que não foi testado
 
+- Uma base cifrada com mais de 2 milhões de registros do PostgreSQL. Sem cifra, a medida vai até 10 milhões.
 - Queda de energia de verdade. As quedas dos testes encerram os programas à força e copiam o disco no meio de
   uma gravação.
 - Na edição completa, a busca, os vetores e o grafo temporal ocupam o dobro da memória enquanto se refazem
