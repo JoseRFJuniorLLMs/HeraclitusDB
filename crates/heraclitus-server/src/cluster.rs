@@ -17,7 +17,7 @@ use crate::engine::{Engine, ReplRouter};
 use heraclitus_core::condicao::Condicao;
 use heraclitus_core::{Episode, HeraclitusError, Lsn, RaftTransport, ReplicationConfig};
 use heraclitus_raft::consensus::{
-    self, episode_bytes, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
+    self, ApplyGate, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
 };
 use heraclitus_raft::durable::FileRaftLog;
 use heraclitus_raft::grpc::{spawn_node_grpc_on_tls, GrpcTlsConfig};
@@ -45,19 +45,43 @@ pub struct ReplicationHandle {
     submit: tokio::sync::mpsc::Sender<Submit>,
     raft: HeraclitusRaft,
     node_id: NodeId,
+    /// Para resolver o LSN original quando o dedupe recusa um retry.
+    engine: Weak<Engine>,
 }
 
 impl ReplRouter for ReplicationHandle {
     fn append(&self, episode: Episode) -> Result<Lsn, HeraclitusError> {
-        self.submeter(episode_bytes(&episode))?
-            .ok_or_else(|| HeraclitusError::StorageEngine("consenso: entrada recusada".into()))
+        // Auditoria recursiva 2027-01-01 (#8): escrita ambígua. O submit
+        // expira aos 30s sem saber se comitou; repetir o mesmo episódio
+        // gravava-o outra vez no log imutável. Vai como lote com condição
+        // de dedupe por id, decidida no apply em todos os nós: a
+        // repetição é recusada e devolve-se o LSN original. (Retry com
+        // episódio novo continua a precisar da chave de idempotência do
+        // cliente — sem ela, dois pedidos são dois eventos.)
+        let id = episode.id;
+        let condicoes = vec![crate::engine::episodio_por_gravar(&id)];
+        match self.submeter(consensus::lote_bytes(&[episode], &condicoes)?)? {
+            Some(lsn) => Ok(lsn),
+            None => self
+                .engine
+                .upgrade()
+                .and_then(|e| e.lsn_do_episodio(&id))
+                .ok_or_else(|| HeraclitusError::StorageEngine("consenso: entrada recusada".into())),
+        }
     }
 
     fn append_lote(
         &self,
         episodios: Vec<Episode>,
-        condicoes: Vec<Condicao>,
+        mut condicoes: Vec<Condicao>,
     ) -> Result<Option<Lsn>, HeraclitusError> {
+        // O mesmo dedupe por id, episódio a episódio: repetir o lote
+        // tal e qual (timeout ambíguo) recusa em vez de duplicar.
+        condicoes.extend(
+            episodios
+                .iter()
+                .map(|e| crate::engine::episodio_por_gravar(&e.id)),
+        );
         self.submeter(consensus::lote_bytes(&episodios, &condicoes)?)
     }
 
@@ -102,7 +126,9 @@ impl ReplicationHandle {
         rx.recv_timeout(std::time::Duration::from_secs(SUBMIT_TIMEOUT_SECS))
             .map_err(|erro| match erro {
                 std::sync::mpsc::RecvTimeoutError::Timeout => HeraclitusError::StorageEngine(
-                    format!("replicação sem resposta em {SUBMIT_TIMEOUT_SECS}s"),
+                    format!(
+                        "replicação sem resposta em {SUBMIT_TIMEOUT_SECS}s; a escrita pode                          ter comitado — repetir o mesmo episódio ou a mesma chave de                          idempotência é seguro e não duplica"
+                    ),
                 ),
                 std::sync::mpsc::RecvTimeoutError::Disconnected => {
                     HeraclitusError::StorageEngine("replicação sem resposta".into())
@@ -179,10 +205,25 @@ pub async fn spawn(
         None => Err(HeraclitusError::StorageEngine("servidor a encerrar".into())),
     });
 
+    // Barreira de indexação à volta de (condições + append no log + hook):
+    // a mesma janela que o append local segura com `begin_indexing`. Sem
+    // ela, um rebuild/shred/checkpoint entre o episódio entrar no log e
+    // ser indexado aplicava-o duas vezes ou perdia-o do attr (auditoria
+    // recursiva 2027-01-01, #8).
+    let weak: Weak<Engine> = Arc::downgrade(engine);
+    let gate: ApplyGate = Arc::new(move |trabalho| match weak.upgrade() {
+        Some(e) => {
+            let _voo = e.begin_indexing();
+            trabalho();
+        }
+        None => trabalho(),
+    });
+
     let sm = EpisodeStateMachine::open_durable(log.clone(), &sm_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft sm durável: {e}")))?
         .with_apply_hook(hook)
-        .with_condition_hook(condicao);
+        .with_condition_hook(condicao)
+        .with_apply_gate(gate);
     let store = FileRaftLog::open(&raft_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?
         .seguindo(&sm);
@@ -304,6 +345,7 @@ pub async fn spawn(
         submit: tx,
         raft: node.raft.clone(),
         node_id: cfg.node_id,
+        engine: Arc::downgrade(engine),
     });
     Ok((
         handle,
@@ -1141,5 +1183,41 @@ mod tests {
         for t in tasks {
             t.abort();
         }
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): escrita ambígua — o submit
+    /// expira aos 30s sem saber se comitou, o cliente repete o MESMO
+    /// episódio e ele entrava duas vezes no log imutável. Com dedupe por
+    /// id no apply, a repetição devolve o LSN original.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repetir_o_mesmo_episodio_no_cluster_nao_duplica() {
+        let addr = free_addr();
+        let peers: BTreeMap<u64, String> = [(0, addr.clone())].into();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().to_path_buf(),
+            fsync: FsyncPolicy::Always,
+            replication: Some(ReplicationConfig {
+                node_id: 0,
+                raft_addr: addr,
+                peers,
+                bootstrap: true,
+                raft_dir: dir.path().join("raft"),
+                sm_dir: dir.path().join("raft-sm"),
+                transport: RaftTransport::Tcp,
+                ..Default::default()
+            }),
+            ..crate::modulos::configuracao_com_tudo()
+        };
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let (handle, tasks) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+            .await
+            .unwrap();
+        engine.set_replication(handle);
+        let ep = obs("alice", "ambiguo");
+        let primeiro = write_via_cluster(std::slice::from_ref(&engine), ep.clone()).await;
+        let repetido = write_via_cluster(std::slice::from_ref(&engine), ep).await;
+        assert_eq!(repetido, primeiro, "retry do mesmo episódio deu outro LSN");
+        assert_eq!(engine.log.head(), 1, "episódio duplicado no log");
+        tasks.abort();
     }
 }

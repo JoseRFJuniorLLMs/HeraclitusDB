@@ -240,6 +240,40 @@ fn ler_u64(cabeca: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(cabeca[offset..offset + 8].try_into().unwrap())
 }
 
+/// Varint em streaming sobre um leitor, com orçamento de bytes (`resto`):
+/// descodificar uma página de postings não pode carregar o bloco inteiro.
+fn varint_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *resto == 0 {
+            return None;
+        }
+        let mut b = [0u8; 1];
+        r.read_exact(&mut b).ok()?;
+        *resto -= 1;
+        v |= ((b[0] & 0x7f) as u64) << shift;
+        if b[0] & 0x80 == 0 {
+            return Some(v);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
+    let len = varint_stream(r, resto)? as usize;
+    if len as u64 > *resto || len > (1 << 20) {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).ok()?;
+    *resto -= len as u64;
+    String::from_utf8(buf).ok()
+}
+
 impl Segmento {
     /// Sela o snapshot residente num ficheiro novo em `dir` e devolve o
     /// segmento pronto a consultar. Escrita tmp+rename+sync: um crash a meio
@@ -586,6 +620,94 @@ impl Segmento {
                     if cur.saltar_postings().is_none() {
                         break;
                     }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    /// Uma página dos postings de `(campo, valor)`: os próximos `limit`
+    /// LSNs ordenados em `(depois_de, bound)`, descodificados em streaming
+    /// e parando no limite (auditoria 2027-01-01 #3 — o `lookup` completo
+    /// lia o bloco esparso inteiro e descodificava todos os postings, sob
+    /// o read-lock do índice, mesmo para um `LIMIT 5`). Saltar o prefixo
+    /// `<= depois_de` continua a custar a leitura dos delta-varints, mas
+    /// sem alocar nem guardar nada.
+    pub(crate) fn lookup_pagina(
+        &self,
+        campo: &str,
+        valor: &str,
+        depois_de: Option<Lsn>,
+        bound: Lsn,
+        limit: usize,
+    ) -> Vec<Lsn> {
+        if limit == 0 || !self.bloom.pode_conter(campo, valor) {
+            return Vec::new();
+        }
+        let idx = self
+            .esparso_exact
+            .partition_point(|(c, v, _)| (c.as_str(), v.as_str()) <= (campo, valor));
+        if idx == 0 {
+            return Vec::new();
+        }
+        let inicio = self.esparso_exact[idx - 1].2;
+        let Ok(file) = std::fs::File::open(&self.path) else {
+            return Vec::new();
+        };
+        let mut leitor = std::io::BufReader::with_capacity(64 << 10, file);
+        if leitor
+            .seek(SeekFrom::Start(self.exact_off + inicio))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let mut resto = self.exact_len - inicio;
+        while resto > 0 {
+            let Some(c) = texto_stream(&mut leitor, &mut resto) else {
+                break;
+            };
+            let Some(v) = texto_stream(&mut leitor, &mut resto) else {
+                break;
+            };
+            match (c.as_str(), v.as_str()).cmp(&(campo, valor)) {
+                std::cmp::Ordering::Greater => return Vec::new(),
+                std::cmp::Ordering::Less => {
+                    let Some(n) = varint_stream(&mut leitor, &mut resto) else {
+                        break;
+                    };
+                    let mut ok = true;
+                    for _ in 0..n {
+                        if varint_stream(&mut leitor, &mut resto).is_none() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    let Some(n) = varint_stream(&mut leitor, &mut resto) else {
+                        return Vec::new();
+                    };
+                    let mut out = Vec::with_capacity(limit.min(1024));
+                    let mut anterior = 0u64;
+                    for _ in 0..n {
+                        let Some(delta) = varint_stream(&mut leitor, &mut resto) else {
+                            break;
+                        };
+                        anterior = anterior.wrapping_add(delta);
+                        if anterior >= bound {
+                            break;
+                        }
+                        if depois_de.is_none_or(|d| anterior > d) {
+                            out.push(anterior);
+                            if out.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    return out;
                 }
             }
         }

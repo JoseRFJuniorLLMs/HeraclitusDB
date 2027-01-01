@@ -13,6 +13,10 @@ use heraclitus_core::{data, Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_index_graph::decision::DecisionPolicy;
 use serde_json::{json, Value as Json};
 
+/// LSNs por página ao paginar um posting de atributo com tecto
+/// (auditoria 2027-01-01 #3).
+const PAGINA_POSTING: usize = 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
     ScanFilter {
@@ -1768,7 +1772,29 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             enum Fonte {
                 Lsns(Vec<Lsn>),
                 Linhas(Vec<(Lsn, Episode)>),
+                /// Posting paginado (auditoria 2027-01-01 #3): com tecto, o
+                /// planner pede páginas ao índice em vez de materializar o
+                /// posting inteiro para devolver `LIMIT 5`.
+                AttrPagina {
+                    field: String,
+                    value: String,
+                    primeira: Vec<Lsn>,
+                },
             }
+            // LIMIT empurrado para a hidratação: sem ORDER BY — ou com
+            // `ORDER BY n.lsn`, que é a ordem natural dos LSNs — pára-se ao
+            // encher o LIMIT. Com outro ORDER BY é preciso o conjunto inteiro,
+            // capado como sempre. O pós-filtro `aceita` corre ANTES de contar,
+            // por isso o corte é sempre sobre linhas que passam. Calculado
+            // antes da fonte: é o tecto que decide se o posting pagina.
+            let (tecto, inverter) = match (order_by, limit) {
+                (None, Some(k)) => (Some(*k as usize), false),
+                (Some((OrderKey::Field(f), asc)), Some(k)) if f == "lsn" => {
+                    (Some(*k as usize), !*asc)
+                }
+                _ => (None, false),
+            };
+            let (lo_janela, hi_janela) = lsn_window(conditions, bound);
             // A PREFERÊNCIA está em `caminho_de_acesso` — a mesma função que o
             // EXPLAIN lê, para os dois não voltarem a divergir (auditoria
             // 2026-09-05). A cascata DINÂMICA fica aqui e não muda: um caminho
@@ -1776,7 +1802,27 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             // seguir) e daí para a janela.
             let fonte: Option<Fonte> = match caminho_de_acesso(conditions, label.as_deref()) {
                 CaminhoAcesso::AttrEq(field, value) => {
-                    be.attr_lookup_lsns(&field, &value, bound)?.map(Fonte::Lsns)
+                    if tecto.is_some() && !inverter {
+                        // A janela `n.lsn >= lo` entra como `depois_de`: nem
+                        // o prefixo fora da janela é descodificado. `None`
+                        // recua como sempre (rótulo, depois janela).
+                        match be.attr_lookup_lsns_pagina(
+                            &field,
+                            &value,
+                            bound,
+                            lo_janela.checked_sub(1),
+                            PAGINA_POSTING,
+                        )? {
+                            Some(primeira) => Some(Fonte::AttrPagina {
+                                field,
+                                value,
+                                primeira,
+                            }),
+                            None => None,
+                        }
+                    } else {
+                        be.attr_lookup_lsns(&field, &value, bound)?.map(Fonte::Lsns)
+                    }
                 }
                 // ÍNDICE ORDENADO (C1.6): WHERE n.<campo> >/< número resolve
                 // pelo range do índice de atributos em vez do scan.
@@ -1829,18 +1875,6 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     && valid_at.is_none_or(|t| valid_at_matches(e, t))
                     && matches(conditions, l, e)
             };
-            // LIMIT empurrado para a hidratação: sem ORDER BY — ou com
-            // `ORDER BY n.lsn`, que é a ordem natural dos LSNs — pára-se ao
-            // encher o LIMIT. Com outro ORDER BY é preciso o conjunto inteiro,
-            // capado como sempre. O pós-filtro `aceita` corre ANTES de contar,
-            // por isso o corte é sempre sobre linhas que passam.
-            let (tecto, inverter) = match (order_by, limit) {
-                (None, Some(k)) => (Some(*k as usize), false),
-                (Some((OrderKey::Field(f), asc)), Some(k)) if f == "lsn" => {
-                    (Some(*k as usize), !*asc)
-                }
-                _ => (None, false),
-            };
             // TOP-K (auditoria GPT-SOL §5 / 2026-09-08, conferida em
             // 2026-10-02): com `ORDER BY <campo> LIMIT k` (campo que não seja
             // o LSN) materializavam-se até QUERY_SCAN_CAP = 250 000 episódios
@@ -1862,8 +1896,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     // `n.lsn` no WHERE limita a lista antes de se ler o log: sem
                     // isto, `WHERE n.lsn >= 5000 LIMIT 300` lia os 5000 primeiros
                     // só para os deitar fora no pós-filtro.
-                    let (lo, hi) = lsn_window(conditions, bound);
-                    lsns.retain(|l| (lo..hi).contains(l));
+                    lsns.retain(|l| (lo_janela..hi_janela).contains(l));
                     if inverter {
                         lsns.reverse();
                     }
@@ -1878,6 +1911,54 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                         }
                     }
                 }
+                Some(Fonte::AttrPagina {
+                    field,
+                    value,
+                    primeira,
+                }) => {
+                    // Página a página, pós-filtrando cada uma, até encher o
+                    // tecto ou esgotar o posting (página curta/vazia). O
+                    // posting inteiro nunca existe em memória.
+                    let mut pagina = primeira;
+                    'paginas: loop {
+                        let curta = pagina.len() < PAGINA_POSTING;
+                        let ultimo = pagina.last().copied();
+                        for l in pagina {
+                            if l >= hi_janela {
+                                break 'paginas;
+                            }
+                            if tecto.is_some_and(|k| acc.len() >= k) {
+                                break 'paginas;
+                            }
+                            if let Some((l, e)) = be.read_lsn(l)? {
+                                if aceita(l, &e) {
+                                    acc.push(l, e)?;
+                                }
+                            }
+                        }
+                        if curta || tecto.is_some_and(|k| acc.len() >= k) {
+                            break;
+                        }
+                        let Some(depois_de) = ultimo else { break };
+                        pagina = be
+                            .attr_lookup_lsns_pagina(
+                                &field,
+                                &value,
+                                bound,
+                                Some(depois_de),
+                                PAGINA_POSTING,
+                            )?
+                            .ok_or_else(|| {
+                                HeraclitusError::Query(
+                                    "o índice de atributos deixou de responder a meio da paginação do posting"
+                                        .into(),
+                                )
+                            })?;
+                        if pagina.is_empty() {
+                            break;
+                        }
+                    }
+                }
                 Some(Fonte::Linhas(linhas)) => {
                     for (l, e) in crate::backend::complete_query_rows(
                         linhas.into_iter().filter(|(l, e)| aceita(*l, e)).collect(),
@@ -1888,7 +1969,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                 None => {
                     // Page by LSN ranges, not by returned row count (shredded
                     // records leave holes). Every range has at most 4096 LSNs.
-                    let (mut lo, mut hi) = lsn_window(conditions, bound);
+                    let (mut lo, mut hi) = (lo_janela, hi_janela);
                     // `ORDER BY DIST_*(...) ASC LIMIT k`: o mesmo top-k a partir
                     // dos vetores residentes, quando o backend os tem (ver
                     // `topk_por_vetores_residentes`). Se responder, não há
@@ -2324,6 +2405,18 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             }
         }
         Plan::Append { label, props } => {
+            // Auditoria recursiva 2027-01-01 (extra): `CREATE (n:Action
+            // {action_id: ...})` forjava uma ação do DECIDE e envenenava o
+            // conjunto de idempotência dele para sempre (log imutável).
+            // Ações nascem só do DECIDE, pelo `append` interno do backend.
+            if label
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("action"))
+            {
+                return Err(HeraclitusError::Query(
+                    "CREATE :Action é reservado ao DECIDE; ações não se criam à mão".into(),
+                ));
+            }
             let lsn = be.append(label.as_deref(), props)?;
             Ok(json!({ "lsn": lsn }))
         }
@@ -2514,6 +2607,9 @@ mod testes_rotulo_indice {
     /// Um posting com 1 000 LSNs e `LIMIT 5` custa 5 leituras — não 1 000.
     struct Contador {
         leituras: std::cell::Cell<usize>,
+        /// LSNs materializados pelo lookup COMPLETO do posting (auditoria
+        /// 2027-01-01 #3: um LIMIT pequeno não pode pagar o posting inteiro).
+        materializados: std::cell::Cell<usize>,
         total: u64,
         index: bool,
     }
@@ -2544,10 +2640,28 @@ mod testes_rotulo_indice {
             value: &str,
             _as_of: Option<Lsn>,
         ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
-            Ok(
-                (self.index && field == "cor" && value == "azul")
-                    .then(|| (0..self.total).collect()),
-            )
+            let out = (self.index && field == "cor" && value == "azul")
+                .then(|| (0..self.total).collect::<Vec<Lsn>>());
+            if let Some(lsns) = &out {
+                self.materializados
+                    .set(self.materializados.get() + lsns.len());
+            }
+            Ok(out)
+        }
+        fn attr_lookup_lsns_pagina(
+            &self,
+            field: &str,
+            value: &str,
+            as_of: Option<Lsn>,
+            depois_de: Option<Lsn>,
+            limit: usize,
+        ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+            if !(self.index && field == "cor" && value == "azul") {
+                return Ok(None);
+            }
+            let bound = as_of.unwrap_or(self.total).min(self.total);
+            let inicio = depois_de.map_or(0, |d| d + 1);
+            Ok(Some((inicio..bound).take(limit).collect()))
         }
         fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
             self.leituras.set(self.leituras.get() + 1);
@@ -2666,6 +2780,7 @@ mod testes_rotulo_indice {
     fn limit_e_empurrado_para_a_hidratacao_do_indice() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: 1000,
             index: true,
         };
@@ -2710,11 +2825,55 @@ mod testes_rotulo_indice {
         assert_eq!(be.leituras.get(), 1000);
     }
 
+    /// Auditoria 2027-01-01 #3: com tecto (LIMIT sem ORDER BY, ou ORDER BY
+    /// lsn ASC) o planner tem de paginar o posting — nunca materializar os
+    /// 100 000 LSNs para devolver 5 linhas.
+    #[test]
+    fn limit_pequeno_pagina_o_posting_sem_o_materializar() {
+        let be = Contador {
+            leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
+            total: 100_000,
+            index: true,
+        };
+        let lsns = |q: &str| -> Vec<u64> {
+            crate::execute(q, &be)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["lsn"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            lsns("MATCH (n) WHERE n.cor = \"azul\" RETURN n LIMIT 5"),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(be.leituras.get(), 5);
+        assert_eq!(
+            be.materializados.get(),
+            0,
+            "LIMIT 5 materializou o posting inteiro em vez de paginar"
+        );
+        // ORDER BY lsn ASC é a ordem natural: também pagina, e a janela
+        // `n.lsn >=` entra como `depois_de`, sem varrer o prefixo.
+        be.leituras.set(0);
+        assert_eq!(
+            lsns(
+                "MATCH (n) WHERE n.cor = \"azul\" AND n.lsn >= 5000 RETURN n ORDER BY n.lsn ASC LIMIT 2"
+            ),
+            vec![5000, 5001]
+        );
+        assert_eq!(be.leituras.get(), 2);
+        assert_eq!(be.materializados.get(), 0);
+    }
+
     #[test]
     fn audit_selective_limit_after_old_candidate_cap() {
         for index in [false, true] {
             let be = Contador {
                 leituras: std::cell::Cell::new(0),
+                materializados: std::cell::Cell::new(0),
                 total: QUERY_SCAN_CAP as u64 + 2,
                 index,
             };
@@ -2734,6 +2893,7 @@ mod testes_rotulo_indice {
     fn audit_descending_scan_reads_the_global_tail() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: QUERY_SCAN_CAP as u64 + 2,
             index: false,
         };
@@ -2746,6 +2906,7 @@ mod testes_rotulo_indice {
     fn audit_fractional_and_negative_lsn_bounds_are_conservative() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: 3,
             index: false,
         };

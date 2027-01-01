@@ -68,7 +68,14 @@ pub struct DiffValor {
     pub silencioso: bool,
 }
 
-const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
+/// Com limite (auditoria 2027-01-01): prefixo de comprimento forjado num
+/// checkpoint adulterado não pode pedir alocação gigante/abortar. O teto é
+/// generoso porque checkpoint legítimo pode ter centenas de MB.
+const BINCODE_CFG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Varint,
+    bincode::config::Limit<{ 4 * 1024 * 1024 * 1024 }>,
+> = bincode::config::standard().with_limit::<{ 4 * 1024 * 1024 * 1024 }>();
 const SNAPSHOT_FILE: &str = "attr_index.bin";
 /// Separador entre campo e valor na chave do índice (US, nunca aparece em dados).
 const SEP: char = '\u{1f}';
@@ -1201,6 +1208,51 @@ impl AttrIndex {
         out.sort_unstable();
         out.dedup();
         std::borrow::Cow::Owned(out)
+    }
+
+    /// Uma página dos postings de `field == value`: os próximos `limit`
+    /// LSNs ordenados, sem duplicados, em `(depois_de, bound)`
+    /// (`depois_de = None` = desde o início). Auditoria 2027-01-01 #3: o
+    /// `lookup` completo materializava o posting inteiro — com I/O de
+    /// segmento — sob o read-lock de quem consulta, mesmo para `LIMIT 5`.
+    /// Aqui cada fonte (ativo + cada segmento selado) contribui no máximo
+    /// `limit` LSNs descodificados em streaming, e o merge corta em
+    /// `limit`: uma página curta significa posting esgotado no intervalo.
+    pub fn lookup_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        depois_de: Option<Lsn>,
+        bound: Lsn,
+        limit: usize,
+    ) -> Vec<Lsn> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let ativo: &[Lsn] = self
+            .inner
+            .dictionary
+            .key(field, value)
+            .and_then(|key| self.inner.exact.get(&key))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let inicio = match depois_de {
+            Some(d) => ativo.partition_point(|l| *l <= d),
+            None => 0,
+        };
+        let mut out: Vec<Lsn> = ativo[inicio..]
+            .iter()
+            .copied()
+            .take_while(|l| *l < bound)
+            .take(limit)
+            .collect();
+        for segmento in &self.segmentos {
+            out.extend(segmento.lookup_pagina(field, value, depois_de, bound, limit));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out.truncate(limit);
+        out
     }
 
     /// Todos os LSNs cujo `agent_id`, aparado, é `agente`: o `_agent` dos
@@ -2856,5 +2908,54 @@ mod medicao_attr {
         );
         assert_eq!(reaberto.watermark(), 19_999);
         assert!(reaberto.has_applied());
+    }
+
+    /// Auditoria 2027-01-01 #3: `lookup_pagina` sobre um posting grande
+    /// selado em disco devolve páginas exactas (concatenadas = `lookup`
+    /// completo no intervalo), sem materializar o resto.
+    #[test]
+    fn lookup_pagina_sobre_posting_grande_selado() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = AttrIndex::open(dir.path());
+        idx.teto = 8 << 10;
+        for lsn in 0..30_000u64 {
+            let mut ep = Episode::new("etl", EventKind::Observation, vec![]);
+            ep.attrs.insert("orgao".into(), "mesmo".into());
+            ep.attrs
+                .insert("descricao".into(), format!("registro numero {lsn}"));
+            idx.apply(lsn, &ep);
+        }
+        assert!(!idx.segmentos.is_empty(), "devia ter selado segmentos");
+        let completo: Vec<Lsn> = idx.lookup("orgao", "mesmo").into_owned();
+        assert_eq!(completo.len(), 30_000);
+        // Primeira página pequena: só os 5 primeiros.
+        assert_eq!(
+            idx.lookup_pagina("orgao", "mesmo", None, u64::MAX, 5),
+            vec![0, 1, 2, 3, 4]
+        );
+        // Paginar até ao fim reconstrói o posting exacto.
+        let mut tudo = Vec::new();
+        let mut depois_de = None;
+        loop {
+            let pagina = idx.lookup_pagina("orgao", "mesmo", depois_de, u64::MAX, 1024);
+            if pagina.is_empty() {
+                break;
+            }
+            depois_de = pagina.last().copied();
+            tudo.extend(pagina);
+        }
+        assert_eq!(tudo, completo);
+        // Bound exclusivo e depois_de a meio.
+        assert_eq!(
+            idx.lookup_pagina("orgao", "mesmo", Some(9), 15, 100),
+            vec![10, 11, 12, 13, 14]
+        );
+        assert!(idx.lookup_pagina("orgao", "mesmo", None, 0, 5).is_empty());
+        assert!(idx
+            .lookup_pagina("orgao", "mesmo", None, u64::MAX, 0)
+            .is_empty());
+        assert!(idx
+            .lookup_pagina("orgao", "outro", None, u64::MAX, 5)
+            .is_empty());
     }
 }
