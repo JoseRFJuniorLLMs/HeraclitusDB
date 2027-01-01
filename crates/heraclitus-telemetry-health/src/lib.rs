@@ -464,14 +464,71 @@ impl ReducedSensor {
         self.evaluation_micros = self.evaluation_micros.max(envelope.emitted_at_micros);
         match &envelope.event {
             TelemetryHealthEvent::ExpectationConfigured(value) => {
-                self.expectation = Some((value.clone(), envelope.emitted_at_micros));
+                // Auditoria 2027-01-01: o envelope não distingue operador de
+                // sensor, portanto uma reconfiguração que ENFRAQUECE a
+                // expectation (cadência/lateness maiores, mínimo menor,
+                // limiar de duplicados maior) não pode apagar silêncio nem
+                // gap: mantém-se o mais estrito de cada dimensão e regista-se
+                // a tentativa. Apertar continua a ser aceite. Afrouxar a
+                // sério exige um canal autenticado de operador, que este
+                // envelope não é.
+                match self.expectation.clone() {
+                    None => {
+                        self.expectation = Some((value.clone(), envelope.emitted_at_micros));
+                    }
+                    Some((atual, desde)) => {
+                        let cadencia = match (
+                            atual.heartbeat_cadence_micros,
+                            value.heartbeat_cadence_micros,
+                        ) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, b) => b,
+                        };
+                        let minimo = match (
+                            atual.minimum_events_per_window,
+                            value.minimum_events_per_window,
+                        ) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) => Some(a),
+                            (None, b) => b,
+                        };
+                        let fundida = ExpectationConfigured {
+                            heartbeat_cadence_micros: cadencia,
+                            max_lateness_micros: atual
+                                .max_lateness_micros
+                                .min(value.max_lateness_micros),
+                            minimum_events_per_window: minimo,
+                            duplicate_storm_basis_points: atual
+                                .duplicate_storm_basis_points
+                                .min(value.duplicate_storm_basis_points),
+                        };
+                        if fundida != *value {
+                            self.finding(HealthFindingKind::IntegrityTamper, lsn, 1);
+                            if self.integrity == IntegrityStatus::Trusted {
+                                self.integrity = IntegrityStatus::Degraded;
+                            }
+                        }
+                        // `desde` não avança: reconfigurar não reinicia o
+                        // relógio de silêncio de quem nunca deu heartbeat.
+                        let desde = desde.min(envelope.emitted_at_micros);
+                        self.expectation = Some((fundida, desde));
+                    }
+                }
             }
             TelemetryHealthEvent::SensorHeartbeat(value) => {
-                self.last_heartbeat_micros = Some(
-                    self.last_heartbeat_micros
-                        .unwrap_or(0)
-                        .max(value.observed_at_micros),
-                );
+                // Auditoria 2027-01-01: um heartbeat observado no FUTURO
+                // relativamente ao próprio envelope fazia `age = 0` até o
+                // tempo de avaliação passar esse futuro + cadência:
+                // saudável para sempre sem heartbeat nenhum. O observado é
+                // limitado ao emitido e o desvio fica registado como skew.
+                if value.observed_at_micros > envelope.emitted_at_micros {
+                    self.clock_skew_observed = true;
+                    self.finding(HealthFindingKind::ClockSkew, lsn, 1);
+                }
+                let observado = value.observed_at_micros.min(envelope.emitted_at_micros);
+                self.last_heartbeat_micros =
+                    Some(self.last_heartbeat_micros.unwrap_or(0).max(observado));
             }
             TelemetryHealthEvent::IngestionWindowClosed(value) => {
                 if self
@@ -482,10 +539,14 @@ impl ReducedSensor {
                     self.integrity = IntegrityStatus::Tampered;
                     self.finding(HealthFindingKind::IntegrityTamper, lsn, 1);
                 }
+                if value.window_end_micros > envelope.emitted_at_micros {
+                    self.clock_skew_observed = true;
+                    self.finding(HealthFindingKind::ClockSkew, lsn, 1);
+                }
                 self.last_window_end_micros = Some(
                     self.last_window_end_micros
                         .unwrap_or(0)
-                        .max(value.window_end_micros),
+                        .max(value.window_end_micros.min(envelope.emitted_at_micros)),
                 );
                 self.last_window_received = Some(value.received);
                 self.counters.received = self.counters.received.saturating_add(value.received);
@@ -1347,6 +1408,91 @@ mod tests {
             restarted.state_hash_as_of(100),
             reference.state_hash_as_of(100)
         );
+    }
+
+    #[test]
+    fn heartbeat_no_futuro_nao_e_saudavel_para_sempre() {
+        // Auditoria 2027-01-01: observed_at muito à frente do emitted_at
+        // fazia age=0 (saturating_sub) até o relógio de avaliação passar
+        // esse futuro + cadência — saudável sem heartbeat nenhum.
+        let mut graph = TelemetryHealthGraph::new();
+        graph
+            .apply_envelope(1, envelope(1_000, expectation(Some(0))))
+            .unwrap();
+        graph
+            .apply_envelope(2, envelope(1_000, activated()))
+            .unwrap();
+        graph
+            .apply_envelope(
+                3,
+                envelope(
+                    1_000,
+                    TelemetryHealthEvent::SensorHeartbeat(SensorHeartbeat {
+                        observed_at_micros: 1_000_000_000,
+                    }),
+                ),
+            )
+            .unwrap();
+        graph
+            .apply_envelope(
+                4,
+                envelope(
+                    2_000,
+                    TelemetryHealthEvent::HealthEvaluationTick(HealthEvaluationTick {
+                        evaluated_at_micros: 2_000,
+                    }),
+                ),
+            )
+            .unwrap();
+        let snapshot = graph.snapshot_as_of(&id(), 5).unwrap();
+        assert_ne!(snapshot.freshness.status, FreshnessStatus::Healthy);
+        assert_ne!(snapshot.status, SensorHealthStatus::Healthy);
+        assert!(snapshot
+            .findings
+            .iter()
+            .any(|f| f.kind == HealthFindingKind::ClockSkew));
+    }
+
+    #[test]
+    fn sensor_nao_enfraquece_a_propria_expectation() {
+        // Auditoria 2027-01-01: o mesmo envelope sem principal distinguível
+        // reconfigurava cadência/mínimo e apagava o silêncio/gap.
+        let mut graph = TelemetryHealthGraph::new();
+        graph
+            .apply_envelope(1, envelope(1_000, expectation(Some(10))))
+            .unwrap();
+        graph
+            .apply_envelope(2, envelope(1_000, activated()))
+            .unwrap();
+        // Enfraquecimento: cadência 100 -> 10^12, mínimo 10 -> 0.
+        graph
+            .apply_envelope(
+                3,
+                envelope(
+                    1_100,
+                    TelemetryHealthEvent::ExpectationConfigured(ExpectationConfigured {
+                        heartbeat_cadence_micros: Some(1_000_000_000_000),
+                        max_lateness_micros: 1_000_000_000_000,
+                        minimum_events_per_window: Some(0),
+                        duplicate_storm_basis_points: 10_000,
+                    }),
+                ),
+            )
+            .unwrap();
+        graph
+            .apply_envelope(
+                4,
+                envelope(
+                    2_000,
+                    TelemetryHealthEvent::HealthEvaluationTick(HealthEvaluationTick {
+                        evaluated_at_micros: 2_000,
+                    }),
+                ),
+            )
+            .unwrap();
+        let snapshot = graph.snapshot_as_of(&id(), 5).unwrap();
+        assert_eq!(snapshot.freshness.status, FreshnessStatus::Silent);
+        assert_ne!(snapshot.status, SensorHealthStatus::Healthy);
     }
 
     #[test]

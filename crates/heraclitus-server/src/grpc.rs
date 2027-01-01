@@ -529,7 +529,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let pb::ProveRequest { lsns, witnessed } = req.into_inner();
         if lsns.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
-                "{} registos excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
+                "{} registros excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
                 lsns.len()
             )));
         }
@@ -769,7 +769,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let engine_scan = engine.clone();
                     let start = next;
                     let batch = match tokio::task::spawn_blocking(move || {
-                        let mut lidos = engine_scan.log.scan(start, start.saturating_add(256))?;
+                        let ate = start.saturating_add(256);
+                        let mut lidos = engine_scan.log.scan(start, ate)?;
                         engine_scan.sem_o_que_saiu(&mut lidos)?;
                         if let (true, Some((ultimo, _))) = (durable, lidos.last()) {
                             engine_scan.log.no_disco(*ultimo)?;

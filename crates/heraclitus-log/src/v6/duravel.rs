@@ -146,7 +146,7 @@ impl Marcador {
     pub fn publicar(&mut self, segmento: SegmentId, bytes: u64) {
         if let Err(erro) = self.tentar(segmento, bytes, false) {
             if !std::mem::replace(&mut self.avisado, true) {
-                tracing::warn!(%erro, "não foi possível registar até onde o log está confirmado");
+                tracing::warn!(%erro, "não foi possível registrar até onde o log está confirmado");
             }
         }
     }

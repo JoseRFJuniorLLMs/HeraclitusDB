@@ -48,7 +48,7 @@ fn sentinel_continua_a_escrever_com_o_replay_saltado() {
                 .append(Episode::new(
                     "ana",
                     EventKind::Observation,
-                    format!("registo {i}").into_bytes(),
+                    format!("registro {i}").into_bytes(),
                 ))
                 .unwrap();
         }

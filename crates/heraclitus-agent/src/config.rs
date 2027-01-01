@@ -12,9 +12,11 @@
 //! | `gateway.policy.default_decision` | `deny` | fail closed (§2.2) |
 //! | `rfc3161` | `false` | ancoragem externa é uma decisão do operador |
 //!
-//! O endereço `0.0.0.0` nos listeners de ingestão é o que torna o quickstart de
-//! Docker possível; [`AgentBlackBoxConfig::validate`] exige TLS e autenticação
-//! quando o perfil é de produção e o bind não é loopback (§23).
+//! Os listeners nascem em loopback (auditoria 2027-01-01 #5): publicar em
+//! `0.0.0.0` é uma decisão do operador, e [`AgentBlackBoxConfig::validate`]
+//! exige autenticação fora de loopback em qualquer perfil — em produção,
+//! também TLS (§23). Num contentor, publica-se o porto no loopback do
+//! anfitrião ou declara-se o bind e a credencial explicitamente.
 
 use crate::evidence::CaptureModeV1;
 use crate::otlp::IngestLimits;
@@ -84,7 +86,7 @@ pub struct OtlpConfig {
 impl Default for OtlpConfig {
     fn default() -> Self {
         Self {
-            http_addr: "0.0.0.0:4318".to_string(),
+            http_addr: "127.0.0.1:4318".to_string(),
             grpc_addr: String::new(),
             require_auth: false,
         }
@@ -248,6 +250,12 @@ pub struct AgentGatewayConfig {
     pub enabled: bool,
     pub mode: GatewayMode,
     pub listen_addr: String,
+    /// Ambiente que a policy vê (`production`, `staging`, ...), declarado
+    /// pelo OPERADOR. Auditoria 2027-01-01 #9: vinha do header
+    /// `x-heraclitus-environment`, controlado pelo agente — bastava declarar
+    /// `staging` para fugir às regras de produção. Vazio = nenhum ambiente
+    /// (regras com matcher de ambiente não casam).
+    pub environment: String,
     /// Para onde o proxy encaminha em `enforce`/`shadow`.
     pub upstream_url: String,
     pub identity: IdentityConfig,
@@ -265,7 +273,8 @@ impl Default for AgentGatewayConfig {
         Self {
             enabled: false,
             mode: GatewayMode::Shadow,
-            listen_addr: "0.0.0.0:8787".to_string(),
+            listen_addr: "127.0.0.1:8787".to_string(),
+            environment: String::new(),
             upstream_url: String::new(),
             identity: IdentityConfig::default(),
             policy: PolicyConfig::default(),
@@ -362,6 +371,8 @@ impl AgentBlackBoxConfig {
     }
 
     /// Gates de §23. `production` vem do host (`HeraclitusConfig::production_mode`).
+    /// `tls_configured` significa TLS a terminar NESTES listeners HTTP — nao
+    /// noutra superficie do host (auditoria 2027-01-01 #5).
     pub fn validate(
         &self,
         production: bool,
@@ -430,6 +441,19 @@ impl AgentBlackBoxConfig {
                     .into(),
             ));
         }
+        // Fora de loopback, ingestao sem auth e injecao de evidencia
+        // append-only — em dev tambem (auditoria 2027-01-01 #5). O default
+        // passou a loopback; quem publica o porto declara a credencial.
+        for (nome, addr) in [
+            ("otlp.http_addr", &self.otlp.http_addr),
+            ("otlp.grpc_addr", &self.otlp.grpc_addr),
+        ] {
+            if !addr.is_empty() && !is_loopback(addr) && !self.otlp.require_auth {
+                return Err(ConfigError::Invalid(format!(
+                    "{nome} = `{addr}` não é loopback e                      agent_black_box.otlp.require_auth=false; a porta de ingestão ficaria                      aberta a injecção de evidência. Use 127.0.0.1 ou ligue require_auth                      com console.basic_auth"
+                )));
+            }
+        }
         if production {
             for (nome, addr) in [
                 ("otlp.http_addr", &self.otlp.http_addr),
@@ -485,6 +509,39 @@ impl AgentGatewayConfig {
                  proxy aceita ligações e responde 502 a tudo"
                     .into(),
             ));
+        }
+        // Auditoria 2027-01-01 #9: um modo desconhecido (typo) degradava
+        // para dev_local com todos os papeis, e `oidc` incompleto idem.
+        // Fail closed na configuracao, em qualquer perfil.
+        match self.identity.mode.as_str() {
+            "dev_local" => {}
+            "oidc" => {
+                if self.identity.issuer.is_empty()
+                    || self.identity.audience.is_empty()
+                    || self.identity.jwks_path.is_empty()
+                {
+                    return Err(ConfigError::Invalid(
+                        "identity.mode = \"oidc\" exige issuer, audience e jwks_path;                          incompleto degradaria para dev_local sem autenticacao"
+                            .into(),
+                    ));
+                }
+            }
+            outro => {
+                return Err(ConfigError::Invalid(format!(
+                    "identity.mode = `{outro}` não existe (dev_local|oidc)"
+                )));
+            }
+        }
+        // Proxy MCP fora de loopback sem identidade OIDC = proxy aberto
+        // para as tools do upstream, tambem em shadow/dev (#5).
+        if !self.listen_addr.is_empty()
+            && !is_loopback(&self.listen_addr)
+            && self.identity.mode != "oidc"
+        {
+            return Err(ConfigError::Invalid(format!(
+                "agent_gateway.listen_addr = `{}` não é loopback e identity.mode                  não é oidc: qualquer pessoa na rede chamaria as tools através do                  proxy. Use 127.0.0.1 ou configure identity OIDC",
+                self.listen_addr
+            )));
         }
         if self.approval.max_pending_global == 0 {
             return Err(ConfigError::Invalid(
@@ -613,7 +670,10 @@ mod tests {
         assert!(c.validate(true, true, true).is_ok());
         c.console.basic_auth.clear();
         c.otlp.require_auth = false;
-        assert!(c.validate(false, false, false).is_ok(), "dev não é gateado");
+        assert!(
+            c.validate(false, false, false).is_err(),
+            "dev tambem e gateado fora de loopback (auditoria 2027-01-01 #5)"
+        );
     }
 
     /// Auditoria recursiva 2026-10-03, iteração 2: a Consola arranca mesmo com
@@ -773,5 +833,59 @@ rfc3161 = false
         assert!(is_loopback("[::1]:8080"));
         assert!(!is_loopback("0.0.0.0:4318"));
         assert!(!is_loopback("10.0.0.5:4318"));
+    }
+
+    /// Auditoria 2027-01-01 #5: defaults de rede do plano de agentes.
+    #[test]
+    fn defaults_de_rede_sao_loopback() {
+        assert_eq!(
+            AgentBlackBoxConfig::default().otlp.http_addr,
+            "127.0.0.1:4318"
+        );
+        assert_eq!(AgentGatewayConfig::default().listen_addr, "127.0.0.1:8787");
+    }
+
+    #[test]
+    fn fora_de_loopback_exige_auth_tambem_fora_de_producao() {
+        // OTLP publico sem require_auth = injecao de evidencia append-only.
+        let mut c = AgentBlackBoxConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        c.otlp.http_addr = "0.0.0.0:4318".into();
+        c.otlp.require_auth = false;
+        assert!(
+            c.validate(false, false, false).is_err(),
+            "OTLP 0.0.0.0 sem auth em dev"
+        );
+        // Gateway MCP publico com dev_local = proxy aberto para tools.
+        let g = AgentGatewayConfig {
+            enabled: true,
+            listen_addr: "0.0.0.0:8787".into(),
+            upstream_url: "http://mcp.interno:9000".into(),
+            ..Default::default()
+        };
+        assert!(
+            g.validate(false, false).is_err(),
+            "gateway 0.0.0.0 dev_local em dev"
+        );
+    }
+
+    #[test]
+    fn identity_mode_desconhecido_e_recusado() {
+        // Um typo ("oidcc") nao pode degradar para dev_local com todos os papeis.
+        let mut g = AgentGatewayConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:8787".into(),
+            upstream_url: "http://mcp.interno:9000".into(),
+            ..Default::default()
+        };
+        g.identity.mode = "oidcc".into();
+        assert!(g.validate(false, false).is_err());
+        g.identity.mode = "oidc".into();
+        assert!(
+            g.validate(false, false).is_err(),
+            "oidc sem issuer/audience/jwks"
+        );
     }
 }

@@ -50,6 +50,9 @@ const DERIVADOS_DO_LOG: [&str; 5] = [
 
 type Res<T> = Result<T, String>;
 
+/// Um lote de registos a partir de um LSN, no formato que for.
+type LoteDe = Box<dyn FnMut(u64) -> Res<Vec<(u64, heraclitus_core::Episode)>>>;
+
 fn em<T, E: std::fmt::Display>(p: &Path, r: Result<T, E>) -> Res<T> {
     r.map_err(|e| format!("{}: {e}", p.display()))
 }
@@ -226,7 +229,7 @@ fn criar_um(
     // Numa incremental, o que se ligou já foi conferido e pode ser enorme.
     let conferencia = match &anterior {
         Some(a) => format!(
-            "incremental sobre {}: {ligados} ficheiros já lá estavam e {} são novos\n\
+            "incremental sobre {}: {ligados} arquivos já lá estavam e {} são novos\n\
              Confira a cópia inteira de vez em quando com `heraclitus backup verify`.\n",
             a.nome,
             ficheiros.len() - ligados
@@ -333,6 +336,13 @@ fn conferir_ficheiros(copia: &Path, formato: &str) -> Res<(Value, usize)> {
     let payload = copia.join("data");
     let mut actuais = BTreeMap::new();
     percorrer(&payload, Path::new(""), &mut |rel| {
+        // A trava do log legado nasce ao abrir a cópia para a verificar
+        // (inclusive no `conferir` do próprio `criar`): não é conteúdo da
+        // cópia e não pode fazê-la deixar de conferir. Sem isto, uma cópia
+        // legada ficava irrestaurável logo depois de criada.
+        if barras(rel) == format!("log/{FICHEIRO_DE_TRAVA}") {
+            return Ok(());
+        }
         let p = payload.join(rel);
         actuais.insert(barras(rel), em(&p, resumo(&p))?);
         Ok(())
@@ -352,6 +362,11 @@ fn conferir_ficheiros(copia: &Path, formato: &str) -> Res<(Value, usize)> {
 
 /// `backup verify <cópia>`: cada ficheiro contra o manifesto, e depois o log; o mesmo
 /// para cada um dos outros bancos.
+///
+/// O `head_lsn` do manifesto é confrontado com o log, sempre: antes,
+/// `head_lsn=0` saltava a verificação do log inteiro, e um head inventado
+/// nunca era comparado — bastava editar o manifesto (que não é assinado)
+/// para uma cópia com registos, ou com outro histórico, "conferir".
 pub fn conferir(copia: &Path) -> Res<String> {
     let mut texto = conferir_uma(copia)?;
     let (m, _) = ler_manifesto(copia, FORMATO)?;
@@ -365,12 +380,42 @@ pub fn conferir(copia: &Path) -> Res<String> {
 fn conferir_uma(copia: &Path) -> Res<String> {
     let (m, n) = conferir_ficheiros(copia, FORMATO)?;
     let payload = copia.join("data");
-    let log = if m["head_lsn"] == json!(0) {
-        "a base ainda não tinha registos".into()
-    } else {
-        crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
+    let head_manifesto = m["head_lsn"].as_u64();
+    let confrontar = |actual: u64| -> Res<()> {
+        match head_manifesto {
+            Some(h) if h != actual => Err(format!(
+                "head_lsn do manifesto é {h} mas o log da cópia tem {actual} registros: \
+                 o manifesto não descreve este log"
+            )),
+            _ => Ok(()),
+        }
     };
-    Ok(format!("{n} ficheiros conferem com o manifesto\n{log}\n"))
+    let log = match crate::raiz_do_log(&payload) {
+        Ok(crate::RaizDoLog::V6(raiz)) => {
+            let a = v6::auditar_raiz(&raiz).map_err(|e| format!("log da cópia: {e}"))?;
+            confrontar(a.registos())?;
+            if a.registos() == 0 {
+                "a base ainda não tinha registros".into()
+            } else {
+                crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
+            }
+        }
+        Ok(crate::RaizDoLog::Legado(raiz)) => {
+            let log =
+                heraclitus_log::Log::open(&raiz, 64 << 20, heraclitus_core::FsyncPolicy::Always)
+                    .map_err(|e| format!("log da cópia: {e}"))?;
+            confrontar(log.head())?;
+            drop(log);
+            crate::verify(&payload).map_err(|e| format!("log da cópia: {e}"))?
+        }
+        Err(e) => return Err(format!("log da cópia: {e}")),
+    };
+    Ok(format!(
+        "{n} arquivos conferem com o manifesto\n{log}\n\
+         Nota: o manifesto não é assinado; isto prova coerência interna, não \
+         autenticidade. Para ancorar a cópia a um estado conhecido, restaure \
+         com --state.\n"
+    ))
 }
 
 /// `backup keys <dados> --to <pasta>`: as chaves, para outro lugar.
@@ -452,7 +497,7 @@ fn chaves_de_um(
     }
     gravar_manifesto(&copia, manifesto, &ficheiros)?;
     let texto = format!(
-        "chaves: {} ({n} ficheiros)\n\nQuem tiver esta pasta lê o conteúdo cifrado e assina em \
+        "chaves: {} ({n} arquivos)\n\nQuem tiver esta pasta lê o conteúdo cifrado e assina em \
          nome da base. Guarde-a longe da cópia dos dados.\n\nRepita depois de cada apagamento de \
          titular e destrua as anteriores: uma cópia antiga ainda tem a chave dele.\n",
         copia.display()
@@ -544,45 +589,66 @@ pub fn restaurar(
         &tmp,
         std::fs::create_dir_all(tmp.parent().unwrap_or(Path::new("."))),
     )?;
+    if tmp.exists() {
+        return Err(format!(
+            "{} já existe: é o resto de um restauro interrompido (estado parcial, \
+             nunca uma base pronta). Apague-o para repetir o restauro",
+            tmp.display()
+        ));
+    }
     em(&tmp, std::fs::create_dir(&tmp))?;
-    let mut ficheiros = BTreeMap::new();
-    for nome in nomes(&payload)? {
-        copiar(&payload, &tmp, Path::new(&nome), &mut ficheiros)?;
-    }
-    let mut nota = String::new();
-    if let Some(c) = &chaves.copia {
-        let mut postas = BTreeMap::new();
-        for p in nomes(&c.join("data"))? {
-            copiar(&c.join("data"), &tmp, Path::new(&p), &mut postas)?;
+    // Daqui em diante, qualquer erro apaga o provisório: deixá-lo fazia a
+    // repetição esbarrar nele para sempre, com estado parcial a parecer
+    // uma base.
+    let resultado = (|| -> Res<(usize, String)> {
+        let mut ficheiros = BTreeMap::new();
+        for nome in nomes(&payload)? {
+            copiar(&payload, &tmp, Path::new(&nome), &mut ficheiros)?;
         }
-        nota = apagar_outra_vez(&tmp, chaves)?;
-    }
-    let e_v6 = matches!(crate::raiz_do_log(&tmp), Ok(crate::RaizDoLog::V6(_)));
-    if e_v6 {
-        // Abrir é a prova de que arranca, e refaz a árvore de histórico.
-        let log = V6Log::open(
-            tmp.join("log"),
-            64 << 20,
-            heraclitus_core::FsyncPolicy::Always,
-        )
-        .map_err(|e| format!("a base restaurada não abre: {e}"))?;
-        while log.adiantar_arvore(1_000_000).map_err(|e| e.to_string())? > 0 {}
-        if let Some((ficheiro, chave)) = estado {
-            nota += &confere_com_o_estado(&log, ficheiro, chave)?;
+        let mut nota = String::new();
+        if let Some(c) = &chaves.copia {
+            let mut postas = BTreeMap::new();
+            for p in nomes(&c.join("data"))? {
+                copiar(&c.join("data"), &tmp, Path::new(&p), &mut postas)?;
+            }
+            nota = apagar_outra_vez(&tmp, chaves)?;
         }
-    } else if estado.is_some() {
-        return Err("--state só se aplica a uma base no formato actual".into());
+        let e_v6 = matches!(crate::raiz_do_log(&tmp), Ok(crate::RaizDoLog::V6(_)));
+        if e_v6 {
+            // Abrir é a prova de que arranca, e refaz a árvore de histórico.
+            let log = V6Log::open(
+                tmp.join("log"),
+                64 << 20,
+                heraclitus_core::FsyncPolicy::Always,
+            )
+            .map_err(|e| format!("a base restaurada não abre: {e}"))?;
+            while log.adiantar_arvore(1_000_000).map_err(|e| e.to_string())? > 0 {}
+            if let Some((ficheiro, chave)) = estado {
+                nota += &confere_com_o_estado(&log, ficheiro, chave)?;
+            }
+            drop(log);
+        } else if estado.is_some() {
+            return Err("--state só se aplica a uma base no formato actual".into());
+        }
+        for (n, pasta) in &bancos {
+            let para = tmp.join("bancos").join(n);
+            restaurar(pasta, &para, &chaves.do_banco(n)?, None)
+                .map_err(|e| format!("banco '{n}': {e}"))?;
+            nota += &format!("banco '{n}' restaurado\n");
+        }
+        Ok((ficheiros.len(), nota))
+    })();
+    let (ficheiros_len, nota) = match resultado {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = heraclitus_core::ficheiros::substituir(&tmp, destino) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("{}: {e}", destino.display()));
     }
-    for (n, pasta) in &bancos {
-        let para = tmp.join("bancos").join(n);
-        restaurar(pasta, &para, &chaves.do_banco(n)?, None)
-            .map_err(|e| format!("banco '{n}': {e}"))?;
-        nota += &format!("banco '{n}' restaurado\n");
-    }
-    em(
-        destino,
-        heraclitus_core::ficheiros::substituir(&tmp, destino),
-    )?;
     let falta = if chaves.copia.is_none() {
         "\nSe a base de origem cifrava, reponha a pasta `keys` a partir da sua custódia antes de \
          arrancar, de preferência com --keys. As chaves de titulares apagados não se repõem: o \
@@ -591,9 +657,9 @@ pub fn restaurar(
         ""
     };
     Ok(format!(
-        "restaurado em {} ({} ficheiros), tal como estava em {quando}\n{nota}{falta}",
+        "restaurado em {} ({} arquivos), tal como estava em {quando}\n{nota}{falta}",
         destino.display(),
-        ficheiros.len(),
+        ficheiros_len,
     ))
 }
 
@@ -616,21 +682,15 @@ fn apagar_outra_vez(base: &Path, chaves: &Chaves) -> Res<String> {
             .ok_or_else(|| format!("{} não é uma pasta de chaves", p.display()))?;
         apagadas += em(&origem, ks.herdar_apagamentos(&origem))?;
     }
-    if matches!(crate::raiz_do_log(base), Ok(crate::RaizDoLog::V6(_))) {
-        let log = V6Log::open_with_keystore(
-            base.join("log"),
-            64 << 20,
-            heraclitus_core::FsyncPolicy::Always,
-            Some(ks.clone()),
-        )
-        .map_err(|e| format!("a base restaurada não abre com estas chaves: {e}"))?;
+    // Os recibos do próprio log, no formato actual e no legado: antes só o
+    // v6 era varrido, e numa base legada o titular apagado depois da cópia
+    // das chaves voltava a ler-se no restauro.
+    let mut varrer = |mut lote_de: LoteDe| -> Res<u64> {
         // Recibos de apagamento escritos com uma chave que esta cópia não tem.
         let mut ilegiveis = 0u64;
         let mut de = 0;
         loop {
-            let lote = log
-                .scan_capped(de, log.head(), 4096)
-                .map_err(|e| e.to_string())?;
+            let lote = lote_de(de)?;
             let Some((ultimo, _)) = lote.last() else {
                 break;
             };
@@ -646,13 +706,43 @@ fn apagar_outra_vez(base: &Path, chaves: &Chaves) -> Res<String> {
                 }
             }
         }
-        if ilegiveis > 0 && chaves.apagamentos.is_empty() {
-            nota = format!(
-                "ATENÇÃO: a base registou {ilegiveis} apagamentos de titulares que esta cópia das \
-                 chaves é antiga demais para ler. Esses titulares voltaram a ler-se. Repita os \
-                 apagamentos ou restaure com --erasures-from\n"
-            );
+        Ok(ilegiveis)
+    };
+    let ilegiveis = match crate::raiz_do_log(base) {
+        Ok(crate::RaizDoLog::V6(_)) => {
+            let log = V6Log::open_with_keystore(
+                base.join("log"),
+                64 << 20,
+                heraclitus_core::FsyncPolicy::Always,
+                Some(ks.clone()),
+            )
+            .map_err(|e| format!("a base restaurada não abre com estas chaves: {e}"))?;
+            varrer(Box::new(move |de| {
+                log.scan_capped(de, log.head(), 4096)
+                    .map_err(|e| e.to_string())
+            }))?
         }
+        Ok(crate::RaizDoLog::Legado(raiz)) => {
+            let log = heraclitus_log::Log::open_with_keystore(
+                &raiz,
+                64 << 20,
+                heraclitus_core::FsyncPolicy::Always,
+                Some(ks.clone()),
+            )
+            .map_err(|e| format!("a base restaurada não abre com estas chaves: {e}"))?;
+            varrer(Box::new(move |de| {
+                log.scan_capped(de, log.head(), 4096)
+                    .map_err(|e| e.to_string())
+            }))?
+        }
+        Err(_) => 0,
+    };
+    if ilegiveis > 0 && chaves.apagamentos.is_empty() {
+        nota = format!(
+            "ATENÇÃO: a base registrou {ilegiveis} apagamentos de titulares que esta cópia das \
+             chaves é antiga demais para ler. Esses titulares voltaram a ler-se. Repita os \
+             apagamentos ou restaure com --erasures-from\n"
+        );
     }
     Ok(format!(
         "{nota}chaves repostas; {apagadas} de titulares já apagados foram destruídas outra vez\n"
@@ -678,7 +768,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
     let aqui = log.estado_duravel().map_err(|e| e.to_string())?;
     if aqui.base != e.base_lsn || aqui.tamanho < e.tamanho {
         return Err(format!(
-            "o estado assinado tem {} registos e a cópia só tem {}: é anterior a ele",
+            "o estado assinado tem {} registros e a cópia só tem {}: é anterior a ele",
             e.tamanho, aqui.tamanho
         ));
     }
@@ -687,7 +777,7 @@ fn confere_com_o_estado(log: &V6Log, ficheiro: &Path, chave: &str) -> Res<String
         return Err("a cópia NÃO confere com o estado assinado: o histórico não é o mesmo".into());
     }
     Ok(format!(
-        "confere com o estado assinado de {}: os {} registos dele são estes\n",
+        "confere com o estado assinado de {}: os {} registros dele são estes\n",
         e.hora, e.tamanho
     ))
 }
@@ -751,7 +841,7 @@ fn nomes(dir: &Path) -> Res<Vec<String>> {
         let nome = em(dir, e)?.file_name();
         v.push(
             nome.into_string()
-                .map_err(|n| format!("nome de ficheiro ilegível: {n:?}"))?,
+                .map_err(|n| format!("nome de arquivo ilegível: {n:?}"))?,
         );
     }
     v.sort();

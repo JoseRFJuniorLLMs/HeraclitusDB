@@ -143,7 +143,7 @@ pub fn migrate_legacy_segment(
                     return Err(corrupt(
                         CTX,
                         format!(
-                            "o rodapé legado declara {} registos, o varrimento encontrou {}",
+                            "o rodapé legado declara {} registros, o varrimento encontrou {}",
                             f.record_count,
                             registos.len()
                         ),
@@ -167,7 +167,7 @@ pub fn migrate_legacy_segment(
         }
     }
     if registos.is_empty() {
-        return Err(corrupt(CTX, "segmento legado sem registos"));
+        return Err(corrupt(CTX, "segmento legado sem registros"));
     }
 
     let legacy_recomputed_root = crate::merkle_root(&legacy_leaves);
@@ -298,7 +298,7 @@ pub fn verify_migration_equivalence(
             return Ok(MigrationEquivalence {
                 equivalente: false,
                 registos: legado.len() as u64,
-                divergencia: Some(format!("registo {i}: {d}")),
+                divergencia: Some(format!("registro {i}: {d}")),
             });
         }
     }

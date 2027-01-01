@@ -77,7 +77,7 @@ impl Aviso {
         self.avisado = false;
         self.mandar(
             "parked",
-            format!("o registo do LSN {lsn} foi posto de parte: {motivo}"),
+            format!("o registro do LSN {lsn} foi posto de parte: {motivo}"),
         )
         .await;
     }

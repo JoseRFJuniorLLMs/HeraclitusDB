@@ -14,7 +14,7 @@ use std::process::ExitCode;
 ///
 /// Quem perder o chaveiro perde o que cifrou com ele: não há outra maneira de abrir.
 ///
-/// Código de saída: 0 correu bem, 1 algum registo não abre ou não é o que a marca diz,
+/// Código de saída: 0 correu bem, 1 algum registro não abre ou não é o que a marca diz,
 /// 2 não se conseguiu fazer.
 #[derive(Parser)]
 #[command(name = "heraclitus-private", version)]
@@ -36,9 +36,9 @@ enum Cmd {
         #[arg(long)]
         key: PathBuf,
     },
-    /// Grava um registo com o conteúdo cifrado, e mostra o LSN.
+    /// Grava um registro com o conteúdo cifrado, e mostra o LSN.
     Append(Box<Gravar>),
-    /// Procura e mostra os registos abertos, um por linha, em JSON.
+    /// Procura e mostra os registros abertos, um por linha, em JSON.
     Search {
         #[command(flatten)]
         servidor: Servidor,
@@ -50,7 +50,7 @@ enum Cmd {
         /// Palavras que o conteúdo tem de ter, todas. Pode repetir-se.
         #[arg(long = "words", required_unless_present = "fields")]
         words: Vec<String>,
-        /// Só registos deste tipo.
+        /// Só registros deste tipo.
         #[arg(long)]
         kind: Option<String>,
         #[arg(long, default_value_t = 100)]
@@ -64,7 +64,7 @@ enum Cmd {
         #[arg(value_parser = par)]
         field: (String, String),
     },
-    /// Abre registos em JSON, um por linha, lidos da entrada: os de uma consulta ou os
+    /// Abre registros em JSON, um por linha, lidos da entrada: os de uma consulta ou os
     /// que o heraclitus-delivery entregou.
     Open {
         #[arg(long)]
@@ -78,7 +78,7 @@ struct Gravar {
     servidor: Servidor,
     #[arg(long)]
     key: PathBuf,
-    /// De quem é o registo. Fica à vista: use um pseudónimo.
+    /// De quem é o registro. Fica à vista: use um pseudónimo.
     #[arg(long)]
     agent: String,
     /// O tipo. Fica à vista.
@@ -86,7 +86,7 @@ struct Gravar {
     kind: String,
     #[arg(long, default_value = "")]
     session: String,
-    /// O conteúdo, ou @ficheiro. Sem isto, lê-se da entrada.
+    /// O conteúdo, ou @arquivo. Sem isto, lê-se da entrada.
     #[arg(long)]
     content: Option<String>,
     /// Um atributo privado, como cpf=12345678901. Pode repetir-se.
@@ -170,7 +170,7 @@ async fn correr(cmd: Cmd) -> Result<bool, String> {
         Cmd::NewKey { key } => {
             criar(&key, &format!("{}\n", Chaveiro::nova_chave()?))?;
             eprintln!(
-                "{}: guarde uma cópia noutro sítio. Sem este ficheiro, o que ele cifrar não se \
+                "{}: guarde uma cópia noutro sítio. Sem este arquivo, o que ele cifrar não se \
                  volta a ler.",
                 key.display()
             );

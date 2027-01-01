@@ -69,7 +69,7 @@ impl Regra {
             return mau("o prazo mínimo é um dia");
         }
         if self.kind.is_none() && self.attr.is_none() {
-            return mau("diga o tipo de registo, um atributo, ou os dois");
+            return mau("diga o tipo de registro, um atributo, ou os dois");
         }
         // O que o índice não guarda obrigava a ler o log inteiro em cada passagem, e
         // uma regra que nunca apanha nada parecia estar a funcionar.
@@ -84,7 +84,7 @@ impl Regra {
         if let Some(kind) = &self.kind {
             let e = Episode::new("", EventKind::Custom(kind.clone()), Vec::new());
             if nunca_sai(&e) {
-                return mau(&format!("os registos do tipo {kind} nunca se descartam"));
+                return mau(&format!("os registros do tipo {kind} nunca se descartam"));
             }
         }
         Ok(())
@@ -200,15 +200,10 @@ impl Engine {
             linhas.iter_mut().filter(saiu).collect()
         };
         for (lsn, e) in sairam {
-            let Some(r) = self.log.registos_brutos(*lsn, *lsn + 1)?.pop() else {
-                continue;
-            };
-            let casca = heraclitus_log::casca::Casca {
-                id: e.id,
-                ts_hlc: e.ts_hlc,
-                folha: heraclitus_log::v6::persisted_record_hash(*lsn, r.hlc, &r.payload)?,
-            };
-            *e = casca.episodio();
+            if let Some(folha) = self.log.so_v6()?.folha(*lsn)? {
+                let (id, ts_hlc) = (e.id, e.ts_hlc);
+                *e = heraclitus_log::casca::Casca { id, ts_hlc, folha }.episodio();
+            }
         }
         Ok(())
     }
@@ -351,7 +346,7 @@ impl Engine {
                     regra = %feito.rule,
                     registos = feito.records,
                     guardados = feito.kept,
-                    "retenção: registos descartados"
+                    "retenção: registros descartados"
                 );
             }
             resultado.push(feito);
@@ -363,7 +358,7 @@ impl Engine {
     fn candidatos(&self, r: &Regra, fim: Lsn) -> Result<Vec<Lsn>, HeraclitusError> {
         // De partes só saem as que não chegaram a ser ficheiro.
         if r.kind.as_deref() == Some(PARTE_KIND) {
-            return Ok(self.partes_soltas(fim));
+            return self.partes_soltas(fim);
         }
         let sem_indice = || {
             HeraclitusError::Config(format!(
@@ -426,6 +421,8 @@ impl Engine {
                 let mut views = self.views.lock().unwrap();
                 views.refazer_as_marcadas(&self.log)?;
             }
+            let sujo = self.attr.read().unwrap().por_limpar();
+            sujo.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
             self.checkpoint_views()?;
             self.checkpoint_attr()?;
             Ok(Some(feito))
@@ -531,55 +528,6 @@ mod tests {
 
     const DEPOIS: u64 = 40 * DIA_MS;
 
-    /// Quem segue o log vê que o registo existiu, e nunca o que dizia.
-    #[tokio::test]
-    async fn uma_subscricao_nao_mostra_o_que_saiu() {
-        use heraclitus_proto::v1::{self as pb, heraclitus_server::Heraclitus};
-        use tokio_stream::StreamExt;
-        let dir = tempfile::tempdir().unwrap();
-        let e = Arc::new(abrir(dir.path()));
-        for n in 0..6 {
-            let kind = if n % 2 == 0 { "Sessao" } else { "Processo" };
-            e.append(registo(kind, n)).unwrap();
-        }
-        let svc = crate::grpc::Service::new(e.clone());
-        let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
-            .unwrap()
-            .resolver(None)
-            .unwrap();
-        let ler = || async {
-            let mut r = tonic::Request::new(pb::SubscribeRequest::default());
-            r.extensions_mut().insert(quem.clone());
-            let fio = svc.subscribe(r).await.unwrap().into_inner();
-            let v: Vec<_> = fio.take(6).collect().await;
-            v.into_iter()
-                .map(|m| {
-                    let m = m.unwrap().episode_json;
-                    serde_json::from_str::<serde_json::Value>(&m).unwrap()
-                })
-                .collect::<Vec<_>>()
-        };
-        let antes = ler().await;
-        e.definir_retencao("jose", &regra("sessoes", "Sessao", 30))
-            .unwrap();
-        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
-        // O conteúdo ainda está no disco: só há a ordem.
-        let ordenado = ler().await;
-        for (n, (a, d)) in antes.iter().zip(&ordenado).enumerate() {
-            if n % 2 == 1 {
-                assert_eq!(a, d);
-                continue;
-            }
-            assert_eq!(
-                (&d["kind"], &d["content"]),
-                (&"Discarded".into(), &"".into())
-            );
-            assert_eq!((&d["id"], &d["ts_hlc"]), (&a["id"], &a["ts_hlc"]));
-        }
-        e.apagar_descartados().unwrap().unwrap();
-        assert_eq!(ler().await, ordenado);
-    }
-
     #[test]
     fn a_retencao_leva_so_o_que_a_regra_apanha() {
         let dir = tempfile::tempdir().unwrap();
@@ -684,6 +632,56 @@ mod tests {
         assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 6);
     }
 
+    /// Com muitos registos o índice de atributos passa para ficheiros próprios, que o
+    /// checkpoint não reescreve.
+    #[test]
+    fn os_indices_em_disco_tambem_perdem_o_que_sai() {
+        let dir = tempfile::tempdir().unwrap();
+        let views = dir.path().join("views");
+        let no_disco = |texto: &str| {
+            std::fs::read_dir(&views)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .filter(|p| p.is_file())
+                .any(|p| {
+                    let bytes = std::fs::read(p).unwrap();
+                    bytes.windows(texto.len()).any(|w| w == texto.as_bytes())
+                })
+        };
+        let e = abrir(dir.path());
+        for n in 0..30 {
+            e.append(registo(if n % 2 == 0 { "Sessao" } else { "Processo" }, n))
+                .unwrap();
+            if n % 10 == 9 {
+                e.attr.write().unwrap().selar();
+            }
+        }
+        e.append_idempotent(registo("Sessao", 30), "chave-da-sessao")
+            .unwrap();
+        e.attr.write().unwrap().selar();
+        e.checkpoint_attr().unwrap();
+        assert!(no_disco("p-24") && no_disco("p-25") && no_disco("chave-da-sessao"));
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!(v[0].records, 16);
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        drop(e);
+
+        // O arranque antes de o disco estar limpo, e depois de estar.
+        let e = abrir(dir.path());
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        assert!(no_disco("p-24"));
+        assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 16);
+        assert!(!no_disco("p-24") && !no_disco("chave-da-sessao"));
+        assert!(no_disco("p-25"));
+        drop(e);
+        let e = abrir(dir.path());
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        let v = execute("MATCH (n) WHERE n.processo = \"p-25\" RETURN n", &e).unwrap();
+        assert_eq!(v.as_array().map_or(0, Vec::len), 1);
+    }
+
     #[test]
     fn a_suspensao_legal_e_a_auditoria_ficam() {
         let dir = tempfile::tempdir().unwrap();
@@ -754,5 +752,63 @@ mod tests {
         let gql = "CREATE (n:Discarded {__heraclitus_discarded: 'ab'}) RETURN n";
         assert!(execute(gql, &e).is_err());
         assert_eq!(e.descartados(), 0);
+    }
+
+    /// Quem segue o log vê que o registo existiu, e nunca o que dizia.
+    #[tokio::test]
+    async fn uma_subscricao_nao_mostra_o_que_saiu() {
+        use heraclitus_proto::v1::{self as pb, heraclitus_server::Heraclitus};
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(abrir(dir.path()));
+        for n in 0..6 {
+            let kind = if n % 2 == 0 { "Sessao" } else { "Processo" };
+            e.append(registo(kind, n)).unwrap();
+        }
+        let svc = crate::grpc::Service::new(e.clone());
+        let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
+            .unwrap()
+            .resolver(None)
+            .unwrap();
+        let ler = || async {
+            let mut r = tonic::Request::new(pb::SubscribeRequest::default());
+            r.extensions_mut().insert(quem.clone());
+            let fio = svc.subscribe(r).await.unwrap().into_inner();
+            let v: Vec<_> = fio.take(6).collect().await;
+            v.into_iter()
+                .map(|m| {
+                    let m = m.unwrap().episode_json;
+                    serde_json::from_str::<serde_json::Value>(&m).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let antes = ler().await;
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 30))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        // O conteúdo ainda está no disco: só há a ordem. Uma prova também não o mostra.
+        let prova = e.evidencia(&[0, 1]).unwrap();
+        let prova: serde_json::Value = serde_json::from_str(&prova).unwrap();
+        assert!(prova["records"][0]["record"].is_null());
+        let ordenado = ler().await;
+        for (n, (a, d)) in antes.iter().zip(&ordenado).enumerate() {
+            if n % 2 == 1 {
+                assert_eq!(a, d);
+                continue;
+            }
+            assert_eq!(
+                (&d["kind"], &d["content"]),
+                (&"Discarded".into(), &"".into())
+            );
+            assert_eq!((&d["id"], &d["ts_hlc"]), (&a["id"], &a["ts_hlc"]));
+        }
+        e.apagar_descartados().unwrap().unwrap();
+        assert_eq!(ler().await, ordenado);
+        let depois = e.evidencia(&[0]).unwrap();
+        let depois: serde_json::Value = serde_json::from_str(&depois).unwrap();
+        assert_eq!(
+            depois["records"][0]["discarded"],
+            prova["records"][0]["discarded"]
+        );
     }
 }

@@ -957,7 +957,7 @@ mod testes_top_k_por_limite {
         let now = 20_000;
         assert_eq!(obtido(&store, now, 10), referencia(&store, now, 10));
         let pontuados = PONTUADOS.with(|c| c.get());
-        assert!(pontuados <= 11, "pontuou {pontuados} registos para k = 10");
+        assert!(pontuados <= 11, "pontuou {pontuados} registros para k = 10");
     }
 
     /// Sem decaimento (`d = 0`, o `Default`) não há limite útil: ordenação

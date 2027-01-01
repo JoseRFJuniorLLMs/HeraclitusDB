@@ -100,7 +100,7 @@ async fn concluir(
     };
     let record = match ler(evento.into()) {
         Ok(Corpo::Um(r)) => *r,
-        Ok(Corpo::Lote(_)) => return mau("um ficheiro é um registo só".into()),
+        Ok(Corpo::Lote(_)) => return mau("um arquivo é um registro só".into()),
         Err(e) => return mau(e),
     };
     let r = pb::CompleteFileRequest {

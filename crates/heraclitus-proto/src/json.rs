@@ -1,5 +1,5 @@
 //! Um evento em JSON, para quem não fala gRPC. É o mesmo formato na entrada HTTP
-//! do servidor e na fila do `heraclitus-intake`.
+//! do servidor e na fila do `heraclitus-carontes`.
 
 use crate::v1::{AppendBatchRequest, AppendRequest, AuthorSignature, Expect};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -96,7 +96,8 @@ impl Evento {
     pub fn pedido(self) -> Result<AppendRequest, String> {
         if self.agent_id.is_empty() {
             return Err(
-                "falta agent_id: a pessoa, o sistema ou o titular a quem o registo pertence".into(),
+                "falta agent_id: a pessoa, o sistema ou o titular a quem o registro pertence"
+                    .into(),
             );
         }
         let content = match (self.content, self.content_base64) {

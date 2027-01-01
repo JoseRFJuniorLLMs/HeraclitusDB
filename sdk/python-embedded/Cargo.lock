@@ -1052,9 +1052,7 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
- "windows-service",
 ]
 
 [[package]]

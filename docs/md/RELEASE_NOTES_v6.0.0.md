@@ -1,6 +1,7 @@
 # HeraclitusDB v6.0.0
 
-As bases das versões 3, 4 e 5 abrem sem conversão. Tudo o que é novo vem desligado ou roda à parte: quem
+Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md) e na [5.0.0](RELEASE_NOTES_v5.0.0.md). As bases das
+versões 3, 4 e 5 abrem sem conversão. Tudo o que é novo vem desligado ou roda à parte: quem
 não quiser nada disto atualiza e continua como estava.
 
 ## O que há de novo
@@ -48,6 +49,8 @@ não quiser nada disto atualiza e continua como estava.
 - O vigia do disco passa a tentar consertar o que encontra. `scrub_repair = false` faz com que só avise.
 - Em um cluster com `transport = "grpc"`, os nós passam a aceitar uns dos outros pedidos de registros, só com
   mTLS ou dentro da mesma máquina. Atualize todos os nós antes de contar com o reparo automático.
+- A entrega para um PostgreSQL em outra máquina exige TLS, como já faz a entrada. `sslmode=disable` no endereço
+  de ligação desliga a exigência.
 - Os clientes das versões anteriores continuam funcionando.
 
 Quem não ligar a assinatura de quem envia pode voltar à versão anterior sem converter a base. Quem a ligar

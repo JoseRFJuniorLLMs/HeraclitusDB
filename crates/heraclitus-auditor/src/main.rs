@@ -40,10 +40,13 @@ enum Cmd {
         /// Avisa se o servidor não responder durante tantos segundos.
         #[arg(long, default_value_t = 600)]
         silence: u64,
+        /// Idade máxima (s) da hora assinada do estado; mais velha é replay.
+        #[arg(long, default_value_t = heraclitus_auditor::IDADE_MAXIMA_OMISSAO_SECS)]
+        max_state_age: u64,
         /// Endereço que recebe os avisos, por POST em JSON.
         #[arg(long, env = "HERACLITUS_AUDITOR_WEBHOOK", hide_env_values = true)]
         webhook: Option<String>,
-        /// Ficheiro com o token Bearer do webhook.
+        /// Arquivo com o token Bearer do webhook.
         #[arg(long)]
         webhook_token_file: Option<PathBuf>,
     },
@@ -56,6 +59,9 @@ enum Cmd {
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
+        /// Idade máxima (s) da hora assinada do estado; mais velha é replay.
+        #[arg(long, default_value_t = heraclitus_auditor::IDADE_MAXIMA_OMISSAO_SECS)]
+        max_state_age: u64,
     },
     /// Confere que um estado que outra pessoa recebeu está neste histórico.
     ///
@@ -70,7 +76,7 @@ enum Cmd {
 
 #[derive(Args)]
 struct Exigidas {
-    /// Só aceita estados que estas testemunhas tenham assinado: um ficheiro com uma
+    /// Só aceita estados que estas testemunhas tenham assinado: um arquivo com uma
     /// chave por linha, das que elas entregaram.
     #[arg(long)]
     witnesses: Option<PathBuf>,
@@ -101,11 +107,11 @@ struct Ligacao {
     /// O servidor, como http://127.0.0.1:7474 ou https://base.exemplo:7474.
     #[arg(long)]
     server: String,
-    /// A chave pública da base, ou @ficheiro com ela. Peça-a ao dono da base por
+    /// A chave pública da base, ou @arquivo com ela. Peça-a ao dono da base por
     /// outro canal, e não ao servidor.
     #[arg(long)]
     key: String,
-    /// Ficheiro com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
+    /// Arquivo com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
     #[arg(long)]
     token_file: Option<PathBuf>,
     /// Autoridade que assinou o certificado do servidor, em PEM.
@@ -175,11 +181,11 @@ async fn main() -> ExitCode {
 fn dizer(v: &Volta) -> u8 {
     match v {
         Volta::Primeira { tamanho } => {
-            println!("PRIMEIRO ESTADO guardado, com {tamanho} registos");
+            println!("PRIMEIRO ESTADO guardado, com {tamanho} registros");
             CERTO
         }
         Volta::Certo { de, para } => {
-            println!("CERTO: os {de} registos conhecidos continuam iguais; agora são {para}");
+            println!("CERTO: os {de} registros conhecidos continuam iguais; agora são {para}");
             CERTO
         }
         Volta::Alarme(a) => {
@@ -210,8 +216,10 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             ligacao,
             exigidas,
             state,
+            max_state_age,
         } => {
-            let mut caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            let mut caderno =
+                Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
             exigidas.aplicar(&mut caderno)?;
             let v = match ligacao.ligar().await {
                 Ok(mut c) => caderno.volta(&mut c).await,
@@ -225,6 +233,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             state,
             interval,
             silence,
+            max_state_age,
             webhook,
             webhook_token_file,
         } => {
@@ -232,7 +241,8 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             let destino = webhook
                 .map(|u| Destino::ler(u.trim(), token.map(|t| t.trim().to_string())))
                 .transpose()?;
-            let mut caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            let mut caderno =
+                Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
             exigidas.aplicar(&mut caderno)?;
             let ronda = vigiar(
                 ligacao,

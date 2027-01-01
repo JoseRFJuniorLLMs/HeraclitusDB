@@ -162,7 +162,7 @@ pub async fn lancar(
         boot.ok_line(
             "Vigia do disco",
             &format!(
-                "uma volta à base a cada {}s, até {} registos/s",
+                "uma volta à base a cada {}s, até {} registros/s",
                 config.scrub_interval_secs, config.scrub_records_per_sec
             ),
         );
@@ -643,6 +643,24 @@ pub async fn lancar(
         use std::time::Duration;
 
         let modo = config.compliance_tsa_mode.to_ascii_lowercase();
+        // Auditoria 2027-01-01: a guarda de soberania só era instalada no
+        // ramo https; com sovereignty=controlled/strict e tsa_mode=http o
+        // egress acontecia sem decisão nenhuma — a configuração dizia uma
+        // coisa e o processo fazia outra. Recusar arrancar.
+        if !matches!(
+            config
+                .compliance_sovereignty_mode
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | ""
+        ) && modo != "https"
+        {
+            return Err(HeraclitusError::Config(format!(
+                "compliance_sovereignty_mode={} exige compliance_tsa_mode=https (está `{modo}`): \
+                 sem isso o egress da ACT contornava a guarda de soberania",
+                config.compliance_sovereignty_mode
+            )));
+        }
         let (tsa, evidence_status): (std::sync::Arc<dyn TsaClient + Send + Sync>, String) =
             match modo.as_str() {
                 // SPEC-0046 §10/§11 — o caminho de produção.

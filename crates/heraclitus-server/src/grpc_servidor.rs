@@ -213,7 +213,7 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
     let da_configuracao = auth.da_configuracao();
     let proibido = || {
         HeraclitusError::Forbidden(format!(
-            "'{}' não administra todos os bancos desse utilizador",
+            "'{}' não administra todos os bancos desse usuário",
             quem.name
         ))
     };
@@ -224,7 +224,7 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
     };
     if op == "user-create" {
         let n: Novo = serde_json::from_value(json_de(arg)?)
-            .map_err(|e| HeraclitusError::Config(format!("utilizador: {e}")))?;
+            .map_err(|e| HeraclitusError::Config(format!("usuário: {e}")))?;
         let (token, token_blake3) = match n.token_blake3 {
             Some(h) => (None, h),
             None => {
@@ -249,7 +249,7 @@ fn utilizadores(bancos: &Arc<Bancos>, quem: &Principal, op: &str, arg: &str) -> 
         let nome = u.credential.principal.clone();
         if p.registo()?.utilizadores.contains_key(&nome) {
             return Err(HeraclitusError::Config(format!(
-                "o utilizador '{nome}' já existe"
+                "o usuário '{nome}' já existe"
             )));
         }
         let lsn = p.definir_utilizador(&quem.name, &u, &da_configuracao)?;

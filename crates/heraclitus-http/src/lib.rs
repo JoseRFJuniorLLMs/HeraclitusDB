@@ -292,7 +292,7 @@ fn conector(ca_pem: Option<&[u8]>) -> Result<tokio_rustls::TlsConnector, String>
                 raizes.add(c).map_err(|e| e.to_string())?;
             }
             if raizes.is_empty() {
-                return Err("o ficheiro da autoridade não tem nenhum certificado".into());
+                return Err("o arquivo da autoridade não tem nenhum certificado".into());
             }
         }
         None => {

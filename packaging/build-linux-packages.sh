@@ -16,13 +16,14 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/heraclitus-packages.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$out" "$work/payload/usr/bin" "$work/payload/usr/lib/systemd/system" "$work/payload/usr/lib/heraclitusdb" \
   "$work/payload/usr/share/doc/heraclitusdb" "$work/payload/etc/heraclitusdb" "$work/debian"
-programs="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private heraclitus-qualifier"
+programs="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private heraclitus-qualifier"
 for binary in $programs; do
   install -m 0755 "$dist/bin/$binary" "$work/payload/usr/bin/$binary"
 done
 install -m 0644 "$root/packaging/systemd/heraclitusdb.service" "$work/payload/usr/lib/systemd/system/"
 install -m 0644 "$root/packaging/heraclitus.toml" "$work/payload/etc/heraclitusdb/"
 install -m 0644 "$root/LICENSE" "$work/payload/usr/share/doc/heraclitusdb/copyright"
+install -m 0644 "$root/GPL-EXCEPTION.md" "$work/payload/usr/share/doc/heraclitusdb/GPL-EXCEPTION.md"
 install -m 0644 "$dist/RELEASE_NOTES.md" "$dist/build-manifest.json" "$work/payload/usr/share/doc/heraclitusdb/"
 install -m 0644 "$root/packaging/README.md" "$work/payload/usr/share/doc/heraclitusdb/"
 cat > "$work/debian/control" <<EOF

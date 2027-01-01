@@ -59,6 +59,12 @@ A alternativa, se não quiser migrar agora, é fixar `storage_format = "legacy"`
 O formato em disco não muda, e `rollback_supported` é verdadeiro. O que muda são os
 valores por omissão e os módulos: leia o [guia de migração](../md/MIGRACAO_v4.md) antes.
 
+## Da versão 4 para a 5
+
+O formato em disco não muda. Voltar para a 4 é possível enquanto não houver bancos novos, usuários
+criados em execução, arquivos em partes nem prazos de guarda: a 4 não os conhece. As
+[notas da versão 5](../md/RELEASE_NOTES_v5.0.0.md) dizem o que mais muda.
+
 ## Sequência num nó único
 
 Com o instalador, atualizar é instalar outra vez. Ele confere o pacote, guarda os
@@ -67,10 +73,6 @@ programas anteriores ao lado e não toca nos dados, na configuração nem nas cr
 ```bash
 sudo sh instalar.sh --versao v6.0.0                                     # ESCREVE
 heraclitus-qualifier doctor --config /etc/heraclitusdb/heraclitus.toml
-```
-
-```powershell
-.\instalar.ps1 -Versao v6.0.0                                            # ESCREVE
 ```
 
 O `doctor` vem no pacote de cada release, em `bin/`, e apanha o caso em que a versão nova renomeou ou passou a exigir uma chave de

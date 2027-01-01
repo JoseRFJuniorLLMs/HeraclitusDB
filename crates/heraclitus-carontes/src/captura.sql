@@ -3,7 +3,7 @@
 -- Leia antes de correr. Isto cria, no esquema `heraclitus`, uma tabela de saída e
 -- uma função de trigger. Cada linha alterada nas tabelas escolhidas entra na tabela
 -- de saída dentro da mesma transação: se ela for desfeita, não sai nada. O
--- heraclitus-intake lê essa tabela, grava no HeraclitusDB e só então apaga a linha.
+-- heraclitus-carontes lê essa tabela, grava no HeraclitusDB e só então apaga a linha.
 
 create schema if not exists heraclitus;
 
@@ -23,6 +23,10 @@ create table if not exists heraclitus.outbox (
     -- nulo para voltar a tentar.
     error text
 );
+
+-- Para juntar as linhas de cada transação sem varrer a tabela, por maior que ela
+-- esteja depois de uma paragem.
+create index if not exists outbox_tx on heraclitus.outbox (tx, id);
 
 create or replace function heraclitus.capture() returns trigger
 language plpgsql security definer set search_path = pg_catalog as $$

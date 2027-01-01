@@ -29,7 +29,7 @@ fn a_idade_sela_uma_vez_e_um_segmento_vazio_nunca_gera_ficheiro() {
     let s = log
         .selar_se_mais_antigo(Duration::from_millis(50))
         .unwrap()
-        .expect("o registo mais antigo passou a idade");
+        .expect("o registro mais antigo passou a idade");
     assert_eq!((s.first_lsn, s.last_lsn, s.record_count), (0, 6, 7));
     assert!(log.selar_se_mais_antigo(Duration::ZERO).unwrap().is_none());
     assert_eq!(segmentos(dir.path()), 2);

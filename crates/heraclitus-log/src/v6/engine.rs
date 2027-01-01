@@ -548,6 +548,19 @@ impl V6Log {
             ));
         }
 
+        // Auditoria 2027-01-01: manifestos perdidos com só PACKED em disco.
+        // A reconciliação de órfãos só sabe reconstruir a partir de RAW
+        // selados; sem manifesto e sem RAW, o catálogo nascia vazio, o head
+        // voltava a 0 e os LSNs eram reutilizados sobre dados duráveis —
+        // bifurcação silenciosa. Recusar é a única resposta honesta.
+        if loaded_manifest.is_none() && !inventory.packed.is_empty() && inventory.raw.is_empty() {
+            return Err(corrupt(
+                "hrkl v6 boot",
+                "manifests missing but PACKED segments exist and no RAW generation \
+                 to reconcile from; refusing to open an empty database over durable data",
+            ));
+        }
+
         let namespace = match &loaded_manifest {
             Some(m) => m.storage_namespace_id,
             None => discover_namespace(&inventory)?.unwrap_or_else(|| new_namespace(&root)),
@@ -1767,7 +1780,15 @@ impl V6Log {
                     if seg_to <= seg_from {
                         continue;
                     }
-                    let rows = reader.scan_lsn_range(seg_from, seg_to - 1, &mut counters)?;
+                    // Auditoria 2027-01-01, achado #2: `max` também limita
+                    // este ramo. LSNs são contíguos dentro do segmento
+                    // (`exigir_janela_completa` impõe-no), logo os próximos
+                    // `restam` registos são `[seg_from, seg_from+restam)`.
+                    // Sem isto, cada janela de replay descomprimia o resto
+                    // do segmento inteiro — quadrático no boot.
+                    let restam = (max - out.len()) as u64;
+                    let hi = (seg_to - 1).min(seg_from.saturating_add(restam - 1));
+                    let rows = reader.scan_lsn_range(seg_from, hi, &mut counters)?;
                     for (lsn, hlc, payload) in rows {
                         out.push((lsn, ler(lsn, hlc, &payload)?));
                         contar(&mut max, out.len(), payload.len());
@@ -3137,7 +3158,7 @@ impl V6Log {
     ) -> Result<(Lsn, Arc<Episode>), HeraclitusError> {
         self.append_inner_locked(state, vec![episode], expected_lsn)?
             .pop()
-            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
     /// Grava e publica os episódios numa só escrita; devolve o LSN de cada um e o
@@ -4608,7 +4629,7 @@ mod tests {
         assert_eq!(
             log.read(0).unwrap().unwrap().1.content,
             b"payload-0".to_vec(),
-            "a leitura do primeiro registo não pode depender do fim do ficheiro"
+            "a leitura do primeiro registro não pode depender do fim do ficheiro"
         );
         assert!(
             log.verify_sealed(IntegrityLevel::Physical).is_err(),
@@ -4810,7 +4831,7 @@ mod tests {
         // Sem pelo menos um segmento com 2+ registos o teste seria vazio.
         assert!(
             manifest.segments_v2.iter().any(|s| s.record_count >= 2),
-            "a montagem tem de produzir segmentos com varios registos"
+            "a montagem tem de produzir segmentos com varios registros"
         );
 
         // Para todo o `to`, [0, to) tem exactamente `to` registos, 0..to-1.
@@ -4846,6 +4867,85 @@ mod tests {
         let capped = log.scan_capped(3, 40, 5).unwrap();
         let lsns: Vec<Lsn> = capped.iter().map(|(l, _)| *l).collect();
         assert_eq!(lsns, vec![3, 4, 5, 6, 7]);
+    }
+
+    /// Auditoria 2027-01-01, achado #2: o ramo PACKED de `scan_capped`
+    /// ignorava `max` e pedia o segmento inteiro ao `scan_lsn_range` —
+    /// cada janela de replay descomprimia o resto do segmento (quadrático;
+    /// boot de 2m46s com 20M). Uma janela de 5 tem de descomprimir só os
+    /// blocos que contêm esses 5 registos, não o segmento todo.
+    #[test]
+    fn scan_capped_packed_respeita_max_sem_descomprimir_segmento_inteiro() {
+        let dir = tempfile::tempdir().unwrap();
+        // Segmento grande e único: 40000 registos PACKED (vários blocos de
+        // 256 KiB; a janela tem de descomprimir ~1 bloco, não todos).
+        let log = V6Log::open(dir.path(), 1 << 26, FsyncPolicy::Always).unwrap();
+        let n: u64 = 40000;
+        for i in 0..n {
+            log.append(event(i)).unwrap();
+        }
+        log.seal_active().unwrap();
+        assert!(!log
+            .pack_pending(PackingProfile::Balanced)
+            .unwrap()
+            .is_empty());
+        assert!(log
+            .manifest()
+            .segments_v2
+            .iter()
+            .all(|s| s.active().unwrap().layout == PhysicalLayout::Packed));
+
+        let (tudo, cont_tudo) = log.varrer_com_contadores(0, n, usize::MAX).unwrap();
+        assert_eq!(tudo.len() as u64, n);
+        let (janela, cont_janela) = log.varrer_com_contadores(0, n, 5).unwrap();
+        assert_eq!(janela.len(), 5);
+        assert!(
+            cont_janela.bytes_decompressed * 4 < cont_tudo.bytes_decompressed,
+            "janela de 5 descomprimiu {} B contra {} B do segmento inteiro: \
+             max não está a limitar o ramo PACKED",
+            cont_janela.bytes_decompressed,
+            cont_tudo.bytes_decompressed
+        );
+    }
+
+    /// Auditoria 2027-01-01: perda dos manifestos com só segmentos PACKED
+    /// em disco abria uma base "vazia" (head 0) reutilizando LSNs —
+    /// bifurcação silenciosa sobre dados duráveis. Sem manifesto e sem RAW
+    /// para reconciliar, o boot tem de recusar, nunca inventar vazio.
+    #[test]
+    fn sem_manifestos_com_so_packed_recusa_abrir_vazio() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        for i in 0..20 {
+            log.append(event(i)).unwrap();
+        }
+        log.seal_active().unwrap();
+        assert!(!log
+            .pack_pending(PackingProfile::Balanced)
+            .unwrap()
+            .is_empty());
+        drop(log);
+
+        // Perde manifestos e as gerações RAW; sobra só o PACKED.
+        std::fs::remove_dir_all(dir.path().join(MANIFESTS_DIR)).unwrap();
+        let segments = dir.path().join(SEGMENTS_DIR);
+        for entrada in std::fs::read_dir(&segments).unwrap().flatten() {
+            let nome = entrada.file_name().to_string_lossy().into_owned();
+            if nome.contains(".raw.") || nome.contains(".active.") {
+                std::fs::remove_file(entrada.path()).unwrap();
+            }
+        }
+        assert!(
+            std::fs::read_dir(&segments)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".packed.")),
+            "a montagem tem de deixar um PACKED"
+        );
+        assert!(
+            V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).is_err(),
+            "sem manifestos e só com PACKED, abrir vazio reutiliza LSNs"
+        );
     }
 
     /// Soma o tamanho de todos os `.hrkl` de um directório de segmentos.
@@ -4895,7 +4995,7 @@ mod tests {
         let tamanho_primeiro = primeiro.active().unwrap().physical_size;
         assert!(
             primeiro.record_count >= 3 * JANELA as u64,
-            "o primeiro segmento tem de ter muito mais do que uma janela ({} registos)",
+            "o primeiro segmento tem de ter muito mais do que uma janela ({} registros)",
             primeiro.record_count
         );
         let (linhas, contadores) = log.varrer_com_contadores(0, head, JANELA).unwrap();
@@ -5111,7 +5211,7 @@ mod tests {
         assert_eq!(
             lsns,
             (0..head).collect::<Vec<Lsn>>(),
-            "a varredura podada perdeu os registos que estavam na cauda"
+            "a varredura podada perdeu os registros que estavam na cauda"
         );
     }
 
@@ -5548,7 +5648,7 @@ mod tests {
         assert_eq!(
             log.head(),
             12,
-            "registos duraveis ficaram inacessiveis por causa do toco"
+            "registros duraveis ficaram inacessiveis por causa do toco"
         );
         assert_eq!(
             log.read(0).unwrap().unwrap().1.content,

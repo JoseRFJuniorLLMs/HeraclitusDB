@@ -100,7 +100,7 @@ fn main() {
 
         let bytes = (tam * voltas) as f64;
         let rotulo = if tam == 487 {
-            " (registo medio real)"
+            " (registro medio real)"
         } else {
             ""
         };
@@ -131,7 +131,7 @@ fn main() {
     }
     let por_reg_hw = t.elapsed().as_secs_f64() / voltas as f64;
 
-    println!("\n  Traducao para 20 000 000 de registos de 487 B (uma passagem):");
+    println!("\n  Traducao para 20 000 000 de registros de 487 B (uma passagem):");
     println!(
         "    tabela : {:>7.1} s de CPU so em CRC",
         por_reg_tab * 20e6

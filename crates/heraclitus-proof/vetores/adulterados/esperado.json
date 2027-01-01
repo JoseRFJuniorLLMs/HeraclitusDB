@@ -3,43 +3,43 @@
   "ficheiro": "adulterados/texto-trocado.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 1: o LSN 0 não está no estado assinado"
+  "diz": "registro 1: o LSN 0 não está no estado assinado"
  },
  {
   "ficheiro": "adulterados/atributo-trocado.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 1"
+  "diz": "registro 1"
  },
  {
   "ficheiro": "adulterados/lsn-trocado.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 2: o LSN 3"
+  "diz": "registro 2: o LSN 3"
  },
  {
   "ficheiro": "adulterados/lsn-fora-do-estado.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 2: o LSN 200"
+  "diz": "registro 2: o LSN 200"
  },
  {
   "ficheiro": "adulterados/caminhos-trocados.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 1"
+  "diz": "registro 1"
  },
  {
   "ficheiro": "adulterados/no-a-mais.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 1"
+  "diz": "registro 1"
  },
  {
   "ficheiro": "adulterados/no-a-menos.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "registo 1"
+  "diz": "registro 1"
  },
  {
   "ficheiro": "adulterados/registo-repetido.json",
@@ -51,7 +51,7 @@
   "ficheiro": "adulterados/sem-registos.json",
   "chave": "chave.txt",
   "saida": 1,
-  "diz": "nenhum registo"
+  "diz": "nenhum registro"
  },
  {
   "ficheiro": "adulterados/bytes-a-mais.json",

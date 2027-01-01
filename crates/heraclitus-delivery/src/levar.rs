@@ -175,14 +175,14 @@ impl<D: Destino> Entrega<'_, D> {
             None => 0,
             Some(m) if m.database != base => {
                 return Err(Falha::Fatal(format!(
-                    "este destino já recebeu registos da base {}, e o servidor é a {base}",
+                    "este destino já recebeu registros da base {}, e o servidor é a {base}",
                     m.database
                 )))
             }
             Some(m) if m.lsn >= proximo => {
                 return Err(Falha::Fatal(format!(
-                    "já se entregou até ao LSN {}, e a base só tem {proximo} registos: foi \
-                     restaurada de uma cópia mais antiga? O destino tem registos que ela já não tem",
+                    "já se entregou até ao LSN {}, e a base só tem {proximo} registros: foi \
+                     restaurada de uma cópia mais antiga? O destino tem registros que ela já não tem",
                     m.lsn
                 )))
             }
@@ -198,15 +198,15 @@ impl<D: Destino> Entrega<'_, D> {
             let r = Self::receber(&mut fio).await?;
             if r.lsn != m.lsn {
                 return Err(Falha::Fatal(format!(
-                    "esta credencial deixou de ver o último registo entregue, o do LSN {}: não se \
+                    "esta credencial deixou de ver o último registro entregue, o do LSN {}: não se \
                      consegue saber se a base ainda é a mesma",
                     m.lsn
                 )));
             }
             if r.event_id != m.event_id {
                 return Err(Falha::Fatal(format!(
-                    "o registo do LSN {} já não é o que se entregou: a base foi restaurada ou \
-                     refeita. O destino tem registos que ela já não tem",
+                    "o registro do LSN {} já não é o que se entregou: a base foi restaurada ou \
+                     refeita. O destino tem registros que ela já não tem",
                     m.lsn
                 )));
             }
@@ -271,7 +271,7 @@ impl<D: Destino> Entrega<'_, D> {
     ) -> Result<Registo, Falha> {
         match fio.message().await {
             Ok(Some(m)) => Registo::ler(&m.episode_json)
-                .map_err(|e| Falha::Fatal(format!("o servidor mandou um registo ilegível: {e}"))),
+                .map_err(|e| Falha::Fatal(format!("o servidor mandou um registro ilegível: {e}"))),
             Ok(None) => Err(passa("o servidor fechou a ligação")),
             Err(s) => Err(passa(s.message())),
         }
@@ -366,16 +366,16 @@ impl<D: Destino> Entrega<'_, D> {
                 return Err(passa("lote inesperado"));
             };
             if self.opcoes.park_after.is_some_and(|n| vezes >= n) {
-                tracing::error!(lsn = r.lsn, motivo = %motivo, "registo posto de parte");
+                tracing::error!(lsn = r.lsn, motivo = %motivo, "registro posto de parte");
                 self.destino.recusar(r, &motivo, ate).await?;
                 self.aviso.de_parte(r.lsn, &motivo).await;
                 return Ok(());
             }
             tracing::error!(
                 lsn = r.lsn, motivo = %motivo, vezes,
-                "o destino recusa este registo; nada passa à frente dele"
+                "o destino recusa este registro; nada passa à frente dele"
             );
-            let m = format!("o destino recusa o registo do LSN {}: {motivo}", r.lsn);
+            let m = format!("o destino recusa o registro do LSN {}: {motivo}", r.lsn);
             self.aviso.falhou(&m).await;
             espera.dormir(None).await;
             match self.insistir(lote, ate).await {

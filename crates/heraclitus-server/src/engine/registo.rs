@@ -64,7 +64,7 @@ impl Engine {
             .unwrap_or_default();
         for (lsn, e) in linhas {
             let mau = |erro: serde_json::Error| {
-                HeraclitusError::Serialization(format!("registo do servidor no LSN {lsn}: {erro}"))
+                HeraclitusError::Serialization(format!("registro do servidor no LSN {lsn}: {erro}"))
             };
             match &e.kind {
                 EventKind::Custom(k) if k == BANCO_KIND => {
@@ -99,7 +99,7 @@ impl Engine {
     ) -> Result<Lsn, HeraclitusError> {
         if self.log.v6_arc().is_none() {
             return Err(HeraclitusError::Config(
-                "o registo de bancos e utilizadores precisa do formato v6; migre a base primeiro"
+                "o registro de bancos e usuários precisa do formato v6; migre a base primeiro"
                     .into(),
             ));
         }
@@ -184,8 +184,8 @@ impl Engine {
     ) -> Result<Lsn, HeraclitusError> {
         let mut u = self.registo()?.utilizadores.remove(nome).ok_or_else(|| {
             HeraclitusError::Config(format!(
-                "o utilizador '{nome}' não está no registo; os da configuração mudam-se no \
-                 ficheiro de credenciais"
+                "o usuário '{nome}' não está no registro; os da configuração mudam-se no \
+                 arquivo de credenciais"
             ))
         })?;
         mudar(&mut u);

@@ -939,12 +939,7 @@ impl PrivacyState {
             end,
             |error| PrivacyError::Storage(error.to_string()),
             |lsn, episode| {
-                if episode
-                    .attrs
-                    .get("compliance.generated")
-                    .map(String::as_str)
-                    != Some("true")
-                {
+                if !crate::varrimento::e_episodio_de_compliance(&episode) {
                     return Ok(());
                 }
                 match episode.kind.label().as_str() {

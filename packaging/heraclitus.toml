@@ -8,7 +8,7 @@
 
 data_dir = "/var/lib/heraclitusdb"
 
-# Cada registo é cifrado no disco. É também o que permite apagar uma pessoa sem
+# Cada registro é cifrado no disco. É também o que permite apagar uma pessoa sem
 # reescrever o histórico: destrói-se a chave dela. As chaves ficam em
 # <data_dir>/keys; guarde uma cópia noutro sítio com `heraclitus backup keys`.
 # Ligar isto numa base que já existe não cifra o que lá está: ver `migrate-encrypt`.

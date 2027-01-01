@@ -154,6 +154,24 @@ pub(super) fn chave_por_usar(chave: &str) -> Condicao {
     }
 }
 
+/// Atributo sintético da condição de dedupe por id do episódio: não é um
+/// atributo gravado, avalia-se pelo índice de grafo (id → LSN).
+pub(crate) const EPISODE_ID_ATTR: &str = "_episode_id";
+
+/// "Grava só se este episódio ainda não gravou nada." É o que torna um
+/// retry depois de um timeout ambíguo seguro mesmo sem chave de
+/// idempotência do cliente: o mesmo episódio, repetido, é recusado no
+/// apply em todos os nós (auditoria recursiva 2027-01-01, #8).
+#[cfg(feature = "replication")]
+pub(crate) fn episodio_por_gravar(id: &heraclitus_core::EventId) -> Condicao {
+    Condicao {
+        atributo: EPISODE_ID_ATTR.into(),
+        valor: id.to_string(),
+        ultimo: None,
+        alcance: Vec::new(),
+    }
+}
+
 impl Engine {
     /// Uma condição que o índice sabe avaliar. Confere-se ao receber o pedido: com
     /// réplicas, um erro ao aplicar não recusava o pedido, parava todos os nós.
@@ -172,19 +190,34 @@ impl Engine {
         Ok(())
     }
 
+    /// O LSN onde este episódio já gravou, se gravou (índice de grafo).
+    pub(crate) fn lsn_do_episodio(&self, id: &heraclitus_core::EventId) -> Option<Lsn> {
+        self.graph
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lsn_of(id)
+    }
+
     /// O LSN da última versão que conta para `c`, ou `None` se não há nenhuma.
     pub(crate) fn ultima_versao(&self, c: &Condicao) -> Result<Option<Lsn>, HeraclitusError> {
+        if c.atributo == EPISODE_ID_ATTR {
+            // Dedupe por id: quem responde é o grafo, não o índice de
+            // atributos. Um id ilegível nunca gravou.
+            return Ok(c
+                .valor
+                .parse::<heraclitus_core::EventId>()
+                .ok()
+                .and_then(|id| self.lsn_do_episodio(&id))
+                // O grafo de cada nó só perde o que a retenção levou quando o nó limpa
+                // o disco. A resposta tem de ser a mesma em todos, logo à ordem.
+                .filter(|lsn| !self.descartado(*lsn)));
+        }
         if self.attr_incompleto() {
             return Err(HeraclitusError::NotReady(
                 "este servidor arrancou sem índices e não consegue avaliar condições".into(),
             ));
         }
-        let lsns = self
-            .attr
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .lookup(&c.atributo, &c.valor)
-            .to_vec();
+        let lsns = self.no_indice(|i| i.lookup(&c.atributo, &c.valor).to_vec())?;
         for lsn in lsns.into_iter().rev() {
             // Sem alcance conta qualquer um, e não é preciso lê-lo.
             let conta =
@@ -363,7 +396,7 @@ impl Engine {
         }
         if repetidos.len() != episodios.len() {
             return Err(HeraclitusError::Query(format!(
-                "{} dos {} registos deste lote já foram gravados por outro pedido",
+                "{} dos {} registros deste lote já foram gravados por outro pedido",
                 repetidos.len(),
                 episodios.len()
             )));
@@ -421,7 +454,7 @@ impl Engine {
                 e => e,
             })?
             .pop()
-            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
     pub(super) fn notario(&self) -> Result<&Notario, HeraclitusError> {
@@ -444,7 +477,7 @@ impl Engine {
         let log = self.log.so_v6()?;
         let lsns = self.com_declaracoes(lsns, Lsn::MAX)?;
         let Some(ultimo) = lsns.iter().max() else {
-            return Err(HeraclitusError::Query("nenhum registo pedido".into()));
+            return Err(HeraclitusError::Query("nenhum registro pedido".into()));
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;
@@ -467,7 +500,10 @@ impl Engine {
                 let mut r = serde_json::json!({
                     "path": caminho.iter().map(|h| hex(h)).collect::<Vec<_>>(),
                 });
-                match registo.descartado {
+                // O que a retenção mandou sair não sai por aqui, mesmo que o disco ainda
+                // o tenha.
+                let saiu = self.descartado(registo.lsn);
+                match registo.descartado.or_else(|| saiu.then(|| registo.folha())) {
                     Some(folha) => {
                         r["discarded"] = serde_json::json!({
                             "lsn": registo.lsn,
@@ -476,7 +512,7 @@ impl Engine {
                     }
                     None => r["record"] = b64(&registo.canonico).into(),
                 }
-                if let Some(a) = registo.abertura {
+                if let Some(a) = registo.abertura.filter(|_| !saiu) {
                     r["opening"] = serde_json::json!({
                         "salt": hex(&a.sal),
                         "record": b64(&a.canonico),
