@@ -23,6 +23,31 @@ defaults:
   decision: deny
 
 rules:
+  # ── aprovação humana ──────────────────────────────────────────────────────
+  #
+  # Ver a ressalva no README deste exemplo: o binding da aprovação inclui
+  # `issued_at`/`expires_at`, que o gateway regenera a cada pedido, portanto o
+  # retry só é aceite se cair no mesmo segundo UNIX. Está aqui para a superfície
+  # ficar exercitada, não porque o fluxo esteja pronto para uma demonstração.
+  #
+  # Vem antes de `consultar-documentacao` porque vale a primeira regra que serve.
+  - id: exige-aprovacao
+    match:
+      tool: query-docs
+      conditions:
+        - field: libraryId
+          op: eq
+          value: "/segredo/interno"
+    decision: require_approval
+    reason_code: BIBLIOTECA_RESTRITA
+    # Sem `roles` o motor recusa carregar a política, e faz bem: um
+    # `require_approval` que qualquer pessoa pode satisfazer não é uma aprovação,
+    # é um clique. `approver` é o papel que a SPEC-0076 §28 separa de propósito
+    # de `policy_admin` — quem aprova não deve ser quem escreve a regra.
+    approval:
+      roles: ["approver"]
+      ttl_seconds: 300
+
   # ── o caminho normal ──────────────────────────────────────────────────────
   - id: resolver-biblioteca
     match:
@@ -68,24 +93,3 @@ rules:
       tool: apagar_tudo
     decision: deny
     reason_code: TOOL_PROIBIDA
-
-  # ── aprovação humana ──────────────────────────────────────────────────────
-  #
-  # Ver a ressalva no README deste exemplo: o binding da aprovação inclui
-  # `issued_at`/`expires_at`, que o gateway regenera a cada pedido, portanto o
-  # retry só é aceite se cair no mesmo segundo UNIX. Está aqui para a superfície
-  # ficar exercitada, não porque o fluxo esteja pronto para uma demonstração.
-  - id: exige-aprovacao
-    match:
-      tool: query-docs
-      fields:
-        libraryId: "/segredo/interno"
-    decision: require_approval
-    reason_code: BIBLIOTECA_RESTRITA
-    # Sem `roles` o motor recusa carregar a política, e faz bem: um
-    # `require_approval` que qualquer pessoa pode satisfazer não é uma aprovação,
-    # é um clique. `approver` é o papel que a SPEC-0076 §28 separa de propósito
-    # de `policy_admin` — quem aprova não deve ser quem escreve a regra.
-    approval:
-      roles: ["approver"]
-      ttl_seconds: 300

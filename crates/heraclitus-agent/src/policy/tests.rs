@@ -572,3 +572,44 @@ rules:
         assert!(com(v.clone()).blocks(), "{v} passou");
     }
 }
+
+/// O que se publica como exemplo tem de carregar: quem o copia conta com isso.
+#[test]
+fn os_exemplos_publicados_carregam() {
+    let raiz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let ler = |p: &str| {
+        std::fs::read_to_string(raiz.join(p))
+            .unwrap_or_else(|e| panic!("{p}: {e}"))
+            .replace('\r', "")
+    };
+    let mut todos = vec![(
+        "agent-policy.yaml",
+        ler("examples/agent-black-box/agent-policy.yaml"),
+    )];
+    for p in [
+        "docs/agent/policy.md",
+        "docs/md/black-box-in-action.md",
+        "docs/md/SPEC-new/SPEC-0075-Agent-Policy-Gateway.md",
+    ] {
+        let texto = ler(p);
+        let blocos = texto.split("```yaml\n").skip(1);
+        let blocos = blocos.map(|b| b.split("\n```").next().unwrap_or_default());
+        let inteiras = blocos.filter(|b| b.contains("agent-policy-v1") && b.contains("rules:"));
+        todos.extend(inteiras.map(|b| (p, b.to_string())));
+    }
+    assert!(todos.len() >= 3, "só {} exemplos", todos.len());
+    let e = DeterministicAgentPolicyEngine::parse(&todos[0].1).unwrap();
+    for (qual, pede) in [("/segredo/interno", true), ("/tokio-rs/tokio", false)] {
+        let campos = [("libraryId", PolicyValueV1::Str(qual.into()))];
+        let d = e
+            .evaluate(&input("context7", "query-docs", &campos))
+            .decision;
+        let pediu = matches!(d, AgentPolicyDecisionV1::RequireApproval { .. });
+        assert_eq!(pediu, pede, "{qual}: {d:?}");
+    }
+    for (p, texto) in todos {
+        if let Err(e) = AgentPolicyDocument::parse(&texto) {
+            panic!("{p}: {e}\n{texto}");
+        }
+    }
+}
