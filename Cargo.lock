@@ -3371,6 +3371,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-carontes"
+version = "4.1.0"
+dependencies = [
+ "axum 0.7.9",
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-proto",
+ "heraclitus-server",
+ "ring",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "ulid",
+]
+
+[[package]]
 name = "heraclitus-case"
 version = "4.1.0"
 dependencies = [
@@ -3604,33 +3631,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "heraclitus-intake"
-version = "4.1.0"
-dependencies = [
- "axum 0.7.9",
- "blake3",
- "clap",
- "heraclitus-client",
- "heraclitus-core",
- "heraclitus-log",
- "heraclitus-proof",
- "heraclitus-proto",
- "heraclitus-server",
- "ring",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
- "tracing",
- "tracing-subscriber",
- "ulid",
 ]
 
 [[package]]

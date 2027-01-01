@@ -167,8 +167,8 @@ def correr(base, trabalho):
     for comando in (
         "heraclitus signing show /var/lib/heraclitusdb",
         "openssl rand -hex 32 | tr -d '\\n' > saude.token; heraclitus-server --credential-hash-stdin < saude.token",
-        "heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
-        "heraclitus-auditor --help; heraclitus-intake http --help; heraclitus-intake postgres --help",
+        "heraclitus-carontes postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
+        "heraclitus-auditor --help; heraclitus-carontes http --help; heraclitus-carontes postgres --help",
     ):
         r = shell(comando)
         conferir(r.returncode == 0, comando[:90], r.stderr[-300:])

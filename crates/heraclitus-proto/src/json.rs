@@ -1,5 +1,5 @@
 //! Um evento em JSON, para quem não fala gRPC. É o mesmo formato na entrada HTTP
-//! do servidor e na fila do `heraclitus-intake`.
+//! do servidor e na fila do `heraclitus-carontes`.
 
 use crate::v1::{AppendBatchRequest, AppendRequest, Expect};
 use base64::{engine::general_purpose::STANDARD, Engine};
