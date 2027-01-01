@@ -56,7 +56,7 @@ members = [
 exclude = ["sdk/python-embedded", "fuzz"]
 
 [workspace.package]
-version = "4.0.0"
+version = "4.1.0"
 edition = "2021"
 # Com a permissão adicional de GPL-EXCEPTION.md, que não tem identificador SPDX próprio.
 license = "GPL-2.0-only"
