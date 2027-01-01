@@ -629,7 +629,8 @@ E para apagar, com a credencial de administração:
 db.shred(heraclitusdb.pseudonym(segredo, "123.456.789-01"))
 ```
 
-Destrói a chave daquele titular. O conteúdo dele deixa de ser legível para sempre, o histórico não é
+Quem grava não espera pelo apagamento, mas quem o pede sim: cerca de meio minuto com um milhão de
+registros. Destrói a chave daquele titular. O conteúdo dele deixa de ser legível para sempre, o histórico não é
 reescrito, e todas as provas continuam conferindo. Uma cópia de segurança restaurada não traz a
 pessoa de volta, e o servidor avisa se alguém repuser uma chave antiga. O apagamento fica registrado
 e tem a sua própria prova.

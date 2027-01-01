@@ -584,10 +584,13 @@ class Client:
                 os.remove(provisorio)
         return info
 
-    def admin(self, op, arg=""):
+    def admin(self, op, arg="", *, demora=False):
+        """Uma operação de administração. Com `demora`, espera-se sem prazo: as que
+        leem a base inteira passam dos segundos de `timeout` numa base grande."""
+        prazo = None if demora else self.timeout
         try:
             resp = self._stub.Admin(
-                pb.AdminRequest(op=op, arg=arg), metadata=self._md, timeout=self.timeout
+                pb.AdminRequest(op=op, arg=arg), metadata=self._md, timeout=prazo
             )
             return {"ok": resp.ok, "message": resp.message}
         except grpc.RpcError as e:
@@ -597,7 +600,7 @@ class Client:
         """Crypto-shredding (§3.10): destrói a chave do agente -> o conteúdo
         cifrado desse agente fica permanentemente ilegível. O log não é mutado.
         Requer encryption_at_rest ativo no servidor."""
-        return self.admin(f"shred:{agent_id}")
+        return self.admin(f"shred:{agent_id}", demora=True)
 
     def seal(self):
         """Fecha o segmento atual do log (papel admin). A partir daí cada registro
@@ -609,7 +612,7 @@ class Client:
 
     def verify(self):
         """Verificação criptográfica de integridade (Árvore de Merkle). {ok, message}."""
-        return self.admin("verify")
+        return self.admin("verify", demora=True)
 
     def stats(self):
         """Estatísticas do servidor. {ok, message}."""
