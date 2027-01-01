@@ -275,6 +275,14 @@ fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
 }
 
 impl Segmento {
+    pub(crate) fn nome(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// Sela o snapshot residente num ficheiro novo em `dir` e devolve o
     /// segmento pronto a consultar. Escrita tmp+rename+sync: um crash a meio
     /// deixa no máximo um `.tmp` órfão, nunca um segmento meio-escrito com
