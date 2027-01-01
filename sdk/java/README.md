@@ -10,7 +10,7 @@ mvn -f sdk/java install
 <dependency>
   <groupId>io.github.joserfjuniorllms</groupId>
   <artifactId>heraclitusdb-client</artifactId>
-  <version>5.0.0</version>
+  <version>5.1.0</version>
 </dependency>
 ```
 

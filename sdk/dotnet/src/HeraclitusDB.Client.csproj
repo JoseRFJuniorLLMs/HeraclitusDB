@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>HeraclitusDB</RootNamespace>
     <PackageId>HeraclitusDB.Client</PackageId>
-    <Version>5.0.0</Version>
+    <Version>5.1.0</Version>
     <Description>Cliente do HeraclitusDB, o banco de auditoria que só cresce e se prova</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

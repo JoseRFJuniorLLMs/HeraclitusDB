@@ -3282,7 +3282,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heraclitus-activation"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "arrayvec",
  "heraclitus-core",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-agent"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-agent-gateway"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "axum 0.7.9",
  "heraclitus-agent",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-analytics"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "core_affinity",
  "criterion",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-auditor"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "clap",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-author"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "clap",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-btree"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-carontes"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "axum 0.7.9",
  "blake3",
@@ -3436,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-case"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-core",
  "serde",
@@ -3446,7 +3446,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-cli"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "clap",
@@ -3476,7 +3476,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-client"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-compliance"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "cms",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-content"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-core",
  "serde",
@@ -3538,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-core"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-platform",
  "serde",
@@ -3551,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-crypto"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-delivery"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3590,7 +3590,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-distill"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-core",
  "heraclitus-log",
@@ -3601,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-forensic"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "heraclitus-compliance",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-gpu"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bytemuck",
  "heraclitus-core",
@@ -3630,7 +3630,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-hsm"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "cryptoki",
  "heraclitus-compliance",
@@ -3644,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-http"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-attr"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bincode",
  "heraclitus-core",
@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-graph"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "criterion",
@@ -3684,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-text"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-core",
  "heraclitus-memtable",
@@ -3695,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-vector"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bincode",
  "blake3",
@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-ingestor"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3729,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-log"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -3759,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-manifold"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "criterion",
  "heraclitus-core",
@@ -3770,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-memtable"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "dashmap",
  "heraclitus-core",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-pg"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "rustls",
  "rustls-native-certs",
@@ -3793,7 +3793,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-platform"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "libc",
  "serde",
@@ -3806,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-private"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-proof"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-proto"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "base64 0.22.1",
  "prost",
@@ -3853,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-qualifier"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3870,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-query"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-raft"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bincode",
  "blake3",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-retrieval"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "heraclitus-activation",
  "heraclitus-core",
@@ -3926,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-sentinel"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -3943,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-server"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "arrow-flight",
  "axum 0.7.9",
@@ -3998,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-sim"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bincode",
  "blake3",
@@ -4018,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-telemetry-health"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "blake3",
  "heraclitus-core",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-tier"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-schema 59.3.3",
@@ -4052,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-views"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "bincode",
  "crc32fast",
@@ -4067,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-witness"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "axum 0.7.9",
  "base64 0.22.1",
@@ -4180,7 +4180,7 @@ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hume-ir"
-version = "6.0.0"
+version = "6.0.1"
 dependencies = [
  "cranelift",
  "cranelift-jit",
@@ -4190,11 +4190,11 @@ dependencies = [
 
 [[package]]
 name = "hume-kernel"
-version = "6.0.0"
+version = "6.0.1"
 
 [[package]]
 name = "hume-sketches"
-version = "6.0.0"
+version = "6.0.1"
 
 [[package]]
 name = "hybrid-array"
