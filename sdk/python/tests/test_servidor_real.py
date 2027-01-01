@@ -16,10 +16,14 @@ ADDR = os.environ.get("HERACLITUS_TEST_ADDR")
 pytestmark = pytest.mark.skipif(not ADDR, reason="sem HERACLITUS_TEST_ADDR")
 
 
+def ligar(**mais):
+    ca = os.environ.get("HERACLITUS_TEST_CA")
+    return heraclitusdb.connect(ADDR, root_certificates=Path(ca).read_bytes() if ca else None, **mais)
+
+
 @pytest.fixture
 def db():
-    ca = os.environ.get("HERACLITUS_TEST_CA")
-    with heraclitusdb.connect(ADDR, root_certificates=Path(ca).read_bytes() if ca else None) as c:
+    with ligar() as c:
         yield c
 
 
@@ -111,6 +115,6 @@ def test_ficheiros_em_partes(db, tmp_path):
 def test_outro_banco(db):
     banco = f"p{uuid.uuid4().hex[:8]}"
     assert db.admin("database-create", banco)["ok"]
-    with heraclitusdb.connect(ADDR, database=banco) as c:
+    with ligar(database=banco) as c:
         r = c.append("Nota", "só aqui", agent_id="a", receipt=True)
         assert r["lsn"] == 0
