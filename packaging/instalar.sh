@@ -9,7 +9,7 @@
 #
 #   --completa          a edição com os módulos opcionais (desligados até a configuração os ligar)
 #   --painel            liga o painel em http://127.0.0.1:7475/painel
-#   --versao v4.0.0     em vez da mais recente
+#   --versao v6.0.0     em vez da mais recente
 #   --arquivo ARQ       usa um .tar.gz já baixado, sem rede (o .sha256 ao lado é conferido)
 #   --pasta DIR         instala tudo numa pasta, sem root e sem serviço
 #   --remover           tira o serviço e os programas; os dados e as credenciais ficam
@@ -17,7 +17,8 @@ set -eu
 umask 022
 
 REPO=https://github.com/JoseRFJuniorLLMs/HeraclitusDB
-PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake"
+PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake
+  heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private"
 edicao="" painel=false versao="" arquivo="" pasta="" remover=false
 
 diga() { printf '%s\n' "$*"; }
@@ -77,8 +78,18 @@ fi
 
 # ── O pacote ─────────────────────────────────────────────────────────────────
 
+# Em máquinas endurecidas o /tmp não deixa rodar programas, e o pacote é testado
+# antes de se instalar.
+roda() {
+  printf '#!/bin/sh\nexit 0\n' > "$1/teste" && chmod +x "$1/teste" && "$1/teste" 2>/dev/null
+}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
+if ! roda "$tmp"; then
+  rm -rf "$tmp"
+  tmp=$(TMPDIR=/var/tmp mktemp -d)
+  roda "$tmp" || falhe "nem /tmp nem /var/tmp deixam rodar programas; rode com TMPDIR numa pasta que deixe"
+fi
 
 if [ -n "$arquivo" ]; then
   [ -f "$arquivo" ] || falhe "$arquivo não existe"
@@ -121,7 +132,8 @@ fi
 mkdir -p "$bin"
 for p in $PROGRAMAS; do
   # O de antes fica ao lado, para voltar atrás. A troca é por renomeação: um
-  # servidor a correr continua com o seu.
+  # servidor a correr continua com o seu. As versões antes da 6 têm menos programas.
+  [ -e "$tmp/p/bin/$p" ] || continue
   if [ -e "$bin/$p" ]; then cp -p "$bin/$p" "$bin/$p.anterior"; fi
   install -m 0755 "$tmp/p/bin/$p" "$bin/$p.novo"
   mv -f "$bin/$p.novo" "$bin/$p"

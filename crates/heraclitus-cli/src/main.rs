@@ -1,4 +1,6 @@
 use clap::{Parser, Subcommand};
+use heraclitus_cli::servidor;
+use heraclitus_crypto::assinatura::Guarda;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -77,6 +79,49 @@ enum Cmd {
         /// record from the reported LSN on is lost and its LSNs are reused.
         #[arg(long)]
         accept_loss: bool,
+    },
+    /// Rebuild damaged segments of a stopped database from another copy of the same
+    /// history. A rebuilt segment is only accepted if it is exactly what was written.
+    Repair {
+        data_dir: PathBuf,
+        /// A backup, or the data directory of another server of the cluster. Can be
+        /// repeated. Without it, only what needs no other copy is repaired.
+        #[arg(long)]
+        from: Vec<PathBuf>,
+    },
+    /// The isolated databases of a running server.
+    Database {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Bancos,
+    },
+    /// Who may enter a running server.
+    User {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        #[command(subcommand)]
+        command: servidor::Utilizadores,
+    },
+    /// How long a running server keeps content.
+    Retention {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        /// The database, when it is not the one of the credential.
+        #[arg(long)]
+        database: Option<String>,
+        #[command(subcommand)]
+        command: servidor::Retencao,
+    },
+    /// Send and download large files.
+    File {
+        #[command(flatten)]
+        ligacao: servidor::Ligacao,
+        /// The database, when it is not the one of the credential.
+        #[arg(long)]
+        database: Option<String>,
+        #[command(subcommand)]
+        command: servidor::Ficheiros,
     },
     /// Copy, check and restore a data directory, with the server running or not.
     /// Encryption and signing keys never go in the copy: see `backup keys`.
@@ -199,7 +244,7 @@ enum Cmd {
     /// instaladas. E o caminho para provar interoperabilidade sem por o
     /// sistema a ancorar em producao.
     VerifyToken {
-        /// Ficheiro com o TimeStampToken em DER.
+        /// Arquivo com o TimeStampToken em DER.
         token: PathBuf,
         /// Pasta com as ancoras de confianca do orgao.
         #[arg(long)]
@@ -280,7 +325,7 @@ enum AgentCmd {
     /// 4 PROOF_FAILURE, 5 UNSUPPORTED_VERSION, 6 INCOMPLETE_SELECTION,
     /// 7 ATTESTATION_FAILURE.
     Verify {
-        /// O ficheiro `.zip` do bundle.
+        /// O arquivo `.zip` do bundle.
         bundle: PathBuf,
         /// Saída para automação.
         #[arg(long)]
@@ -303,7 +348,7 @@ enum AgentCmd {
     Export {
         /// Directório de dados (ou o directório do log).
         data_dir: PathBuf,
-        /// Ficheiro `.zip` de destino.
+        /// Arquivo `.zip` de destino.
         #[arg(long)]
         to: PathBuf,
         /// Exportar só este run.
@@ -335,7 +380,7 @@ enum AgentCmd {
     Doctor {
         #[arg(default_value = "./data")]
         data_dir: PathBuf,
-        /// Ficheiro TOML com `[agent_black_box]` e `[agent_gateway]`.
+        /// Arquivo TOML com `[agent_black_box]` e `[agent_gateway]`.
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -413,6 +458,12 @@ enum BackupCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum KeyPlace {
+    File,
+    Hsm,
+}
+
 #[derive(Subcommand)]
 enum SigningCmd {
     /// Print the public key, to hand to auditors and clients by another channel.
@@ -424,10 +475,25 @@ enum SigningCmd {
     },
     /// Replace the key, with the server stopped. The change is signed by both
     /// keys, so whoever trusts the old one follows it to the new one.
+    ///
+    /// Also moves the key to an HSM, or out of it: say where with `--to`.
     Rotate {
         data_dir: PathBuf,
         #[arg(long)]
         signing_dir: Option<PathBuf>,
+        /// Where to create the new key. Without it, where the current one is.
+        #[arg(long, value_enum)]
+        to: Option<KeyPlace>,
+        /// PKCS#11 library of the HSM. Needed if the current key or the new one is
+        /// there.
+        #[arg(long, requires_all = ["hsm_token", "hsm_pin_file"])]
+        hsm_module: Option<PathBuf>,
+        /// Token label, or serial number.
+        #[arg(long, requires = "hsm_module")]
+        hsm_token: Option<String>,
+        /// File with the PIN.
+        #[arg(long, requires = "hsm_module")]
+        hsm_pin_file: Option<PathBuf>,
     },
 }
 
@@ -634,8 +700,44 @@ fn main() {
             SigningCmd::Rotate {
                 data_dir,
                 signing_dir,
-            } => heraclitus_cli::trocar_chave_de_estado(&data_dir, signing_dir.as_deref()),
+                to,
+                hsm_module,
+                hsm_token,
+                hsm_pin_file,
+            } => {
+                let destino = to.map(|t| match t {
+                    KeyPlace::File => Guarda::Ficheiro,
+                    KeyPlace::Hsm => Guarda::Cofre,
+                });
+                let hsm = match (hsm_module, hsm_token, hsm_pin_file) {
+                    (Some(m), Some(t), Some(p)) => heraclitus_cli::abrir_hsm(&m, &t, &p).map(Some),
+                    _ => Ok(None),
+                };
+                hsm.and_then(|h| {
+                    heraclitus_cli::trocar_chave_de_estado_para(
+                        &data_dir,
+                        signing_dir.as_deref(),
+                        destino,
+                        h.as_deref(),
+                    )
+                })
+            }
         },
+        Cmd::Repair { data_dir, from } => {
+            heraclitus_cli::reparar(&data_dir, &from).map_err(|e| e.to_string())
+        }
+        Cmd::Database { ligacao, command } => servidor::bancos(&ligacao, command),
+        Cmd::User { ligacao, command } => servidor::utilizadores(&ligacao, command),
+        Cmd::Retention {
+            ligacao,
+            database,
+            command,
+        } => servidor::retencao(&ligacao, database.as_deref(), command),
+        Cmd::File {
+            ligacao,
+            database,
+            command,
+        } => servidor::ficheiros(&ligacao, database.as_deref(), command),
         Cmd::Backup { command } => match command {
             BackupCmd::Create {
                 data_dir,

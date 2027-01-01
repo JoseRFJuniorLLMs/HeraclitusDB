@@ -254,6 +254,49 @@ fn quem_foi_apagado_continua_apagado_depois_do_restauro() {
     );
 }
 
+/// Uma cópia e um restauro não abrem a outras contas do servidor o que a base fechava.
+#[cfg(unix)]
+#[test]
+fn o_restauro_guarda_as_chaves_so_para_o_dono() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let p = |s: &str| base.path().join(s);
+    let dados = p("dados");
+    let ks = KeyStore::open(dados.join("keys")).unwrap();
+    ChaveDeEstado::abrir_ou_criar(&dados.join("signing"), "heraclitusdb/teste").unwrap();
+    let log = V6Log::open_with_keystore(
+        dados.join("log"),
+        1 << 20,
+        FsyncPolicy::Always,
+        Some(ks.clone()),
+    )
+    .unwrap();
+    log.append(ev("ana", 0)).unwrap();
+    chaves(&dados, &p("cofre")).unwrap();
+    criar(&dados, &p("copias"), false).unwrap();
+    let copia = copias(&p("copias")).remove(0);
+    let com = Chaves {
+        copia: Some(copias(&p("cofre")).remove(0)),
+        aceitar_antigas: true,
+        ..Default::default()
+    };
+    restaurar(&copia, &p("r"), &com, None).unwrap();
+
+    let modo = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(modo(&copia), 0o700);
+    assert_eq!(modo(&p("r")), 0o700);
+    for pasta in ["keys", "signing"] {
+        let pasta = p("r").join(pasta);
+        assert_eq!(modo(&pasta), 0o700, "{}", pasta.display());
+        let ficheiros = copias(&pasta);
+        assert!(!ficheiros.is_empty());
+        for f in ficheiros {
+            assert_eq!(modo(&f), 0o600, "{}", f.display());
+        }
+    }
+    assert!(ler(&p("r"), 0).contains("fictício 0"));
+}
+
 /// O recibo do primeiro apagamento é escrito com uma chave que ainda não existia
 /// quando se copiaram as chaves.
 #[test]
@@ -292,7 +335,9 @@ fn a_copia_tem_de_conter_o_estado_que_alguem_guardou() {
     let k = ChaveDeEstado::abrir_ou_criar(&p("d").join("signing"), "heraclitusdb/teste").unwrap();
     let assinar = |ficheiro: &str| {
         let e = log.estado_duravel().unwrap();
-        let nota = k.assinar_estado(e.tamanho, &e.raiz, e.base, "2026-01-01T00:00:00Z");
+        let nota = k
+            .assinar_estado(e.tamanho, &e.raiz, e.base, "2026-01-01T00:00:00Z")
+            .unwrap();
         std::fs::write(p(ficheiro), nota).unwrap();
     };
     (0..5).for_each(|i| {
@@ -317,4 +362,52 @@ fn a_copia_tem_de_conter_o_estado_que_alguem_guardou() {
     let t = r("r1", "antes").unwrap();
     assert!(t.contains("os 5 registros dele são estes"), "{t}");
     assert!(r("r2", "depois").unwrap_err().contains("é anterior a ele"));
+}
+
+/// Um segmento que o disco estragou volta a partir de uma cópia de segurança, mesmo com
+/// a cifra ligada e a cópia feita antes de se gravar mais.
+#[test]
+fn reparar_com_uma_copia_de_seguranca() {
+    let base = tempfile::tempdir().unwrap();
+    let (dados, destino) = (base.path().join("dados"), base.path().join("copias"));
+    let ks = KeyStore::open(dados.join("keys")).unwrap();
+    let abrir = || {
+        V6Log::open_with_keystore(
+            dados.join("log"),
+            16 << 10,
+            FsyncPolicy::Always,
+            Some(ks.clone()),
+        )
+    };
+    let log = abrir().unwrap();
+    for i in 0..200 {
+        log.append(ev("a", i)).unwrap();
+    }
+    log.pack_pending(PackingProfile::Balanced).unwrap();
+    criar(&dados, &destino, false).unwrap();
+    for i in 200..260 {
+        log.append(ev("a", i)).unwrap();
+    }
+    let certo = log.registos_brutos(0, 260).unwrap();
+    let segmento = log.manifest().segments_v2[1].clone();
+    drop(log);
+    for g in &segmento.generations {
+        let f = dados.join("log").join(&g.location);
+        let mut b = std::fs::read(&f).unwrap();
+        let fim = b.len() - 1;
+        b[fim] ^= 1;
+        b[fim / 2] ^= 1;
+        std::fs::write(&f, b).unwrap();
+    }
+    assert!(abrir().is_err());
+    let e = heraclitus_cli::reparar(&dados, &[])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("POR REPARAR"), "{e}");
+    let copia = copias(&destino);
+    let r = heraclitus_cli::reparar(&dados, &copia).unwrap();
+    assert!(r.contains("reparado"), "{r}");
+    let r = heraclitus_cli::reparar(&dados, &copia).unwrap();
+    assert!(r.contains("nenhum"), "{r}");
+    assert_eq!(abrir().unwrap().registos_brutos(0, 260).unwrap(), certo);
 }

@@ -39,7 +39,7 @@ que data, e o que teve de descobrir sozinho porque o texto não dizia.
 ## Convenções
 
 - `$DATA` — o `data_dir` do serviço.
-- `$BIN` — a pasta dos binários (`D:\HeraclitusDB\bin` no Windows).
+- `$BIN` — a pasta dos binários.
 - Comandos de leitura (`verify`, `storage doctor`, `manifest show`) nunca
   alteram nada e podem correr contra produção a qualquer momento.
 - Comandos que escrevem estão marcados **ESCREVE** no passo respetivo.

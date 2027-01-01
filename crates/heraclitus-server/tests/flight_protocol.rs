@@ -121,6 +121,7 @@ fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuar
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),
             roles: vec![papel],
             scopes: None,
+            databases: None,
         }],
         ..heraclitus_server::modulos::configuracao_com_tudo()
     };

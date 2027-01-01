@@ -154,6 +154,27 @@ def correr(base, trabalho):
         r.returncode == 0 and "falhou" not in r.stdout, "o passeio de exemplo", r.stdout + r.stderr
     )
 
+    # Bancos, utilizadores e prazos: o banco primeiro, que os utilizadores entram nele.
+    bancos, usuarios, prazos = (
+        blocos(seccao(s), "bash")[0].splitlines()
+        for s in ("Um banco por órgão", "Quem pode o quê", "Prazo de guarda")
+    )
+    for linha in bancos[:1] + usuarios + bancos[1:] + prazos:
+        r = shell(linha)
+        conferir(r.returncode == 0, linha, r.stdout[-300:] + r.stderr[-300:])
+
+    (trabalho / "laudo.pdf").write_bytes(os.urandom(9_000_000))
+    enviar, buscar = blocos(seccao("Arquivos grandes"), "bash")[0].splitlines()
+    r = shell(enviar)
+    conferir(r.returncode == 0, enviar, r.stderr[-300:])
+    r = shell(buscar.replace("get 42", "get " + re.search(r"\d+", r.stdout + "0").group()))
+    conferir(
+        r.returncode == 0
+        and (trabalho / "copia.pdf").read_bytes() == (trabalho / "laudo.pdf").read_bytes(),
+        buscar,
+        r.stderr[-300:],
+    )
+
     # As cópias, linha a linha: o nome de cada uma só existe depois de feita.
     for linha in blocos(seccao("Cópias de segurança"), "bash")[0].replace("\\\n", "").splitlines():
         for marca, pasta in (("<cópia>", "copias/dados"), ("<chaves>", "cofre/chaves")):
@@ -164,8 +185,30 @@ def correr(base, trabalho):
     r = shell("heraclitus verify nova")
     conferir(r.returncode == 0, "a base restaurada confere", r.stdout[-400:] + r.stderr[-400:])
 
+    r = shell(blocos(seccao("Dados que nem o servidor lê"), "bash")[0])
+    conferir(
+        r.returncode == 0 and "Pagamento da obra da escola" in r.stdout,
+        "cifrar antes de enviar, e procurar",
+        r.stdout[-300:] + r.stderr[-300:],
+    )
+
+    # Destes precisam de outra máquina ou de outro sistema: confere-se que cada opção
+    # escrita no README existe.
+    for titulo in (
+        "Testemunhas de outra instituição",
+        "Assinatura de quem envia",
+        "Entregar a outros sistemas",
+    ):
+        for linha in "\n".join(blocos(seccao(titulo), "bash")).replace("\\\n", "").splitlines():
+            programa, *resto = linha.split("#")[0].split()
+            sub = [resto[0]] if not resto[0].endswith(".json") else []
+            ajuda = shell(" ".join([programa, *sub, "--help"]))
+            faltam = [o for o in resto if o.startswith("--") and o not in ajuda.stdout]
+            conferir(ajuda.returncode == 0 and not faltam, " ".join([programa, *sub]), str(faltam))
+
     for comando in (
         "heraclitus signing show /var/lib/heraclitusdb",
+        "heraclitus repair nova",
         "openssl rand -hex 32 | tr -d '\\n' > saude.token; heraclitus-server --credential-hash-stdin < saude.token",
         "heraclitus-carontes postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
         "heraclitus-auditor --help; heraclitus-carontes http --help; heraclitus-carontes postgres --help",

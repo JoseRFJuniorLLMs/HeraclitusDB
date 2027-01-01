@@ -22,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const PEDACO: usize = 10_000;
 /// Quantas falhas diferentes se gravam na base por arranque.
 const MAX_GRAVADAS: usize = 100;
+/// De quanto em quanto tempo se vê se a árvore de histórico está por refazer.
+const OLHAR_PELA_ARVORE: Duration = Duration::from_secs(60);
 
 /// O que o vigia viu desde o arranque.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -36,6 +38,8 @@ pub struct Resumo {
     /// Falhas diferentes encontradas. Tem de ser zero.
     pub failures: u64,
     pub last_failure: Option<String>,
+    /// Segmentos refeitos.
+    pub repairs: u64,
     /// Fim da última passagem, em milissegundos desde 1970.
     pub last_pass_ms: Option<u64>,
 }
@@ -65,6 +69,8 @@ impl Drop for Ronda {
 pub struct Ritmo {
     pub intervalo: Duration,
     pub por_segundo: u64,
+    /// Refazer o que estiver estragado, se houver de onde.
+    pub reparar: bool,
 }
 
 impl Vigia {
@@ -85,10 +91,12 @@ impl Vigia {
             "heraclitus_scrub_passes_total {}\n\
              heraclitus_scrub_records_total {}\n\
              heraclitus_scrub_failures {}\n\
+             heraclitus_scrub_repairs_total {}\n\
              heraclitus_scrub_last_pass_timestamp_seconds {}\n",
             r.passes,
             r.records,
             r.failures,
+            r.repairs,
             r.last_pass_ms.unwrap_or(0) / 1000,
         )
     }
@@ -111,13 +119,34 @@ impl Vigia {
             r.last_failure = Some(format!("[{de}, {ate}): {motivo}"));
         });
         if nova {
-            engine.avisar_integridade(de, ate, motivo);
+            engine.avisar_integridade(de, ate, false, motivo);
+        }
+    }
+
+    /// Tenta refazer o segmento onde está `lsn`. `true` se ficou bom.
+    fn reparar(&self, engine: &Engine, lsn: Lsn) -> bool {
+        match engine.reparar(lsn) {
+            Ok(Some(r)) => {
+                let motivo = format!(
+                    "segmento {} refeito; {} registros vieram de outra cópia",
+                    r.segmento, r.trazidos
+                );
+                tracing::warn!(from = r.de, to = r.ate, motivo, "o vigia reparou a base");
+                self.mudar(|s| s.repairs += 1);
+                engine.avisar_integridade(r.de, r.ate, true, &motivo);
+                true
+            }
+            Ok(None) => false,
+            Err(erro) => {
+                tracing::error!(lsn, %erro, "não se conseguiu reparar o segmento");
+                false
+            }
         }
     }
 }
 
-/// Lança o fio do vigia. Com `ritmo` vazio só acaba de construir a árvore de uma
-/// base que ainda não a tinha.
+/// Lança o fio do vigia. Com `ritmo` vazio só trata da árvore: acaba de a construir
+/// numa base que ainda não a tinha, e refá-la se o disco a estragar.
 pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
     if engine.log.format() != StorageFormat::V6 {
         return None;
@@ -132,13 +161,26 @@ pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
             if !construir_arvore(&log, &ordem) {
                 return;
             }
-            let Some(ritmo) = ritmo else { return };
             loop {
                 let inicio = Instant::now();
-                if !passagem(&engine, &log, ritmo, &ordem)
-                    || !esperar(&ordem, ritmo.intervalo.saturating_sub(inicio.elapsed()))
-                {
+                if ritmo.is_some_and(|r| !passagem(&engine, &log, r, &ordem)) {
                     return;
+                }
+                // Entre passagens, olha pela árvore: quem pediu uma prova a uma base
+                // grande com a árvore estragada está à espera de que se refaça.
+                loop {
+                    if log.arvore_por_reparar() {
+                        reparar(&log);
+                    }
+                    let falta = ritmo.map_or(OLHAR_PELA_ARVORE, |r| {
+                        r.intervalo.saturating_sub(inicio.elapsed())
+                    });
+                    if !esperar(&ordem, falta.min(OLHAR_PELA_ARVORE)) {
+                        return;
+                    }
+                    if ritmo.is_some_and(|r| inicio.elapsed() >= r.intervalo) {
+                        break;
+                    }
                 }
             }
         })
@@ -153,6 +195,12 @@ pub fn lancar(engine: &Arc<Engine>, ritmo: Option<Ritmo>) -> Option<Ronda> {
 /// `false`: mandaram parar.
 fn esperar(ordem: &Receiver<()>, quanto: Duration) -> bool {
     ordem.recv_timeout(quanto) == Err(RecvTimeoutError::Timeout)
+}
+
+fn reparar(log: &V6Log) {
+    if let Err(e) = log.reparar_a_arvore() {
+        tracing::error!(error = %e, "a árvore de histórico não se pôde refazer do log");
+    }
 }
 
 fn construir_arvore(log: &V6Log, ordem: &Receiver<()>) -> bool {
@@ -196,6 +244,8 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
     let fim = estado.base + estado.tamanho;
     let mut p = Passagem::nova(estado.base);
     let mut pedaco = PEDACO;
+    // Até onde já se tentou reparar: cada segmento uma vez por volta.
+    let mut tentado = 0;
     while p.proximo() < fim {
         let (de, inicio) = (p.proximo(), Instant::now());
         let max = pedaco.min((fim - de) as usize);
@@ -214,6 +264,13 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
             Err(e) => {
                 let ate = log.fim_do_segmento(de).unwrap_or(de + 1).min(fim);
                 vigia.falha(engine, de, ate, &e.to_string());
+                if ritmo.reparar && de >= tentado {
+                    tentado = ate;
+                    if vigia.reparar(engine, de) {
+                        pedaco = PEDACO;
+                        continue;
+                    }
+                }
                 p.saltar(ate - de);
                 pedaco = PEDACO;
                 1
@@ -226,6 +283,25 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
                 lsn + 1,
                 "o registro não confere com a árvore de histórico",
             );
+            if ritmo.reparar && lsn >= tentado {
+                tentado = log.fim_do_segmento(lsn).unwrap_or(lsn + 1);
+                vigia.reparar(engine, lsn);
+            }
+        }
+        // Uma casca não mexe em raiz nenhuma: só o log diz se foi mandada fazer.
+        for lsn in p.cascas() {
+            if !engine.descartado(lsn) {
+                vigia.falha(
+                    engine,
+                    lsn,
+                    lsn + 1,
+                    "o conteúdo do registro foi retirado sem uma ordem da retenção",
+                );
+                if ritmo.reparar && lsn >= tentado {
+                    tentado = log.fim_do_segmento(lsn).unwrap_or(lsn + 1);
+                    vigia.reparar(engine, lsn);
+                }
+            }
         }
         vigia.mudar(|r| {
             r.records += lidos as u64;
@@ -241,8 +317,9 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
             engine,
             estado.base,
             fim,
-            "os registros estão certos, mas o ficheiro da árvore de histórico não",
+            "os registros estão certos, mas o arquivo da árvore de histórico não",
         );
+        reparar(log);
     }
     vigia.mudar(|r| {
         r.passes += 1;
@@ -255,16 +332,30 @@ fn passagem(engine: &Engine, log: &V6Log, ritmo: Ritmo, ordem: &Receiver<()>) ->
 }
 
 #[cfg(test)]
+const DEPRESSA: Ritmo = Ritmo {
+    intervalo: Duration::from_secs(3600),
+    por_segundo: u64::MAX,
+    reparar: true,
+};
+
+/// Uma volta inteira, já, para os testes.
+#[cfg(test)]
+pub(crate) fn uma_volta(engine: &Engine, reparar: bool) {
+    let ritmo = Ritmo {
+        reparar,
+        ..DEPRESSA
+    };
+    let (_vivo, ordem) = std::sync::mpsc::channel();
+    let log = engine.log.v6_arc().expect("v6");
+    assert!(passagem(engine, &log, ritmo, &ordem));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use heraclitus_core::{Episode, EventKind, HeraclitusConfig};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::Path;
-
-    const DEPRESSA: Ritmo = Ritmo {
-        intervalo: Duration::from_secs(3600),
-        por_segundo: u64::MAX,
-    };
 
     fn abrir(dir: &Path) -> Arc<Engine> {
         let cfg = HeraclitusConfig {
@@ -283,13 +374,7 @@ mod tests {
     }
 
     fn uma_volta(engine: &Engine) {
-        let (_vivo, ordem) = std::sync::mpsc::channel();
-        assert!(passagem(
-            engine,
-            &engine.log.v6_arc().unwrap(),
-            DEPRESSA,
-            &ordem
-        ));
+        super::uma_volta(engine, true);
     }
 
     fn trocar(ficheiro: &Path, onde: impl Fn(&[u8]) -> usize) {
@@ -364,6 +449,20 @@ mod tests {
             .contains("heraclitus_scrub_failures 1"));
     }
 
+    /// Quem mexe no disco pode trocar um registo por uma casca sem mudar raiz nenhuma.
+    #[test]
+    fn um_descarte_sem_ordem_e_um_alarme() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = abrir(dir.path());
+        encher(&engine, 25);
+        let log = engine.log.v6_arc().unwrap();
+        log.descartar(&vec![(3, 5)].try_into().unwrap()).unwrap();
+        uma_volta(&engine);
+        let r = engine.vigia().resumo();
+        assert_eq!(r.failures, 2, "{r:?}");
+        assert!(r.last_failure.unwrap().contains("sem uma ordem"));
+    }
+
     #[test]
     fn a_arvore_estragada_tambem_e_descoberta() {
         let dir = tempfile::tempdir().unwrap();
@@ -376,7 +475,12 @@ mod tests {
         uma_volta(&engine);
         let r = engine.vigia().resumo();
         assert_eq!(r.failures, 1);
-        assert!(r.last_failure.unwrap().contains("o ficheiro da árvore"));
+        assert!(r.last_failure.unwrap().contains("o arquivo da árvore"));
+        // E refaz-se do log: a volta seguinte já não acha nada, nem num arranque novo.
+        drop(engine);
+        let engine = abrir(dir.path());
+        uma_volta(&engine);
+        assert_eq!(engine.vigia().resumo().failures, 0);
     }
 
     #[test]

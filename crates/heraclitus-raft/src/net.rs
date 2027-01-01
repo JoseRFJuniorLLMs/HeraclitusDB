@@ -23,6 +23,7 @@
 use crate::consensus::{
     ConsensusNode, EpisodeStateMachine, HeraclitusRaft, MemRaftLog, NodeId, TypeConfig,
 };
+use crate::entrega::ComEntrega;
 use heraclitus_log::AnyLog;
 use openraft::error::{InstallSnapshotError, RPCError, RaftError, RemoteError, Unreachable};
 use openraft::network::RPCOption;
@@ -31,7 +32,8 @@ use openraft::raft::{
     VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, RaftNetwork, RaftNetworkFactory};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -63,6 +65,9 @@ enum RaftRpc {
     AppendEntries(AppendEntriesRequest<TypeConfig>),
     Vote(VoteRequest<NodeId>),
     InstallSnapshot(InstallSnapshotRequest<TypeConfig>),
+    /// O pedido é para outro grupo do nó. Um nó antigo não o sabe ler e fecha a
+    /// ligação, em vez de o entregar ao grupo errado.
+    NoGrupo(String, Box<RaftRpc>),
 }
 
 /// Resposta correspondente (inclui o `RaftError` remoto, também serializável).
@@ -73,6 +78,37 @@ enum RaftRpcResp {
     InstallSnapshot(
         Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>,
     ),
+    /// Este nó não tem o grupo aberto (ainda, ou porque está suspenso).
+    SemGrupo,
+}
+
+/// Os grupos de consenso que partilham a porta de um nó, um por banco. O do banco
+/// principal é o que não tem nome: no fio, é igual ao de quando só havia um.
+#[derive(Clone, Default)]
+pub struct Grupos(Arc<RwLock<HashMap<String, Grupo>>>);
+
+type Grupo = (HeraclitusRaft, Arc<AnyLog>);
+
+impl Grupos {
+    pub fn por(&self, nome: &str, raft: HeraclitusRaft, log: Arc<AnyLog>) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        g.insert(nome.into(), (raft, log));
+    }
+
+    pub fn tirar(&self, nome: &str) {
+        let mut g = self.0.write().unwrap_or_else(|e| e.into_inner());
+        g.remove(nome);
+    }
+
+    pub(crate) fn de(&self, nome: &str) -> Option<HeraclitusRaft> {
+        let g = self.0.read().unwrap_or_else(|e| e.into_inner());
+        g.get(nome).map(|(raft, _)| raft.clone())
+    }
+
+    pub(crate) fn log_de(&self, nome: &str) -> Option<Arc<AnyLog>> {
+        let g = self.0.read().unwrap_or_else(|e| e.into_inner());
+        g.get(nome).map(|(_, log)| log.clone())
+    }
 }
 
 // ── enquadramento ───────────────────────────────────────────────────────────
@@ -117,9 +153,19 @@ async fn read_frame<S: tokio::io::AsyncRead + Unpin>(sock: &mut S) -> std::io::R
 
 // ── servidor ────────────────────────────────────────────────────────────────
 
-/// Serve RPCs de raft para o `raft` local sobre um listener já ligado. Uma task
+async fn atender(rpc: RaftRpc, raft: HeraclitusRaft) -> RaftRpcResp {
+    match rpc {
+        RaftRpc::AppendEntries(r) => RaftRpcResp::AppendEntries(raft.append_entries(r).await),
+        RaftRpc::Vote(r) => RaftRpcResp::Vote(raft.vote(r).await),
+        RaftRpc::InstallSnapshot(r) => RaftRpcResp::InstallSnapshot(raft.install_snapshot(r).await),
+        // Um grupo dentro de outro não existe.
+        RaftRpc::NoGrupo(..) => RaftRpcResp::SemGrupo,
+    }
+}
+
+/// Serve RPCs de raft para os grupos locais sobre um listener já ligado. Uma task
 /// por ligação; cada ligação processa um fluxo de pedidos enquadrados.
-pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHandle<()> {
+pub fn serve(listener: TcpListener, grupos: Grupos) -> tokio::task::JoinHandle<()> {
     // Auditoria recursiva 2027-01-01 (#8): este transporte NÃO autentica
     // o par — quem chega à porta injeta Vote/AppendEntries. A config já
     // recusa TCP fora de loopback (produção exige gRPC mTLS); aqui
@@ -158,7 +204,7 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
             // opção continua a servir, só mais devagar. Recusá-la por causa de
             // uma optimização seria trocar latência por indisponibilidade.
             let _ = sock.set_nodelay(true);
-            let raft = raft.clone();
+            let grupos = grupos.clone();
             tokio::spawn(async move {
                 let _vaga = vaga;
                 loop {
@@ -175,14 +221,13 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
                         Ok((r, _)) => r,
                         Err(_) => break,
                     };
-                    let resp = match rpc {
-                        RaftRpc::AppendEntries(r) => {
-                            RaftRpcResp::AppendEntries(raft.append_entries(r).await)
-                        }
-                        RaftRpc::Vote(r) => RaftRpcResp::Vote(raft.vote(r).await),
-                        RaftRpc::InstallSnapshot(r) => {
-                            RaftRpcResp::InstallSnapshot(raft.install_snapshot(r).await)
-                        }
+                    let (grupo, rpc) = match rpc {
+                        RaftRpc::NoGrupo(nome, rpc) => (grupos.de(&nome), *rpc),
+                        rpc => (grupos.de(""), rpc),
+                    };
+                    let resp = match grupo {
+                        Some(raft) => atender(rpc, raft).await,
+                        None => RaftRpcResp::SemGrupo,
                     };
                     let bytes = match bincode::serde::encode_to_vec(&resp, BINCODE_CFG) {
                         Ok(b) => b,
@@ -202,19 +247,21 @@ pub fn serve(listener: TcpListener, raft: HeraclitusRaft) -> tokio::task::JoinHa
 /// Factory de rede TCP: descobre o destino pelo `addr` que vem na membership.
 #[derive(Clone, Default)]
 pub struct TcpNetworkFactory {
-    /// De quanto em quanto tempo dar sinal de vida durante um snapshot.
+    grupo: Arc<str>,
+    /// De quanto em quanto tempo dar sinal de vida durante um envio demorado.
     batimento: std::time::Duration,
 }
 
 impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
-    type Network = TcpConnection;
+    type Network = ComEntrega<TcpConnection>;
 
-    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> TcpConnection {
-        TcpConnection {
+    async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        let fio = TcpConnection {
             target,
             addr: node.addr.clone(),
-            batimento: self.batimento,
-        }
+            grupo: self.grupo.clone(),
+        };
+        ComEntrega::new(fio, self.batimento)
     }
 }
 
@@ -224,7 +271,7 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
 pub struct TcpConnection {
     target: NodeId,
     addr: String,
-    batimento: std::time::Duration,
+    grupo: Arc<str>,
 }
 
 impl TcpConnection {
@@ -256,6 +303,11 @@ impl TcpConnection {
         // servidor deixaria os pedidos a sofrê-lo na ida, que é metade da
         // latência de ida-e-volta que se está a tentar poupar.
         let _ = sock.set_nodelay(true);
+        let rpc = if self.grupo.is_empty() {
+            rpc
+        } else {
+            RaftRpc::NoGrupo(self.grupo.to_string(), Box::new(rpc))
+        };
         let req = bincode::serde::encode_to_vec(&rpc, BINCODE_CFG)
             .map_err(|e| Unreachable::new(&io_err(e)))?;
         write_frame(&mut sock, &req)
@@ -274,20 +326,6 @@ impl TcpConnection {
 }
 
 impl RaftNetwork<TypeConfig> for TcpConnection {
-    async fn full_snapshot(
-        &mut self,
-        vote: openraft::Vote<NodeId>,
-        snapshot: openraft::storage::Snapshot<TypeConfig>,
-        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
-        option: RPCOption,
-    ) -> Result<
-        openraft::raft::SnapshotResponse<NodeId>,
-        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
-    > {
-        let batimento = self.batimento;
-        crate::fotografia::enviar(self, vote, snapshot, cancel, option, batimento).await
-    }
-
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
@@ -360,6 +398,30 @@ pub struct TcpNode {
     pub node: ConsensusNode,
     pub addr: String,
     pub server: tokio::task::JoinHandle<()>,
+    /// Para outros grupos entrarem na mesma porta, com [`entrar_no_grupo_tcp`].
+    pub grupos: Grupos,
+}
+
+/// Junta ao nó mais um grupo de consenso, com o seu log e a sua máquina de estados.
+pub async fn entrar_no_grupo_tcp<LS>(
+    grupos: &Grupos,
+    nome: &str,
+    id: NodeId,
+    log: Arc<AnyLog>,
+    config: Arc<openraft::Config>,
+    store: LS,
+    sm: EpisodeStateMachine,
+) -> Result<ConsensusNode, Box<dyn std::error::Error>>
+where
+    LS: openraft::storage::RaftLogStorage<crate::consensus::TypeConfig>,
+{
+    let rede = TcpNetworkFactory {
+        grupo: nome.into(),
+        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
+    };
+    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
+    grupos.por(nome, raft.clone(), log.clone());
+    Ok(ConsensusNode { id, raft, log })
 }
 
 /// Cria um nó com transporte TCP real, ligando o listener em `bind_addr` (use
@@ -379,15 +441,14 @@ where
 {
     let listener = TcpListener::bind(bind_addr).await?;
     let addr = listener.local_addr()?.to_string();
-    let rede = TcpNetworkFactory {
-        batimento: std::time::Duration::from_millis(config.heartbeat_interval),
-    };
-    let raft = HeraclitusRaft::new(id, config, rede, store, sm).await?;
-    let server = serve(listener, raft.clone());
+    let grupos = Grupos::default();
+    let node = entrar_no_grupo_tcp(&grupos, "", id, log, config, store, sm).await?;
+    let server = serve(listener, grupos.clone());
     Ok(TcpNode {
-        node: ConsensusNode { id, raft, log },
+        node,
         addr,
         server,
+        grupos,
     })
 }
 
@@ -448,7 +509,7 @@ mod tests {
         let mut conn = TcpConnection {
             target: 2,
             addr,
-            batimento: Duration::from_millis(50),
+            grupo: "".into(),
         };
         let pedido = VoteRequest::new(openraft::Vote::new(1, 1), None);
         let inicio = std::time::Instant::now();

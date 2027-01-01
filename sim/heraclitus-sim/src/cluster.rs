@@ -20,13 +20,15 @@ use heraclitus_core::mundo::acaso::Acaso;
 use heraclitus_core::mundo::disco::{Disco, Falhas, Queda};
 use heraclitus_core::mundo::relogio::Relogio;
 use heraclitus_core::mundo::Maquina;
+use heraclitus_core::retencao::{descartado, Intervalos, Ordem};
 use heraclitus_core::{Episode, EventId, EventKind, FsyncPolicy, Lsn, StorageFormat};
 use heraclitus_log::{AnyLog, EpisodeLog};
 use heraclitus_raft::consensus::{
-    episode_bytes, initialize_cluster, lote_bytes, submit_episode, EpisodeStateMachine,
-    HeraclitusRaft, NodeId, SubmitOutcome, TypeConfig,
+    episode_bytes, initialize_cluster, lote_bytes, pronto_a_descartar, submit_episode,
+    EpisodeStateMachine, Fotografado, HeraclitusRaft, NodeId, SubmitOutcome, TypeConfig,
 };
 use heraclitus_raft::durable::FileRaftLog;
+use heraclitus_raft::entrega::ComEntrega;
 use heraclitus_raft::simulacao::No;
 use openraft::error::{Fatal, Unreachable};
 use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError};
@@ -64,6 +66,9 @@ struct FalhasDeRede {
     /// Um atraso muito maior do que os outros: a mensagem chega fora de ordem.
     engasgar: f64,
     atraso_ms: u64,
+    /// Bytes por milissegundo que passam entre dois nós, se a rede é lenta. Não é uma
+    /// falha: continua assim na calma.
+    largura: Option<u64>,
 }
 
 struct Fios {
@@ -97,7 +102,7 @@ impl Rede {
         })))
     }
 
-    fn sortear(&self) -> Viagem {
+    fn sortear(&self, bytes: usize) -> Viagem {
         let mut f = self.0.lock().unwrap();
         f.mensagens += 1;
         let p = f.falhas;
@@ -113,8 +118,9 @@ impl Rede {
                 ))
             }
         };
+        let peso = p.largura.map_or(0, |l| 1000 * bytes as u64 / l);
         Viagem {
-            ida: atraso(a),
+            ida: atraso(a).map(|t| t + Duration::from_micros(peso)),
             volta: atraso(a),
             repetida: a.chance(p.repetir).then(|| ms(a.entre(0, 2_000))),
             sabe_logo: a.chance(0.5),
@@ -135,6 +141,7 @@ impl Rede {
         &self,
         de: NodeId,
         para: NodeId,
+        bytes: usize,
         pedido: P,
         entregar: fn(HeraclitusRaft, P) -> F,
     ) -> Result<T, RPCError<NodeId, BasicNode, RaftError<NodeId, E>>>
@@ -144,7 +151,7 @@ impl Rede {
         E: std::error::Error + Send + 'static,
         F: Future<Output = Result<T, RaftError<NodeId, E>>> + Send + 'static,
     {
-        let v = self.sortear();
+        let v = self.sortear(bytes);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Some(depois) = v.repetida {
             let (rede, pedido) = (self.clone(), pedido.clone());
@@ -213,38 +220,31 @@ struct Ligacao {
 }
 
 impl RaftNetworkFactory<TypeConfig> for RedeDoNo {
-    type Network = Ligacao;
+    type Network = ComEntrega<Ligacao>;
 
-    async fn new_client(&mut self, target: NodeId, _: &BasicNode) -> Ligacao {
-        Ligacao {
+    async fn new_client(&mut self, target: NodeId, _: &BasicNode) -> Self::Network {
+        let fio = Ligacao {
             de: self.0,
             para: target,
             rede: self.1.clone(),
-        }
+        };
+        ComEntrega::new(fio, ms(50))
     }
 }
 
 impl RaftNetwork<TypeConfig> for Ligacao {
-    async fn full_snapshot(
-        &mut self,
-        vote: openraft::Vote<NodeId>,
-        snapshot: openraft::storage::Snapshot<TypeConfig>,
-        cancel: impl std::future::Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
-        option: RPCOption,
-    ) -> Result<
-        openraft::raft::SnapshotResponse<NodeId>,
-        openraft::error::StreamingError<TypeConfig, openraft::error::Fatal<NodeId>>,
-    > {
-        heraclitus_raft::fotografia::enviar(self, vote, snapshot, cancel, option, ms(50)).await
-    }
-
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        let tamanho = |e: &openraft::Entry<TypeConfig>| match &e.payload {
+            openraft::EntryPayload::Normal(d) => d.len(),
+            _ => 0,
+        };
+        let bytes = rpc.entries.iter().map(tamanho).sum();
         self.rede
-            .levar(self.de, self.para, rpc, |r, p| async move {
+            .levar(self.de, self.para, bytes, rpc, |r, p| async move {
                 r.append_entries(p).await
             })
             .await
@@ -259,7 +259,7 @@ impl RaftNetwork<TypeConfig> for Ligacao {
         RPCError<NodeId, BasicNode, RaftError<NodeId, InstallSnapshotError>>,
     > {
         self.rede
-            .levar(self.de, self.para, rpc, |r, p| async move {
+            .levar(self.de, self.para, 0, rpc, |r, p| async move {
                 r.install_snapshot(p).await
             })
             .await
@@ -274,6 +274,7 @@ impl RaftNetwork<TypeConfig> for Ligacao {
             .levar(
                 self.de,
                 self.para,
+                0,
                 rpc,
                 |r, p| async move { r.vote(p).await },
             )
@@ -300,6 +301,12 @@ struct Historia {
     /// O que algum nó aplicou em cada LSN.
     aplicado: BTreeMap<Lsn, (EventId, Resumo)>,
     confirmados: BTreeMap<Lsn, EventId>,
+    /// O que alguma ordem de descarte aplicada mandou sair.
+    fora: Intervalos,
+    /// As ordens nunca saem: são elas que explicam as faltas.
+    ordens: BTreeSet<Lsn>,
+    /// O documento de cada registo que tem um: sobrevive ao descarte.
+    documentos: HashMap<EventId, String>,
     /// O banco disse "não gravei": o motivo.
     negados: HashMap<EventId, &'static str>,
     defeito: Option<String>,
@@ -311,6 +318,18 @@ impl Historia {
     }
 
     fn aplicou(&mut self, no: NodeId, lsn: Lsn, e: &Episode) {
+        if let Some(o) = Ordem::ler(lsn, e) {
+            self.fora.unir(&o.saem);
+            self.ordens.insert(lsn);
+        }
+        if descartado(e) {
+            // Chegou por snapshot, já sem conteúdo. O identificador tem de ser o mesmo.
+            match self.aplicado.get(&lsn) {
+                Some((id, _)) if *id == e.id => {}
+                _ => self.falhou(format!("nó {no}: a casca do LSN {lsn} é de outro registo")),
+            }
+            return;
+        }
         let r = resumo(e);
         match self.aplicado.get(&lsn) {
             Some((id, visto)) if (id, visto) != (&e.id, &r) => {
@@ -349,7 +368,7 @@ struct Plano {
     disco: Falhas,
     rede: FalhasDeRede,
     relogio_louco: bool,
-    pesos: [u64; 9],
+    pesos: [u64; 11],
 }
 
 impl Plano {
@@ -402,6 +421,7 @@ impl Plano {
                     0.0
                 },
                 atraso_ms: a.entre(1, 40),
+                largura: a.chance(0.3).then(|| a.entre(5, 60)),
             },
             relogio_louco: a.chance(0.4),
             pesos,
@@ -417,6 +437,7 @@ struct Vivo {
     no: Arc<No>,
     raft: HeraclitusRaft,
     log: Arc<AnyLog>,
+    fotografado: Fotografado,
 }
 
 struct Servidor {
@@ -599,6 +620,80 @@ impl Cluster {
                     self.enterrar(quem, v, Queda::Processo).await;
                 }
             }
+            9 => self.mandar_descartar(),
+            10 => self.apagar(quem).await?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// O que a retenção do servidor faz: uma ordem gravada como outro registo.
+    fn mandar_descartar(&mut self) {
+        let saem = {
+            let h = self.historia.lock().unwrap();
+            let Some((&fim, _)) = h.confirmados.last_key_value() else {
+                return;
+            };
+            let mut saem = Intervalos::default();
+            let mut lsn = self.acaso.ate(fim + 1);
+            for _ in 0..self.acaso.entre(1, 40) {
+                if lsn > fim {
+                    break;
+                }
+                if h.aplicado.contains_key(&lsn) && !h.ordens.contains(&lsn) {
+                    saem.acrescentar(lsn);
+                }
+                lsn += self.acaso.entre(1, 3);
+            }
+            saem
+        };
+        if saem.is_empty() {
+            return;
+        }
+        self.dizer(|| format!("ordem de descarte: {saem:?}"));
+        let ordem = Ordem {
+            regra: "sim".into(),
+            antes_de_ms: 0,
+            saem,
+        };
+        self.submeter(vec![ordem.episodio()], None);
+    }
+
+    /// Um nó cumpre as ordens que já aplicou.
+    async fn apagar(&mut self, quem: usize) -> R {
+        let Some(v) = &self.nos[quem].vivo else {
+            return Ok(());
+        };
+        let (no, raft, log, f) = (
+            v.no.clone(),
+            v.raft.clone(),
+            v.log.clone(),
+            v.fotografado.clone(),
+        );
+        let semprefalha = self.plano.falhas_de_disco();
+        let ordens = no.dentro(|| ordens(&log));
+        let Ok(fora) = ordens else { return Ok(()) };
+        if fora.is_empty() {
+            return Ok(());
+        }
+        let ate = no.dentro(|| log.head());
+        let r = no
+            .correr(async move {
+                if !pronto_a_descartar(&raft, &f, ate).await? {
+                    return Ok(None);
+                }
+                log.so_v6()
+                    .and_then(|l| l.descartar(&fora))
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+        self.dizer(|| format!("nó {quem}: apagar o descartado: {r:?}"));
+        match r {
+            Some(Ok(Some(d))) => self.rel.descartados += d.registos,
+            Some(Err(e)) if !no.morto() && !semprefalha => {
+                return Err(Defeito(format!("o descarte falhou sem razão: {e}")));
+            }
             _ => {}
         }
         Ok(())
@@ -669,12 +764,33 @@ impl Cluster {
                 alcance: Vec::new(),
             });
         }
+        self.enviar_a(alvo, eps, condicao);
+    }
+
+    fn submeter(&mut self, eps: Vec<Episode>, condicao: Option<Condicao>) {
+        let lider = self.nos.iter().find_map(|s| {
+            let v = s.vivo.as_ref()?;
+            let m = v.raft.metrics().borrow().clone();
+            (m.current_leader == Some(s.id)).then_some(s.id)
+        });
+        if let Some(l) = lider {
+            self.enviar_a(l, eps, condicao);
+        }
+    }
+
+    fn enviar_a(&mut self, alvo: NodeId, eps: Vec<Episode>, condicao: Option<Condicao>) {
+        let quantos = eps.len();
         let Some((no, raft)) = self.rede.quem(alvo) else {
             return;
         };
         let ids: Vec<EventId> = eps.iter().map(|e| e.id).collect();
         {
             let mut h = self.historia.lock().unwrap();
+            for e in &eps {
+                if let Some(d) = e.attrs.get(CHAVE) {
+                    h.documentos.insert(e.id, d.clone());
+                }
+            }
             for (i, id) in ids.iter().enumerate() {
                 h.pedidos
                     .insert(*id, if i == 0 { condicao.clone() } else { None });
@@ -876,7 +992,7 @@ impl Cluster {
             self.historia.clone(),
         );
         match no.correr(arranque).await {
-            Some(Ok((raft, log))) => {
+            Some(Ok((raft, log, fotografado))) => {
                 self.dizer(|| format!("nó {i}: ligado, com {} registos", log.head()));
                 self.rede
                     .0
@@ -897,7 +1013,12 @@ impl Cluster {
                     });
                 }
                 self.nos[i].falhados = 0;
-                self.nos[i].vivo = Some(Vivo { no, raft, log });
+                self.nos[i].vivo = Some(Vivo {
+                    no,
+                    raft,
+                    log,
+                    fotografado,
+                });
             }
             r => {
                 let caiu = no.morto();
@@ -947,6 +1068,7 @@ impl Cluster {
             f.cortes.clear();
             f.falhas = FalhasDeRede {
                 atraso_ms: 2,
+                largura: f.falhas.largura,
                 ..FalhasDeRede::default()
             };
         }
@@ -978,7 +1100,15 @@ impl Cluster {
                     && cabecas.iter().all(|c| *c == cabecas[0])
                     && cabecas[0] >= Some(confirmado)
                 {
-                    break;
+                    if self.clientes.is_empty() {
+                        break;
+                    }
+                    // Os clientes que ainda esperam têm direito à sua resposta, e o que
+                    // ela confirmar também tem de chegar a todos.
+                    for c in std::mem::take(&mut self.clientes) {
+                        let _ = c.await;
+                    }
+                    continue;
                 }
             } else {
                 escrito_em = Some(confirmado);
@@ -1009,10 +1139,6 @@ impl Cluster {
             }
             sleep(ms(self.acaso.entre(20, 200))).await;
         }
-        // Os clientes que ainda esperam têm direito à sua resposta.
-        for c in std::mem::take(&mut self.clientes) {
-            let _ = c.await;
-        }
         self.vigiar().await
     }
 
@@ -1036,7 +1162,7 @@ impl Cluster {
                     .map_err(|e| Defeito(format!("nó {}: estado final: {e}", s.id)))
             })?;
             let mut vistos = BTreeSet::new();
-            let mut versoes: HashMap<String, Lsn> = HashMap::new();
+            let mut versoes = Versoes::default();
             let mut anterior = 0;
             for (esperado, (lsn, e)) in tudo.iter().enumerate() {
                 exigir!(
@@ -1051,11 +1177,19 @@ impl Cluster {
                     s.id
                 );
                 anterior = e.ts_hlc;
-                exigir!(
-                    h.aplicado.get(lsn) == Some(&(e.id, resumo(e))),
-                    "nó {}: o LSN {lsn} não é o que se aplicou",
-                    s.id
-                );
+                if descartado(e) {
+                    exigir!(
+                        h.aplicado.get(lsn).map(|a| a.0) == Some(e.id) && h.fora.contem(*lsn),
+                        "nó {}: o LSN {lsn} perdeu o conteúdo sem ordem, ou é outro",
+                        s.id
+                    );
+                } else {
+                    exigir!(
+                        h.aplicado.get(lsn) == Some(&(e.id, resumo(e))),
+                        "nó {}: o LSN {lsn} não é o que se aplicou",
+                        s.id
+                    );
+                }
                 let Some(condicao) = h.pedidos.get(&e.id) else {
                     return Err(Defeito(format!("nó {}: ninguém pediu {}", s.id, e.id)));
                 };
@@ -1066,14 +1200,17 @@ impl Cluster {
                 }
                 if let Some(c) = condicao {
                     exigir!(
-                        versoes.get(&c.valor).copied() == c.ultimo,
+                        versoes.ultima(&c.valor) == c.ultimo,
                         "o LSN {lsn} entrou com a condição {:?} e a versão era {:?}",
                         c.ultimo,
-                        versoes.get(&c.valor)
+                        versoes.ultima(&c.valor)
                     );
                 }
-                if let Some(d) = e.attrs.get(CHAVE) {
-                    versoes.insert(d.clone(), *lsn);
+                if let Some(d) = h.documentos.get(&e.id) {
+                    versoes.gravou(d, *lsn);
+                }
+                if let Some(o) = Ordem::ler(*lsn, e) {
+                    versoes.sairam(&o.saem);
                 }
             }
             for (lsn, id) in &h.confirmados {
@@ -1093,16 +1230,55 @@ impl Cluster {
     }
 }
 
+/// O que o índice do servidor sabe: em que LSN está cada versão de um documento.
+#[derive(Default)]
+struct Versoes(HashMap<String, BTreeSet<Lsn>>);
+
+impl Versoes {
+    fn gravou(&mut self, documento: &str, lsn: Lsn) {
+        self.0.entry(documento.into()).or_default().insert(lsn);
+    }
+
+    fn sairam(&mut self, saem: &Intervalos) {
+        for v in self.0.values_mut() {
+            v.retain(|l| !saem.contem(*l));
+        }
+    }
+
+    fn ultima(&self, documento: &str) -> Option<Lsn> {
+        self.0.get(documento)?.last().copied()
+    }
+
+    fn aplicar(&mut self, lsn: Lsn, e: &Episode) {
+        if let Some(d) = e.attrs.get(CHAVE) {
+            self.gravou(d, lsn);
+        }
+        if let Some(o) = Ordem::ler(lsn, e) {
+            self.sairam(&o.saem);
+        }
+    }
+}
+
+/// O que mandam sair as ordens que estão no log.
+fn ordens(log: &AnyLog) -> Result<Intervalos, heraclitus_core::HeraclitusError> {
+    let mut fora = Intervalos::default();
+    for (lsn, e) in log.scan(0, u64::MAX)? {
+        if let Some(o) = Ordem::ler(lsn, &e) {
+            fora.unir(&o.saem);
+        }
+    }
+    Ok(fora)
+}
+
 fn ultima_versao(
     log: &AnyLog,
     valor: &str,
 ) -> Result<Option<Lsn>, heraclitus_core::HeraclitusError> {
-    Ok(log
-        .scan(0, u64::MAX)?
-        .iter()
-        .rev()
-        .find(|(_, e)| e.attrs.get(CHAVE).is_some_and(|v| v == valor))
-        .map(|(lsn, _)| *lsn))
+    let mut v = Versoes::default();
+    for (lsn, e) in log.scan(0, u64::MAX)? {
+        v.aplicar(lsn, &e);
+    }
+    Ok(v.ultima(valor))
 }
 
 async fn arrancar(
@@ -1112,7 +1288,7 @@ async fn arrancar(
     config: Arc<openraft::Config>,
     rede: Rede,
     historia: Arc<Mutex<Historia>>,
-) -> Result<(HeraclitusRaft, Arc<AnyLog>), String> {
+) -> Result<(HeraclitusRaft, Arc<AnyLog>, Fotografado), String> {
     let log = Arc::new(
         AnyLog::open(
             StorageFormat::V6,
@@ -1125,28 +1301,25 @@ async fn arrancar(
     let sm = EpisodeStateMachine::open_durable(log.clone(), raiz.join("raft-sm"))
         .map_err(|e| format!("máquina de estados: {e}"))?;
     // O servidor tem um índice; aqui um mapa refeito do log faz a vez dele.
-    let versoes: Arc<Mutex<HashMap<String, Lsn>>> = Arc::default();
+    let versoes: Arc<Mutex<Versoes>> = Arc::default();
     for (lsn, e) in log.scan(0, u64::MAX).map_err(|e| e.to_string())? {
-        if let Some(d) = e.attrs.get(CHAVE) {
-            versoes.lock().unwrap().insert(d.clone(), lsn);
-        }
+        versoes.lock().unwrap().aplicar(lsn, &e);
     }
     let v = versoes.clone();
     let sm = sm
         .with_apply_hook(Arc::new(move |lsn, e| {
-            if let Some(d) = e.attrs.get(CHAVE) {
-                v.lock().unwrap().insert(d.clone(), lsn);
-            }
+            v.lock().unwrap().aplicar(lsn, e);
             historia.lock().unwrap().aplicou(id, lsn, e);
         }))
         .with_condition_hook(Arc::new(move |c| {
-            Ok(versoes.lock().unwrap().get(&c.valor).copied() == c.ultimo)
+            Ok(versoes.lock().unwrap().ultima(&c.valor) == c.ultimo)
         }));
+    let fotografado = sm.fotografado();
     let store = FileRaftLog::open(raiz.join("raft"))
         .map_err(|e| format!("raft: {e}"))?
         .seguindo(&sm);
     let raft = HeraclitusRaft::new(id, config, RedeDoNo(id, rede), store, sm)
         .await
         .map_err(|e| format!("consenso: {e}"))?;
-    Ok((raft, log))
+    Ok((raft, log, fotografado))
 }

@@ -205,6 +205,9 @@ fn parse_sequence(
                 };
                 let (k2, v2) = (k2.to_string(), v2.to_string());
                 let n2 = l.n;
+                if map.contains_key(&k2) {
+                    return Err(err(n2, format!("chave duplicada: {k2}")));
+                }
                 *pos += 1;
                 insert_scalar_or_block(
                     lines,

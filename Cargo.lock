@@ -1714,6 +1714,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "cryptoki"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625cf4599c43d69a16996ce2573fc80745a0b0300c962f0bfa11d55b6cab2b2d"
+dependencies = [
+ "bitflags 2.13.1",
+ "cryptoki-sys",
+ "libloading",
+ "log",
+ "secrecy",
+]
+
+[[package]]
+name = "cryptoki-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1fd850498411e4057f1cba79e6e2bc7cbe960544c1046ab46d4685c403a1121"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "csscolorparser"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3260,7 +3282,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "heraclitus-activation"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "arrayvec",
  "heraclitus-core",
@@ -3273,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-agent"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3297,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-agent-gateway"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "axum 0.7.9",
  "heraclitus-agent",
@@ -3325,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-analytics"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "core_affinity",
  "criterion",
@@ -3340,29 +3362,47 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-auditor"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "clap",
  "heraclitus-cli",
  "heraclitus-client",
  "heraclitus-core",
+ "heraclitus-http",
  "heraclitus-log",
  "heraclitus-proof",
  "heraclitus-server",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
+name = "heraclitus-author"
+version = "6.0.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-crypto",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-proto",
+ "heraclitus-server",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "heraclitus-btree"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -3372,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-carontes"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "axum 0.7.9",
  "blake3",
@@ -3380,18 +3420,15 @@ dependencies = [
  "heraclitus-client",
  "heraclitus-core",
  "heraclitus-log",
+ "heraclitus-pg",
  "heraclitus-proof",
  "heraclitus-proto",
  "heraclitus-server",
  "ring",
- "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
  "tracing",
  "tracing-subscriber",
  "ulid",
@@ -3399,7 +3436,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-case"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-core",
  "serde",
@@ -3409,19 +3446,22 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-cli"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "clap",
  "crossterm 0.28.1",
  "heraclitus-agent",
+ "heraclitus-client",
  "heraclitus-compliance",
  "heraclitus-core",
  "heraclitus-crypto",
+ "heraclitus-hsm",
  "heraclitus-index-vector",
  "heraclitus-log",
  "heraclitus-manifold",
  "heraclitus-proof",
+ "heraclitus-server",
  "heraclitus-tier",
  "rand 0.8.7",
  "ratatui",
@@ -3436,10 +3476,11 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-client"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "clap",
  "heraclitus-core",
  "heraclitus-crypto",
  "heraclitus-log",
@@ -3449,6 +3490,7 @@ dependencies = [
  "p256",
  "rand 0.8.7",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tonic",
@@ -3457,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-compliance"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "cms",
@@ -3465,6 +3507,7 @@ dependencies = [
  "der",
  "fips204",
  "heraclitus-core",
+ "heraclitus-hsm",
  "heraclitus-log",
  "p256",
  "pkcs1",
@@ -3485,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-content"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-core",
  "serde",
@@ -3495,7 +3538,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-core"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-platform",
  "serde",
@@ -3508,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-crypto"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3522,8 +3565,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-delivery"
+version = "6.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-http",
+ "heraclitus-log",
+ "heraclitus-pg",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "rand 0.8.7",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "heraclitus-distill"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-core",
  "heraclitus-log",
@@ -3534,7 +3601,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-forensic"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "heraclitus-compliance",
@@ -3552,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-gpu"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bytemuck",
  "heraclitus-core",
@@ -3562,8 +3629,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-hsm"
+version = "6.0.0"
+dependencies = [
+ "cryptoki",
+ "heraclitus-compliance",
+ "heraclitus-crypto",
+ "heraclitus-proof",
+ "ring",
+ "tempfile",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
+name = "heraclitus-http"
+version = "6.0.0"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls-native-certs",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
 name = "heraclitus-index-attr"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bincode",
  "heraclitus-core",
@@ -3576,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-graph"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "criterion",
@@ -3590,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-text"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-core",
  "heraclitus-memtable",
@@ -3601,7 +3695,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-index-vector"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -3620,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-ingestor"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3635,7 +3729,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-log"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -3665,7 +3759,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-manifold"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "criterion",
  "heraclitus-core",
@@ -3676,7 +3770,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-memtable"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "dashmap",
  "heraclitus-core",
@@ -3686,8 +3780,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-pg"
+version = "6.0.0"
+dependencies = [
+ "rustls",
+ "rustls-native-certs",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "heraclitus-platform"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -3699,8 +3805,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "heraclitus-private"
+version = "6.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "heraclitus-proof"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3713,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-proto"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "base64 0.22.1",
  "prost",
@@ -3727,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-qualifier"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3744,7 +3870,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-query"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -3761,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-raft"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -3779,11 +3905,12 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tonic",
+ "tracing",
 ]
 
 [[package]]
 name = "heraclitus-retrieval"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "heraclitus-activation",
  "heraclitus-core",
@@ -3799,7 +3926,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-sentinel"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -3816,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-server"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "arrow-flight",
  "axum 0.7.9",
@@ -3834,6 +3961,7 @@ dependencies = [
  "heraclitus-crypto",
  "heraclitus-distill",
  "heraclitus-forensic",
+ "heraclitus-hsm",
  "heraclitus-index-attr",
  "heraclitus-index-graph",
  "heraclitus-index-text",
@@ -3842,6 +3970,7 @@ dependencies = [
  "heraclitus-manifold",
  "heraclitus-memtable",
  "heraclitus-platform",
+ "heraclitus-proof",
  "heraclitus-proto",
  "heraclitus-query",
  "heraclitus-raft",
@@ -3851,9 +3980,11 @@ dependencies = [
  "heraclitus-tier",
  "heraclitus-views",
  "http-body",
+ "rustix 1.1.7",
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "tikv-jemallocator",
@@ -3867,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-sim"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -3887,7 +4018,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-telemetry-health"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "blake3",
  "heraclitus-core",
@@ -3900,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-tier"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-schema 59.3.3",
@@ -3921,7 +4052,7 @@ dependencies = [
 
 [[package]]
 name = "heraclitus-views"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "bincode",
  "crc32fast",
@@ -3932,6 +4063,32 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "heraclitus-witness"
+version = "6.0.0"
+dependencies = [
+ "axum 0.7.9",
+ "base64 0.22.1",
+ "blake3",
+ "clap",
+ "heraclitus-auditor",
+ "heraclitus-cli",
+ "heraclitus-client",
+ "heraclitus-core",
+ "heraclitus-crypto",
+ "heraclitus-http",
+ "heraclitus-log",
+ "heraclitus-proof",
+ "heraclitus-server",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -4023,7 +4180,7 @@ checksum = "15cdd26707701c53297e2fa6afb323d55fbc1d0810c3aec078ae3ef0424c3c15"
 
 [[package]]
 name = "hume-ir"
-version = "4.1.0"
+version = "6.0.0"
 dependencies = [
  "cranelift",
  "cranelift-jit",
@@ -4033,11 +4190,11 @@ dependencies = [
 
 [[package]]
 name = "hume-kernel"
-version = "4.1.0"
+version = "6.0.0"
 
 [[package]]
 name = "hume-sketches"
-version = "4.1.0"
+version = "6.0.0"
 
 [[package]]
 name = "hybrid-array"
@@ -6827,6 +6984,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7937,6 +8103,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tracing-serde"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce3ac3b993e76bff41d19cde2460435c03546dccdbf77255452bacf9e768bba"
+dependencies = [
+ "serde",
+ "tracing-core",
+]
+
+[[package]]
 name = "tracing-subscriber"
 version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7946,12 +8122,15 @@ dependencies = [
  "nu-ansi-term",
  "once_cell",
  "regex-automata",
+ "serde",
+ "serde_json",
  "sharded-slab",
  "smallvec",
  "thread_local",
  "tracing",
  "tracing-core",
  "tracing-log",
+ "tracing-serde",
 ]
 
 [[package]]

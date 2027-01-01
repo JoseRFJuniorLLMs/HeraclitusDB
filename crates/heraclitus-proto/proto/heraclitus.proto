@@ -17,10 +17,68 @@ service Heraclitus {
   // The signed state of the log now, with the proof that it continues the state
   // the caller already holds.
   rpc SignedState (SignedStateRequest) returns (SignedStateResponse);
+  // The proof that the log with `to_size` records continues the one with
+  // `from_size`, for whoever already holds both signed states.
+  rpc Consistency (ConsistencyRequest) returns (ConsistencyResponse);
+  // Hands the server a state it signed, now with the cosignatures of the
+  // witnesses. From then on evidence can be asked against it.
+  rpc SubmitWitnessedState (WitnessedState) returns (WitnessedStateAccepted);
+  // A signed change to the key of an author: enroll, rotate or revoke. It becomes
+  // a record of the log like any other.
+  rpc SubmitAuthorKey (AuthorKeyStatement) returns (AppendResponse);
+  // Every key an author has had, and since when.
+  rpc AuthorKeys (AuthorKeysRequest) returns (AuthorKeysResponse);
   rpc Recall (RecallRequest) returns (QueryResponse);
   rpc Subscribe (SubscribeRequest) returns (stream EventMessage);
   rpc Snapshot (SnapshotRequest) returns (SnapshotResponse);
   rpc Admin (AdminRequest) returns (AdminResponse);
+  // A file too large for one request, sent in parts of up to 8 MiB. Parts may
+  // arrive in any order and are safe to repeat; an interrupted upload goes on from
+  // what ListParts says is already there.
+  rpc PutPart (PutPartRequest) returns (PutPartResponse);
+  rpc ListParts (ListPartsRequest) returns (ListPartsResponse);
+  // Checks every part against the size and the SHA-256 and appends the record of
+  // the file. Nobody sees the file before this.
+  rpc CompleteFile (CompleteFileRequest) returns (AppendResponse);
+  rpc ReadFile (ReadFileRequest) returns (stream FileChunk);
+}
+
+message PutPartRequest {
+  string upload_id = 1; // chosen by the client, up to 128 bytes; private to it
+  string agent_id = 2;  // the same as in the record of the file
+  uint32 number = 3;    // from 1
+  bytes data = 4;
+}
+message PutPartResponse {
+  uint64 lsn = 1;
+  bool deduplicated = 2;
+}
+message ListPartsRequest { string upload_id = 1; }
+message ListPartsResponse { repeated uint32 numbers = 1; }
+message CompleteFileRequest {
+  string upload_id = 1;
+  // Everything but `content` and `idempotency_key`. Empty kind = "File".
+  AppendRequest record = 2;
+  uint32 parts = 3;
+  uint64 size = 4;
+  string sha256 = 5; // of the whole file, in hexadecimal
+  string name = 6;
+  string media_type = 7;
+}
+message ReadFileRequest {
+  uint64 lsn = 1;    // of the record of the file
+  uint64 offset = 2;
+  uint64 length = 3; // 0 = to the end
+}
+message FileInfo {
+  string name = 1;
+  string media_type = 2;
+  uint64 size = 3;
+  string sha256 = 4;
+}
+message FileChunk {
+  bytes data = 1;
+  FileInfo info = 2; // only in the first message
 }
 
 message AppendRequest {
@@ -47,6 +105,14 @@ message AppendRequest {
   // Empty = open on that side.
   string valid_from = 13;
   string valid_to = 14;
+  // The signature of whoever submits the record. Needs an idempotency_key.
+  AuthorSignature author = 30;
+}
+// Over what was submitted: docs/md/FORMATO_DAS_PROVAS.md, section 7.
+message AuthorSignature {
+  string name = 1;
+  uint64 signed_at_ms = 2;
+  bytes signature = 3; // Ed25519
 }
 // "The latest record whose attribute `attr` is `value` is still `last_lsn`."
 message Expect {
@@ -73,18 +139,44 @@ message AppendBatchResponse {
   string receipt = 2;
 }
 
-message ProveRequest { repeated uint64 lsns = 1; }
+message ProveRequest {
+  repeated uint64 lsns = 1;
+  // Prove against the last state the witnesses cosigned, not against the state
+  // now. Fails with Unavailable while they have not seen one of the records.
+  bool witnessed = 30;
+}
 message ProveResponse { string json = 1; }
 
-message SignedStateRequest { uint64 known_size = 1; } // 0 = none yet
+message SignedStateRequest {
+  uint64 known_size = 1; // 0 = none yet
+  bool witnessed = 30;   // the last state the witnesses cosigned, not the one now
+}
 message SignedStateResponse { string json = 1; }
+
+message ConsistencyRequest {
+  uint64 from_size = 1;
+  uint64 to_size = 2;
+}
+message ConsistencyResponse { repeated bytes proof = 1; }
+
+message WitnessedState { string note = 1; }
+message WitnessedStateAccepted { uint64 size = 1; }
+
+message AuthorKeyStatement { string note = 1; }
+message AuthorKeysRequest { string name = 1; }
+message AuthorKeysResponse { string json = 1; }
 
 message QueryRequest { string gql = 1; }    // GQL subset incl. EXPLAIN/AS OF
 message QueryResponse { string json = 1; }  // rows (or plan text) as JSON
 
 message RecallRequest { string text = 1; uint32 k = 2; }
 
-message SubscribeRequest { uint64 from_lsn = 1; }
+message SubscribeRequest {
+  uint64 from_lsn = 1;
+  // Only records that are already on disk. Whoever copies them elsewhere needs
+  // this: after a power cut, a record that was not could give way to another.
+  bool durable = 30;
+}
 message EventMessage { uint64 lsn = 1; string episode_json = 2; }
 
 message SnapshotRequest {}

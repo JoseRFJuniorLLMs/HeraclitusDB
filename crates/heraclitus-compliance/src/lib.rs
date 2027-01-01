@@ -120,7 +120,9 @@ pub use regulatory::{
     RegulatoryError, RegulatoryPolicy, RegulatoryPolicyEngine, RegulatoryRule, RegulatoryState,
     RegulatoryStateCache, RequirementEffect, RetentionClass,
 };
-pub use signer::{InstitutionalSignature, InstitutionalSigner, Pkcs11Signer, SoftKeySigner};
+#[cfg(feature = "hsm")]
+pub use signer::Pkcs11Signer;
+pub use signer::{InstitutionalSignature, InstitutionalSigner, SoftKeySigner};
 pub use sovereignty::{
     EgressDecision, EgressEndpoint, EgressPermit, EgressPurpose, GuardedModelBackend,
     GuardedTsaClient, ModelDecision, ModelSovereignty, SovereignModelBackend,

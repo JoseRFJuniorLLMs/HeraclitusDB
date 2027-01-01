@@ -1,7 +1,7 @@
 //! Um evento em JSON, para quem não fala gRPC. É o mesmo formato na entrada HTTP
 //! do servidor e na fila do `heraclitus-carontes`.
 
-use crate::v1::{AppendBatchRequest, AppendRequest, Expect};
+use crate::v1::{AppendBatchRequest, AppendRequest, AuthorSignature, Expect};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +41,18 @@ pub struct Evento {
     pub valid_from: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_to: Option<Value>,
+    /// A assinatura de quem envia.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Autor>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Autor {
+    pub name: String,
+    pub signed_at_ms: u64,
+    /// 64 bytes, em base64.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -121,6 +133,18 @@ impl Evento {
             }),
             valid_from: data("valid_from", self.valid_from)?,
             valid_to: data("valid_to", self.valid_to)?,
+            author: self
+                .author
+                .map(|a| {
+                    Ok::<_, String>(AuthorSignature {
+                        name: a.name,
+                        signed_at_ms: a.signed_at_ms,
+                        signature: STANDARD
+                            .decode(a.signature)
+                            .map_err(|e| format!("author.signature: {e}"))?,
+                    })
+                })
+                .transpose()?,
             ..Default::default()
         })
     }

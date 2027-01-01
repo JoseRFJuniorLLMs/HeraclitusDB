@@ -311,6 +311,11 @@ impl EpisodeStateMachine {
         }
     }
 
+    /// O que o snapshot de agora cobre, para [`pronto_a_descartar`].
+    pub fn fotografado(&self) -> Fotografado {
+        Fotografado(self.state.clone())
+    }
+
     /// Regista quem avalia as condições (ver [`ConditionHook`]).
     pub fn with_condition_hook(mut self, hook: ConditionHook) -> Self {
         self.on_condition = Some(hook);
@@ -919,6 +924,65 @@ impl EpisodeStateMachine {
     }
 }
 
+/// Até onde vai o snapshot de um nó.
+#[derive(Clone)]
+pub struct Fotografado(Arc<Mutex<SmState>>);
+
+impl Fotografado {
+    /// Quantos episódios tem, e o índice da última entrada do raft que cobre.
+    fn agora(&self) -> Option<(u64, u64)> {
+        let st = self.0.lock().unwrap();
+        let (meta, total) = st.current_snapshot.as_ref()?;
+        Some((*total, meta.last_log_id?.index))
+    }
+}
+
+/// Prepara um nó para apagar conteúdo que saiu por ordens anteriores ao LSN `ate`.
+///
+/// O snapshot tem de cobrir essas ordens: feito antes e enviado depois, levava as
+/// faltas sem a ordem que as explica, e o nó que o instalasse decidia escritas
+/// condicionais sobre outro estado. E o que o raft guarda para reenviar também tem o
+/// conteúdo, por isso deita-se fora até aí. `false` se ainda não deu.
+pub async fn pronto_a_descartar(
+    raft: &HeraclitusRaft,
+    fotografado: &Fotografado,
+    ate: heraclitus_core::Lsn,
+) -> Result<bool, String> {
+    let cobre = || fotografado.agora().filter(|(total, _)| *total >= ate);
+    if cobre().is_none() {
+        raft.trigger()
+            .snapshot()
+            .await
+            .map_err(|e| format!("snapshot: {e}"))?;
+        for _ in 0..100 {
+            if cobre().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    let Some((_, indice)) = cobre() else {
+        return Ok(false);
+    };
+    // Só está pronto depois de limpo: a limpeza espera por quem ainda está a receber
+    // esse troço, e pedir outra por cima da primeira podia pedi-la mais atrás.
+    let limpo = || raft.metrics().borrow().purged.map_or(0, |p| p.index) >= indice;
+    if limpo() {
+        return Ok(true);
+    }
+    raft.trigger()
+        .purge_log(indice)
+        .await
+        .map_err(|e| format!("limpar o log do consenso: {e}"))?;
+    for _ in 0..100 {
+        if limpo() {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(false)
+}
+
 fn erro_de_snapshot(e: impl std::fmt::Display) -> StorageError<NodeId> {
     StorageError::from(StorageIOError::read(openraft::AnyError::error(
         e.to_string(),
@@ -1329,6 +1393,20 @@ pub enum SubmitOutcome {
     NotLeader(Option<NodeId>),
 }
 
+/// Recusa a entrada que o log do consenso não guarda. É um limite do pedido e não
+/// uma avaria: repetir igual dá o mesmo.
+pub fn cabe_no_consenso(entrada: &[u8]) -> Result<(), heraclitus_core::HeraclitusError> {
+    let teto = crate::durable::MAX_ENTRADA_BYTES;
+    if entrada.len() <= teto {
+        return Ok(());
+    }
+    Err(heraclitus_core::HeraclitusError::Query(format!(
+        "a escrita ocupa {} bytes e o grupo de servidores aceita até {teto} de cada vez: \
+         divida o lote, ou mande o conteúdo em partes",
+        entrada.len()
+    )))
+}
+
 /// Submete um episódio (já serializado) ao líder do raft. Traduz o
 /// `ForwardToLeader` do openraft num `NotLeader` limpo; outros erros → `Err`.
 pub async fn submit_episode(
@@ -1336,6 +1414,7 @@ pub async fn submit_episode(
     bytes: Vec<u8>,
 ) -> Result<SubmitOutcome, String> {
     use openraft::error::ClientWriteError;
+    cabe_no_consenso(&bytes).map_err(|e| e.to_string())?;
     // O openraft responde `ForwardToLeader` em dois casos opostos: recusou a
     // escrita à entrada, ou aceitou-a e perdeu a liderança antes de a comitar. No
     // segundo a entrada pode estar noutro nó e vir a ser comitada, e quem

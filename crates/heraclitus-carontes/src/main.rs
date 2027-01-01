@@ -144,12 +144,10 @@ async fn correr(cmd: Cmd) -> Result<(), String> {
                     .map_err(|_| "falta a ligação: use --dsn-file ou HERACLITUS_PG_DSN")?,
             };
             let ca = pg_ca.as_ref().map(ler).transpose()?;
-            let mut saida = pg::Saida::nova(
-                dsn.trim(),
-                ca.map(String::into_bytes),
-                mapa,
-                Duration::from_millis(interval_ms),
-            )?;
+            let ca = ca.as_ref().map(String::as_bytes);
+            let endereco = heraclitus_pg::Endereco::ler(&dsn, "heraclitus-carontes", ca)?;
+            let intervalo = Duration::from_millis(interval_ms);
+            let mut saida = pg::Saida::nova(endereco, mapa, intervalo);
             levar(&mut saida, &base).await
         }
     }

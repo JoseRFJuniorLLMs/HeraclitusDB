@@ -55,7 +55,9 @@ tls_client_ca_path = "/etc/heraclitusdb/tls/clientes.crt"   # opcional: mTLS
 ```
 
 Fora de `127.0.0.1` o servidor não arranca sem TLS e sem credenciais. O HTTP não tem
-TLS: deixe-o em `127.0.0.1`, com um proxy com TLS à frente se precisar dele.
+TLS: deixe-o em `127.0.0.1`, com um proxy com TLS à frente se precisar dele. Se o proxy
+repassar o `Host` original, ponha o endereço do site em `rest_cors_origins`, como em
+`rest_cors_origins = ["https://banco.orgao.gov.br"]`. Sem isso, o servidor recusa com 403.
 
 ## 4. Apertar para produção
 

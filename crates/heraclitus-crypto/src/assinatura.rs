@@ -8,20 +8,235 @@
 //!
 //! A chave privada não é a da cifra, não sai do servidor e não vai nos backups.
 
-use heraclitus_core::mundo::fs::Caminho as _;
+use heraclitus_core::ficheiros::{criar_pastas, sincronizar_pasta, trocar as trocar_ficheiro};
+use heraclitus_core::mundo::fs::{self, Caminho as _};
 use ring::rand::SystemRandom;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const FICHEIRO_CHAVE: &str = "state.key";
 const FICHEIRO_PUBLICA: &str = "state.pub";
 const FICHEIRO_TROCAS: &str = "rotations.json";
+/// Diz que chave de um equipamento é a desta base, em vez de `state.key`.
+const FICHEIRO_REFERENCIA: &str = "state.ref";
 const TROCA: &str = "heraclitusdb key rotation v1";
 
-pub struct ChaveDeEstado {
+/// Quem tem a chave privada e assina com ela (Ed25519): um ficheiro deste
+/// computador, ou um equipamento de onde ela não sai.
+pub trait Assinante: Send + Sync {
+    fn publica(&self) -> [u8; 32];
+    fn assinar(&self, mensagem: &[u8]) -> io::Result<[u8; 64]>;
+}
+
+/// Um equipamento que cria e guarda chaves de onde elas não saem.
+pub trait Cofre: Send + Sync {
+    /// Cria uma chave e devolve com ela o que é preciso para a voltar a achar.
+    fn criar(&self, rotulo: &str) -> io::Result<(String, Arc<dyn Assinante>)>;
+    fn abrir(&self, referencia: &str) -> io::Result<Arc<dyn Assinante>>;
+}
+
+/// Para onde vai uma chave nova.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarda {
+    Ficheiro,
+    Cofre,
+}
+
+struct EmFicheiro(Ed25519KeyPair);
+
+impl EmFicheiro {
+    fn de_pkcs8(pkcs8: &[u8]) -> io::Result<Self> {
+        Ed25519KeyPair::from_pkcs8(pkcs8).map(Self).map_err(mau)
+    }
+}
+
+impl Assinante for EmFicheiro {
+    fn publica(&self) -> [u8; 32] {
+        let mut k = [0; 32];
+        k.copy_from_slice(self.0.public_key().as_ref());
+        k
+    }
+    fn assinar(&self, mensagem: &[u8]) -> io::Result<[u8; 64]> {
+        let mut s = [0; 64];
+        s.copy_from_slice(self.0.sign(mensagem).as_ref());
+        Ok(s)
+    }
+}
+
+/// Abre a chave privada em `caminho`.
+pub fn abrir_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
+    Ok(Arc::new(EmFicheiro::de_pkcs8(&fs::read(caminho)?)?))
+}
+
+/// Cria uma chave privada em `caminho`, que não pode existir, só legível por quem
+/// corre o programa.
+pub fn criar_ficheiro(caminho: &Path) -> io::Result<Arc<dyn Assinante>> {
+    if caminho.existe() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} já existe", caminho.display()),
+        ));
+    }
+    Ok(Arc::new(EmFicheiro::de_pkcs8(&gerar(caminho)?)?))
+}
+
+/// O que uma chave assina. Entra na identificação dela: a mesma chave noutro
+/// papel tem outro nome público.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Papel {
+    /// Notas (`signed-note`, tipo 1): o estado de uma base, a chave de um autor. A
+    /// primeira linha de cada nota diz de que é.
+    Nota = 1,
+    /// Ter visto o estado de outra base (`tlog-cosignature`, tipo 4).
+    Testemunha = 4,
+}
+
+/// Uma chave pública com o nome por que os outros a conhecem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Publica {
     nome: String,
-    par: Ed25519KeyPair,
+    papel: Papel,
+    chave: [u8; 32],
+}
+
+impl Publica {
+    fn nova(nome: &str, papel: Papel, chave: [u8; 32]) -> io::Result<Self> {
+        if nome.is_empty()
+            || nome.len() > 255
+            || nome.contains(|c: char| c.is_whitespace() || c.is_control() || c == '+')
+        {
+            return Err(mau("nome inválido"));
+        }
+        Ok(Self {
+            nome: nome.into(),
+            papel,
+            chave,
+        })
+    }
+
+    /// Lê uma chave pública escrita como sai do `Display`.
+    pub fn ler(texto: &str, papel: Papel) -> io::Result<Self> {
+        let ilegivel = || mau("chave pública ilegível");
+        let mut partes = texto.trim().splitn(3, '+');
+        let (Some(nome), Some(id), Some(dados)) = (partes.next(), partes.next(), partes.next())
+        else {
+            return Err(ilegivel());
+        };
+        let dados = de_base64(dados).ok_or_else(ilegivel)?;
+        let (Some(&tipo), Ok(chave)) = (dados.first(), dados.get(1..).unwrap_or(&[]).try_into())
+        else {
+            return Err(ilegivel());
+        };
+        if tipo != papel as u8 {
+            return Err(mau("esta chave pública serve para outra coisa"));
+        }
+        let k = Self::nova(nome, papel, chave)?;
+        if k.identificacao() != id {
+            return Err(mau("a identificação não é a desta chave"));
+        }
+        Ok(k)
+    }
+
+    pub fn nome(&self) -> &str {
+        &self.nome
+    }
+
+    fn dados(&self) -> Vec<u8> {
+        let mut d = vec![self.papel as u8];
+        d.extend_from_slice(&self.chave);
+        d
+    }
+
+    fn id(&self) -> [u8; 4] {
+        let mut m = format!("{}\n", self.nome).into_bytes();
+        m.extend_from_slice(&self.dados());
+        let h = ring::digest::digest(&ring::digest::SHA256, &m);
+        let h = h.as_ref();
+        [h[0], h[1], h[2], h[3]]
+    }
+
+    /// Os oito caracteres por que duas pessoas confirmam que falam da mesma chave.
+    pub fn identificacao(&self) -> String {
+        self.id().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn conferir(&self, mensagem: &[u8], assinatura: &[u8]) -> bool {
+        UnparsedPublicKey::new(&ED25519, self.chave)
+            .verify(mensagem, assinatura)
+            .is_ok()
+    }
+
+    /// Se uma destas linhas é a assinatura desta chave sobre `texto`.
+    pub(crate) fn assinou(&self, texto: &str, linhas: &str) -> bool {
+        let inicio = format!("— {} ", self.nome);
+        linhas.lines().any(|l| {
+            l.strip_prefix(&inicio)
+                .and_then(de_base64)
+                .and_then(|d| Some((*d.first_chunk::<4>()?, d[4..].to_vec())))
+                .is_some_and(|(id, s)| id == self.id() && self.conferir(texto.as_bytes(), &s))
+        })
+    }
+}
+
+/// `nome+identificação+base64(papel || chave)`: o que se entrega a quem confere.
+impl std::fmt::Display for Publica {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (id, dados) = (self.identificacao(), base64(&self.dados()));
+        write!(f, "{}+{id}+{dados}", self.nome)
+    }
+}
+
+/// Uma chave privada com o nome por que os outros a conhecem.
+#[derive(Clone)]
+pub struct ChaveComNome {
+    publica: Publica,
+    quem: Arc<dyn Assinante>,
+}
+
+impl ChaveComNome {
+    pub fn nova(nome: &str, papel: Papel, quem: Arc<dyn Assinante>) -> io::Result<Self> {
+        Ok(Self {
+            publica: Publica::nova(nome, papel, quem.publica())?,
+            quem,
+        })
+    }
+
+    pub fn publica(&self) -> &Publica {
+        &self.publica
+    }
+
+    pub(crate) fn assinar_bytes(&self, mensagem: &[u8]) -> io::Result<[u8; 64]> {
+        self.quem.assinar(mensagem)
+    }
+
+    fn linha(&self, antes: &[u8], mensagem: &[u8]) -> io::Result<String> {
+        let mut s = self.publica.id().to_vec();
+        s.extend_from_slice(antes);
+        s.extend_from_slice(&self.quem.assinar(mensagem)?);
+        Ok(format!("— {} {}\n", self.publica.nome, base64(&s)))
+    }
+
+    /// A linha com que esta chave assina o texto de uma nota.
+    pub(crate) fn assinar(&self, texto: &str) -> io::Result<String> {
+        self.linha(&[], texto.as_bytes())
+    }
+
+    /// A linha com que uma testemunha diz que viu este estado a esta hora
+    /// (segundos desde 1970).
+    pub fn testemunhar(&self, texto: &str, hora: u64) -> io::Result<String> {
+        if self.publica.papel != Papel::Testemunha {
+            return Err(mau("esta chave não é de uma testemunha"));
+        }
+        let mensagem = format!("cosignature/v1\ntime {hora}\n{texto}");
+        self.linha(&hora.to_be_bytes(), mensagem.as_bytes())
+    }
+}
+
+pub struct ChaveDeEstado {
+    chave: ChaveComNome,
     trocas: Vec<String>,
 }
 
@@ -49,99 +264,166 @@ pub fn base64(b: &[u8]) -> String {
         .collect()
 }
 
+pub(crate) fn de_base64(s: &str) -> Option<Vec<u8>> {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let sem = s.trim_end_matches('=');
+    let mut v = Vec::with_capacity(sem.len() * 3 / 4);
+    let (mut resto, mut bits) = (0u32, 0);
+    for c in sem.bytes() {
+        resto = resto << 6 | A.iter().position(|a| *a == c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            v.push((resto >> bits) as u8);
+        }
+    }
+    // Só a forma canónica: a que `base64` teria escrito.
+    (base64(&v) == s).then_some(v)
+}
+
 impl ChaveDeEstado {
     /// Abre a chave em `dir`, criando-a na primeira vez. `nome` identifica a
     /// base e entra em tudo o que se assina.
     pub fn abrir_ou_criar(dir: &Path, nome: &str) -> io::Result<Self> {
-        let caminho = dir.join(FICHEIRO_CHAVE);
-        let pkcs8 = match heraclitus_core::mundo::fs::read(&caminho) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if dir.join(FICHEIRO_PUBLICA).existe() {
-                    // Criar outra calada faria todos os auditores tocar alarme.
-                    return Err(mau(format!(
-                        "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} \
-                         para começar outra (os auditores vão ter de receber a chave nova)",
-                        caminho.display(),
-                        dir.join(FICHEIRO_PUBLICA).display()
-                    )));
-                }
-                heraclitus_core::ficheiros::criar_pastas(dir)?;
-                gerar(&caminho)?
+        Self::abrir_ou_criar_em(dir, nome, None)
+    }
+
+    /// Como [`ChaveDeEstado::abrir_ou_criar`], com a chave num cofre.
+    ///
+    /// Uma base que já assina com um ficheiro não passa sozinha para o cofre, nem
+    /// volta: os auditores só seguem uma troca assinada pelas duas chaves.
+    pub fn abrir_ou_criar_em(
+        dir: &Path,
+        nome: &str,
+        cofre: Option<&dyn Cofre>,
+    ) -> io::Result<Self> {
+        let quem = match (guardada(dir)?, cofre) {
+            (Some(Guarda::Ficheiro), None) => abrir_ficheiro(&dir.join(FICHEIRO_CHAVE))?,
+            (Some(Guarda::Ficheiro), Some(_)) => {
+                return Err(mau(format!(
+                    "está configurado um HSM, mas esta base assina com a chave em {}; passe-a \
+                     com `heraclitus signing rotate`, que os auditores seguem",
+                    dir.join(FICHEIRO_CHAVE).display()
+                )))
             }
-            Err(e) => return Err(e),
+            (Some(Guarda::Cofre), None) => {
+                return Err(mau(format!(
+                    "a desta base está num HSM, segundo {}, e não há nenhum configurado; ver \
+                     [signing_hsm]",
+                    dir.join(FICHEIRO_REFERENCIA).display()
+                )))
+            }
+            (Some(Guarda::Cofre), Some(c)) => abrir_no_cofre(dir, c)?,
+            (None, _) if dir.join(FICHEIRO_PUBLICA).existe() => {
+                // Criar outra calada faria todos os auditores tocar alarme.
+                return Err(mau(format!(
+                    "{} não existe, mas esta base já teve uma; reponha-a, ou apague {} para \
+                     começar outra (os auditores vão ter de receber a chave nova)",
+                    dir.join(FICHEIRO_CHAVE).display(),
+                    dir.join(FICHEIRO_PUBLICA).display()
+                )));
+            }
+            (None, None) => {
+                criar_pastas(dir)?;
+                criar_ficheiro(&dir.join(FICHEIRO_CHAVE))?
+            }
+            (None, Some(c)) => {
+                criar_pastas(dir)?;
+                let (referencia, quem) = c.criar(nome)?;
+                trocar_ficheiro(&dir.join(FICHEIRO_REFERENCIA), referencia.as_bytes())?;
+                quem
+            }
         };
-        let trocas = match heraclitus_core::mundo::fs::read(dir.join(FICHEIRO_TROCAS)) {
-            Ok(b) => ler_trocas(&b)?,
+        let chave = ChaveComNome::nova(nome, Papel::Nota, quem)?;
+        let trocas = match fs::read(dir.join(FICHEIRO_TROCAS)) {
+            Ok(b) => que_levam_a(&chave.publica().to_string(), ler_trocas(&b)?),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let mut chave = Self::de_pkcs8(&pkcs8, nome, Vec::new())?;
-        chave.trocas = que_levam_a(&chave.publica(), trocas);
         let publica = dir.join(FICHEIRO_PUBLICA);
         let texto = format!("{}\n", chave.publica());
-        if heraclitus_core::mundo::fs::read_to_string(&publica)
-            .ok()
-            .as_deref()
-            != Some(&texto)
-        {
-            heraclitus_core::mundo::fs::write(publica, texto)?;
+        if fs::read_to_string(&publica).ok().as_deref() != Some(&texto) {
+            fs::write(publica, texto)?;
         }
-        Ok(chave)
-    }
-
-    fn de_pkcs8(pkcs8: &[u8], nome: &str, trocas: Vec<String>) -> io::Result<Self> {
-        if nome.is_empty() || nome.contains(|c: char| c.is_whitespace() || c == '+') {
-            return Err(mau("nome inválido"));
-        }
-        Ok(Self {
-            nome: nome.into(),
-            par: Ed25519KeyPair::from_pkcs8(pkcs8).map_err(mau)?,
-            trocas,
-        })
+        Ok(Self { chave, trocas })
     }
 
     /// Troca a chave em `dir`. A nota da troca fica assinada pelas duas, e é com
     /// ela que um auditor passa da antiga para a nova sem ninguém lha levar.
     pub fn trocar(dir: &Path, nome: &str, hora: &str) -> io::Result<(String, String)> {
-        use std::io::Write;
-        let antiga = Self::abrir_ou_criar(dir, nome)?;
+        Self::trocar_para(dir, nome, hora, None, None)
+    }
+
+    /// Como [`ChaveDeEstado::trocar`], para onde se disser; por omissão, para onde já
+    /// está. `cofre` tem de vir se a
+    /// chave de agora ou a nova lá estiverem.
+    pub fn trocar_para(
+        dir: &Path,
+        nome: &str,
+        hora: &str,
+        destino: Option<Guarda>,
+        cofre: Option<&dyn Cofre>,
+    ) -> io::Result<(String, String)> {
+        let de_agora = guardada(dir)?;
+        // Tirar a chave do HSM por esquecimento seria pior do que não a trocar.
+        let destino = destino.or(de_agora).unwrap_or(Guarda::Ficheiro);
+        let usado = cofre.filter(|_| de_agora != Some(Guarda::Ficheiro));
+        let antiga = Self::abrir_ou_criar_em(dir, nome, usado)?;
         let tmp = dir.join("state.key.new");
-        match heraclitus_core::mundo::fs::remove_file(&tmp) {
+        match fs::remove_file(&tmp) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let nova = Self::de_pkcs8(&gerar(&tmp)?, nome, Vec::new())?;
+        let (referencia, quem) = match destino {
+            Guarda::Ficheiro => (None, criar_ficheiro(&tmp)?),
+            Guarda::Cofre => {
+                let c = cofre.ok_or_else(|| mau("não há nenhum HSM configurado"))?;
+                let (r, q) = c.criar(nome)?;
+                (Some(r), q)
+            }
+        };
+        let nova = ChaveComNome::nova(nome, Papel::Nota, quem)?;
         let texto = format!(
             "{TROCA}\n{}\n{}\ntime {hora}\n",
             antiga.publica(),
             nova.publica()
         );
-        let nota = format!("{texto}\n{}{}", antiga.linha(&texto), nova.linha(&texto));
+        let nota = format!(
+            "{texto}\n{}{}",
+            antiga.chave.assinar(&texto)?,
+            nova.assinar(&texto)?
+        );
         let mut trocas = antiga.trocas.clone();
         trocas.push(nota);
-        // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais
-        // na lista, que se ignora ao abrir, e nunca uma chave nova sem explicação.
-        let destino = dir.join(FICHEIRO_TROCAS);
-        let lista = dir.join("rotations.json.tmp");
-        // Pelo mesmo punho: em Windows só quem pode escrever pode sincronizar.
-        let mut f = heraclitus_core::mundo::fs::File::create(&lista)?;
-        f.write_all(escrever_trocas(&trocas).as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        heraclitus_core::mundo::fs::rename(&lista, destino)?;
-        heraclitus_core::mundo::fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
-        heraclitus_core::mundo::fs::write(
-            dir.join(FICHEIRO_PUBLICA),
-            format!("{}\n", nova.publica()),
+        // Primeiro a nota, depois a chave: um corte a meio deixa uma troca a mais na
+        // lista, que se ignora ao abrir, e nunca uma chave nova sem explicação.
+        trocar_ficheiro(
+            &dir.join(FICHEIRO_TROCAS),
+            escrever_trocas(&trocas).as_bytes(),
         )?;
-        #[cfg(unix)]
-        heraclitus_core::mundo::fs::File::open(dir)?.sync_all()?;
-        Ok((antiga.publica(), nova.publica()))
+        let apagar = |f: &str| match fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+        // Enquanto houver referência é ela que manda.
+        match referencia {
+            None => {
+                fs::rename(&tmp, dir.join(FICHEIRO_CHAVE))?;
+                sincronizar_pasta(dir)?;
+                apagar(FICHEIRO_REFERENCIA)?;
+            }
+            Some(r) => {
+                trocar_ficheiro(&dir.join(FICHEIRO_REFERENCIA), r.as_bytes())?;
+                apagar(FICHEIRO_CHAVE)?;
+            }
+        }
+        fs::write(dir.join(FICHEIRO_PUBLICA), format!("{}\n", nova.publica()))?;
+        sincronizar_pasta(dir)?;
+        Ok((antiga.publica(), nova.publica().to_string()))
     }
 
     pub fn nome(&self) -> &str {
-        &self.nome
+        self.chave.publica().nome()
     }
 
     /// As notas de todas as trocas de chave, por ordem.
@@ -149,30 +431,24 @@ impl ChaveDeEstado {
         &self.trocas
     }
 
-    fn dados(&self) -> Vec<u8> {
-        let mut d = vec![1u8];
-        d.extend_from_slice(self.par.public_key().as_ref());
-        d
-    }
-
-    fn id(&self) -> [u8; 4] {
-        let mut m = format!("{}\n", self.nome).into_bytes();
-        m.extend_from_slice(&self.dados());
-        let h = ring::digest::digest(&ring::digest::SHA256, &m);
-        let h = h.as_ref();
-        [h[0], h[1], h[2], h[3]]
-    }
-
     /// `nome+identificação+base64(0x01 || chave)`: o que se entrega a quem confere.
     pub fn publica(&self) -> String {
-        let id: String = self.id().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{}+{id}+{}", self.nome, base64(&self.dados()))
+        self.chave.publica().to_string()
     }
 
-    fn linha(&self, texto: &str) -> String {
-        let mut s = self.id().to_vec();
-        s.extend_from_slice(self.par.sign(texto.as_bytes()).as_ref());
-        format!("— {} {}\n", self.nome, base64(&s))
+    /// Lê uma nota que esta chave assinou: o tamanho, a raiz e o primeiro LSN.
+    /// `None` se não é desta chave. As outras assinaturas não se conferem.
+    pub fn ler_nota(&self, nota: &str) -> Option<(u64, [u8; 32], u64)> {
+        let (texto, linhas) = nota.rsplit_once("\n\n")?;
+        let texto = format!("{texto}\n");
+        if !self.chave.publica().assinou(&texto, linhas) {
+            return None;
+        }
+        let mut l = texto.lines();
+        let (nome, tamanho, raiz) = (l.next()?, l.next()?.parse().ok()?, l.next()?);
+        let raiz = de_base64(raiz)?.try_into().ok()?;
+        let base = l.find_map(|x| x.strip_prefix("base-lsn "))?.parse().ok()?;
+        (nome == self.nome()).then_some((tamanho, raiz, base))
     }
 
     /// Assina um estado do log.
@@ -182,14 +458,37 @@ impl ChaveDeEstado {
         raiz: &[u8; 32],
         base_lsn: u64,
         hora: &str,
-    ) -> String {
+    ) -> io::Result<String> {
         let texto = format!(
             "{}\n{tamanho}\n{}\nbase-lsn {base_lsn}\ntime {hora}\n",
-            self.nome,
+            self.nome(),
             base64(raiz)
         );
-        format!("{texto}\n{}", self.linha(&texto))
+        Ok(format!("{texto}\n{}", self.chave.assinar(&texto)?))
     }
+}
+
+/// Onde está a chave de `dir`. `None` se ainda não há nenhuma.
+fn guardada(dir: &Path) -> io::Result<Option<Guarda>> {
+    Ok(if dir.join(FICHEIRO_REFERENCIA).existe() {
+        Some(Guarda::Cofre)
+    } else if dir.join(FICHEIRO_CHAVE).existe() {
+        Some(Guarda::Ficheiro)
+    } else {
+        None
+    })
+}
+
+/// Abre a chave que a referência indica.
+fn abrir_no_cofre(dir: &Path, cofre: &dyn Cofre) -> io::Result<Arc<dyn Assinante>> {
+    let referencia = fs::read_to_string(dir.join(FICHEIRO_REFERENCIA))?;
+    let quem = cofre.abrir(referencia.trim())?;
+    // Um corte entre as duas escritas de uma troca deixa cá a antiga.
+    match fs::remove_file(dir.join(FICHEIRO_CHAVE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    Ok(quem)
 }
 
 /// As trocas que acabam na chave `publica`. Uma que ficou a meio, com a nota
@@ -216,7 +515,7 @@ fn gerar(caminho: &Path) -> io::Result<Vec<u8>> {
     use std::io::Write;
     let par = par_novo()?;
     let tmp: PathBuf = caminho.with_extension("tmp");
-    let mut o = heraclitus_core::mundo::fs::OpenOptions::new();
+    let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
@@ -227,7 +526,7 @@ fn gerar(caminho: &Path) -> io::Result<Vec<u8>> {
     let mut f = o.open(&tmp)?;
     f.write_all(&par)?;
     f.sync_all()?;
-    heraclitus_core::mundo::fs::rename(&tmp, caminho)?;
+    fs::rename(&tmp, caminho)?;
     Ok(par)
 }
 
@@ -297,6 +596,10 @@ mod tests {
             ("foobar", "Zm9vYmFy"),
         ] {
             assert_eq!(base64(a.as_bytes()), b);
+            assert_eq!(de_base64(b).as_deref(), Some(a.as_bytes()));
+        }
+        for mau in ["Zg", "Zh==", "Zg=", "Z g=", "="] {
+            assert_eq!(de_base64(mau), None, "{mau}");
         }
     }
 
@@ -317,6 +620,23 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.to_string().contains("já teve uma"), "{e}");
+    }
+
+    #[test]
+    fn so_le_as_notas_que_assinou() {
+        let d = tempfile::tempdir().unwrap();
+        let k = ChaveDeEstado::abrir_ou_criar(d.path(), "heraclitusdb/x").unwrap();
+        let nota = k
+            .assinar_estado(7, &[9; 32], 2, "2026-01-02T03:04:05Z")
+            .unwrap();
+        assert_eq!(k.ler_nota(&nota), Some((7, [9; 32], 2)));
+        let com_mais = format!("{nota}— testemunha AAAA\n");
+        assert_eq!(k.ler_nota(&com_mais), Some((7, [9; 32], 2)));
+        assert_eq!(k.ler_nota(&nota.replace("\n7\n", "\n8\n")), None);
+        assert_eq!(k.ler_nota(""), None);
+        ChaveDeEstado::trocar(d.path(), "heraclitusdb/x", "2026-01-03T00:00:00Z").unwrap();
+        let outra = ChaveDeEstado::abrir_ou_criar(d.path(), "heraclitusdb/x").unwrap();
+        assert_eq!(outra.ler_nota(&nota), None);
     }
 
     #[test]

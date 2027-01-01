@@ -44,8 +44,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 pub mod assinatura;
+pub mod autoria;
 pub mod provider;
 pub use provider::*;
+
+/// Um segredo novo de 32 bytes, em hexadecimal: o token de um utilizador.
+pub fn segredo_novo() -> String {
+    let mut b = [0u8; 32];
+    aleatorio(&mut b);
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 /// Magic prefix do envelope v1 (legado, só leitura): AAD = contexto do agente.
 pub const ENC_MAGIC: &[u8; 8] = b"HRKLENC1";

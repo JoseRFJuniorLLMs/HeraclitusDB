@@ -6,6 +6,7 @@ use crate::modulos::SentinelRuntime;
 use crate::modulos::{Modulo, Presenca};
 use heraclitus_core::condicao::{Condicao, DOC_ATTR};
 use heraclitus_core::{data, AccessRole, Episode, EventKind, ProductPoint};
+use heraclitus_crypto::autoria::Autoria;
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
 use heraclitus_query::alcance::Alcance;
@@ -20,20 +21,29 @@ fn sentinel_op(_: Option<&SentinelRuntime>, _: &str, _: &str, _: &str) -> (bool,
     (false, Modulo::Soc.ausente().to_string())
 }
 
+#[path = "grpc_ficheiros.rs"]
+mod ficheiros;
+
 pub struct Service {
     engine: Arc<Engine>,
     sentinel: Option<Arc<SentinelRuntime>>,
     autenticador: Option<Arc<crate::auth::Authenticator>>,
-    a_parar: Option<tokio::sync::watch::Receiver<bool>>,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 }
 
 impl Service {
+    /// Os outros bancos do servidor, para quem os administra.
+    pub fn com_bancos(mut self, bancos: std::sync::Weak<crate::bancos::Bancos>) -> Self {
+        self.bancos = bancos;
+        self
+    }
+
     pub fn new(engine: Arc<Engine>) -> Self {
         Self {
             engine,
             sentinel: None,
             autenticador: None,
-            a_parar: None,
+            bancos: Default::default(),
         }
     }
 
@@ -42,20 +52,13 @@ impl Service {
             engine,
             sentinel,
             autenticador: None,
-            a_parar: None,
+            bancos: Default::default(),
         }
     }
 
     /// Para as subscrições abertas se fecharem quando a credencial é revogada.
     pub fn com_autenticador(mut self, a: Arc<crate::auth::Authenticator>) -> Self {
         self.autenticador = Some(a);
-        self
-    }
-
-    /// Para as subscrições abertas acabarem quando o servidor pára. Sem isto ele
-    /// espera que quem as abriu se vá embora.
-    pub fn com_paragem(mut self, a_parar: tokio::sync::watch::Receiver<bool>) -> Self {
-        self.a_parar = Some(a_parar);
         self
     }
 }
@@ -168,6 +171,7 @@ fn episode_json(lsn: u64, e: &Episode) -> String {
         "attrs": e.attrs,
         "parents": e.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "ts_hlc": e.ts_hlc,
+        "recorded_at": heraclitus_core::data::iso_ms_utc((e.ts_hlc >> 16) as i64),
         "valid_from": e.valid_from,
         "valid_to": e.valid_to,
     })
@@ -277,10 +281,22 @@ impl Service {
                     .map_err(|_| Status::invalid_argument("bad parent ULID"))?,
             );
         }
+        let autoria = r
+            .author
+            .map(|a| {
+                Ok::<_, Status>(Autoria {
+                    autor: a.name,
+                    envio: r.idempotency_key.clone(),
+                    hora: a.signed_at_ms,
+                    assinatura: a.signature.try_into().map_err(|_| {
+                        Status::invalid_argument("author.signature tem de ter 64 bytes")
+                    })?,
+                })
+            })
+            .transpose()?;
         Ok(Pedido {
-            episodio: e,
-            chave: r.idempotency_key,
-            condicao,
+            autoria,
+            ..Pedido::novo(e, r.idempotency_key, condicao)
         })
     }
 }
@@ -374,7 +390,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
             }
             let (e, key) = (&pedido.episodio, &pedido.chave);
             self.engine
-                .validar_append(e, key)
+                .validar_pedido(&pedido)
                 .map_err(|err| com_indice(status_do_append(err)))?;
             if let Some(p) = &e.embedding {
                 let esta = (p.hyp.len(), p.sph.len(), p.euc.len());
@@ -510,7 +526,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::ProveRequest>,
     ) -> Result<Response<pb::ProveResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
-        let lsns = req.into_inner().lsns;
+        let pb::ProveRequest { lsns, witnessed } = req.into_inner();
         if lsns.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
                 "{} registros excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
@@ -528,7 +544,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         "o LSN {lsn} não existe"
                     ))),
                 })
-                .and_then(|()| engine.evidencia(&lsns));
+                .and_then(|()| match witnessed {
+                    true => engine.evidencia_testemunhada(&lsns),
+                    false => engine.evidencia(&lsns),
+                });
             engine.leitura_auditada(&format!("gRPC Prove {lsns:?}"), &principal.name, resultado)
         })
         .await
@@ -542,13 +561,87 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::SignedStateRequest>,
     ) -> Result<Response<pb::SignedStateResponse>, Status> {
         crate::auth::require(&req, AccessRole::Reader)?;
-        let conhecido = req.into_inner().known_size;
+        let pb::SignedStateRequest {
+            known_size,
+            witnessed,
+        } = req.into_inner();
         let engine = self.engine.clone();
-        let json = tokio::task::spawn_blocking(move || engine.estado_assinado(conhecido))
+        let json = tokio::task::spawn_blocking(move || match witnessed {
+            true => engine.estado_testemunhado(known_size),
+            false => engine.estado_assinado(known_size),
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::SignedStateResponse { json }))
+    }
+
+    async fn consistency(
+        &self,
+        req: Request<pb::ConsistencyRequest>,
+    ) -> Result<Response<pb::ConsistencyResponse>, Status> {
+        crate::auth::require(&req, AccessRole::Reader)?;
+        let pb::ConsistencyRequest { from_size, to_size } = req.into_inner();
+        let engine = self.engine.clone();
+        let nos = tokio::task::spawn_blocking(move || engine.consistencia(from_size, to_size))
             .await
             .map_err(internal)?
             .map_err(status_do_append)?;
-        Ok(Response::new(pb::SignedStateResponse { json }))
+        Ok(Response::new(pb::ConsistencyResponse {
+            proof: nos.iter().map(|n| n.to_vec()).collect(),
+        }))
+    }
+
+    /// De Auditor: quem trocasse as assinaturas das testemunhas por outras
+    /// inválidas deixava toda a gente sem provas com testemunhas.
+    async fn submit_witnessed_state(
+        &self,
+        req: Request<pb::WitnessedState>,
+    ) -> Result<Response<pb::WitnessedStateAccepted>, Status> {
+        crate::auth::require(&req, AccessRole::Auditor)?;
+        let nota = req.into_inner().note;
+        let engine = self.engine.clone();
+        let size = tokio::task::spawn_blocking(move || engine.receber_testemunhado(&nota))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::WitnessedStateAccepted { size }))
+    }
+
+    async fn submit_author_key(
+        &self,
+        req: Request<pb::AuthorKeyStatement>,
+    ) -> Result<Response<pb::AppendResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Writer)?;
+        let nota = req.into_inner().note;
+        let engine = self.engine.clone();
+        let g = tokio::task::spawn_blocking(move || engine.declarar_chave(&principal, &nota))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::AppendResponse {
+            lsn: g.lsn,
+            deduplicated: g.repetido,
+            event_id: g.id,
+            receipt: String::new(),
+        }))
+    }
+
+    async fn author_keys(
+        &self,
+        req: Request<pb::AuthorKeysRequest>,
+    ) -> Result<Response<pb::AuthorKeysResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        let nome = req.into_inner().name;
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || {
+            let r = engine.chaves_do_autor(&nome);
+            engine.leitura_auditada(&format!("gRPC AuthorKeys {nome:?}"), &principal.name, r)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::AuthorKeysResponse { json }))
     }
 
     async fn recall(
@@ -586,6 +679,36 @@ impl pb::heraclitus_server::Heraclitus for Service {
         }))
     }
 
+    async fn put_part(
+        &self,
+        req: Request<pb::PutPartRequest>,
+    ) -> Result<Response<pb::PutPartResponse>, Status> {
+        self.guardar_parte(req).await
+    }
+
+    async fn list_parts(
+        &self,
+        req: Request<pb::ListPartsRequest>,
+    ) -> Result<Response<pb::ListPartsResponse>, Status> {
+        self.listar_partes(req).await
+    }
+
+    async fn complete_file(
+        &self,
+        req: Request<pb::CompleteFileRequest>,
+    ) -> Result<Response<pb::AppendResponse>, Status> {
+        self.concluir(req).await
+    }
+
+    type ReadFileStream = ReceiverStream<Result<pb::FileChunk, Status>>;
+
+    async fn read_file(
+        &self,
+        req: Request<pb::ReadFileRequest>,
+    ) -> Result<Response<Self::ReadFileStream>, Status> {
+        self.ler_ficheiro(req).await
+    }
+
     type SubscribeStream = ReceiverStream<Result<pb::EventMessage, Status>>;
 
     async fn subscribe(
@@ -593,7 +716,10 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::SubscribeRequest>,
     ) -> Result<Response<Self::SubscribeStream>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
-        let from = req.into_inner().from_lsn;
+        let pb::SubscribeRequest {
+            from_lsn: from,
+            durable,
+        } = req.into_inner();
         let engine = self.engine.clone();
         // Auditoria recursiva 2026-10-03, iteração 2: o Subscribe entrega
         // conteúdo e attrs de todos os episódios desde `from_lsn` (o log
@@ -613,13 +739,14 @@ impl pb::heraclitus_server::Heraclitus for Service {
         let mut live = engine.log.tail_subscribe();
         let autenticador = self.autenticador.clone();
         let quem_le = principal.clone();
+        let a_fechar = autenticador.as_ref().map(|a| a.a_fechar());
         let revogada = move || {
             autenticador
                 .as_ref()
                 .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
         };
         const REVOGADA: &str = "a credencial desta subscrição foi revogada";
-        let (saida, a_parar) = (tx.clone(), self.a_parar.clone());
+        let saida = tx.clone();
         let entregar = async move {
             let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
             conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -642,7 +769,13 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     let engine_scan = engine.clone();
                     let start = next;
                     let batch = match tokio::task::spawn_blocking(move || {
-                        engine_scan.log.scan(start, start.saturating_add(256))
+                        let ate = start.saturating_add(256);
+                        let mut lidos = engine_scan.log.scan(start, ate)?;
+                        engine_scan.sem_o_que_saiu(&mut lidos)?;
+                        if let (true, Some((ultimo, _))) = (durable, lidos.last()) {
+                            engine_scan.log.no_disco(*ultimo)?;
+                        }
+                        Ok::<_, heraclitus_core::HeraclitusError>(lidos)
                     })
                     .await
                     {
@@ -699,8 +832,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                             if lsn < next {
                                 continue;
                             }
-                            if lsn > next {
-                                // missed events: re-read from the log
+                            if lsn > next || durable {
+                                // missed events: re-read from the log. O aviso de
+                                // um registo novo sai antes de ele estar no disco.
                                 continue 'catchup;
                             }
                             next = lsn + 1;
@@ -725,7 +859,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         };
         tokio::spawn(async move {
             let parar = async {
-                match a_parar {
+                match a_fechar {
                     Some(mut p) => drop(p.wait_for(|p| *p).await),
                     None => std::future::pending().await,
                 }
@@ -735,7 +869,8 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 // Quem lia foi-se embora.
                 () = saida.closed() => {}
                 () = parar => {
-                    let _ = saida.try_send(Err(Status::unavailable("o servidor está a parar")));
+                    let s = Status::unavailable("o banco deixou de estar disponível");
+                    let _ = saida.try_send(Err(s));
                 }
             }
         });
@@ -773,6 +908,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
             | "deferred-anchor-prepare"
             | "deferred-anchors"
             | "model-bundles" => AccessRole::Auditor,
+            op if crate::grpc_servidor::DE_LEITURA.contains(&op) => AccessRole::Auditor,
             _ => AccessRole::Admin,
         };
         let principal = crate::auth::require(&req, required)?;
@@ -782,6 +918,7 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // tokio (o mesmo padrão já corrigido no `append`/`query`).
         let engine = self.engine.clone();
         let sentinel = self.sentinel.clone();
+        let bancos = self.bancos.upgrade();
         let operation = r.op.clone();
         let audit_principal = principal.name.clone();
         let admin_ctx = crate::trusted_admin::AdminContext::new(
@@ -798,6 +935,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                 let result = engine.external_rpc(&admin_ctx, &r.op, &r.arg);
                 engine.audit_admin(&operation, result.is_ok(), &audit_principal);
                 return match result { Ok(value) => (true, value), Err(error) => (false, error.to_string()) };
+            }
+            if let Some(r) = crate::grpc_servidor::executar(&engine, bancos, &principal, &r.op, &r.arg) {
+                return r;
             }
             let dispatch = |token: Option<&crate::trusted_admin::AdminExecutionToken>| {
                 match r.op.as_str() {
@@ -1563,6 +1703,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1577,6 +1718,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Writer]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1600,6 +1742,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         });
         req
     }
@@ -1738,6 +1881,7 @@ mod testes_dimensao_do_embedding {
             roles: Arc::new(vec![AccessRole::Reader]),
             credencial: None,
             scopes: Default::default(),
+            databases: Default::default(),
         };
 
         let mut req = Request::new(pb::RecallRequest {
@@ -1747,7 +1891,10 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(leitor.clone());
         svc.recall(req).await.unwrap();
 
-        let mut req = Request::new(pb::SubscribeRequest { from_lsn: 0 });
+        let mut req = Request::new(pb::SubscribeRequest {
+            from_lsn: 0,
+            durable: false,
+        });
         req.extensions_mut().insert(leitor);
         let mut stream = svc.subscribe(req).await.unwrap().into_inner();
         // Consome o primeiro episódio para garantir que o stream entregou dados.
@@ -1778,6 +1925,58 @@ mod testes_dimensao_do_embedding {
         // O relatório de acessos do titular passa a ver o Recall.
         let r = engine.titular_acessos("maria", 100);
         assert_eq!(r["total"], 1, "{r}");
+    }
+
+    /// Com fsync de tempos a tempos, um registo vê-se antes de estar no disco. Quem
+    /// o copia para outro lado só o pode receber depois.
+    #[tokio::test]
+    async fn uma_subscricao_duravel_so_entrega_o_que_esta_no_disco() {
+        use tokio_stream::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().into(),
+            fsync: heraclitus_core::FsyncPolicy::GroupCommit {
+                interval_ms: 3_600_000,
+            },
+            ..Default::default()
+        };
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let svc = Service::new(engine.clone());
+        let duraveis = || {
+            let v6 = engine.log.so_v6().unwrap();
+            v6.estado_duravel().unwrap().tamanho
+        };
+        let gravar = |n: usize| svc.append_batch(lote(vec![item("x", ""); n]));
+        gravar(300).await.unwrap();
+        assert_eq!(duraveis(), 0, "nada pediu o disco ainda");
+        let abrir = |durable| {
+            let mut req = Request::new(pb::SubscribeRequest {
+                from_lsn: 0,
+                durable,
+            });
+            req.extensions_mut().insert(Principal {
+                name: "leitor".into(),
+                roles: Arc::new(vec![AccessRole::Reader]),
+                credencial: None,
+                scopes: Default::default(),
+                databases: Default::default(),
+            });
+            req
+        };
+        let mut solta = svc.subscribe(abrir(false)).await.unwrap().into_inner();
+        assert_eq!(solta.next().await.unwrap().unwrap().lsn, 0);
+        assert_eq!(duraveis(), 0);
+        let mut firme = svc.subscribe(abrir(true)).await.unwrap().into_inner();
+        for lsn in 0..300 {
+            assert_eq!(firme.next().await.unwrap().unwrap().lsn, lsn);
+            assert!(duraveis() > lsn);
+        }
+        // E os que chegam com ela já aberta.
+        for lsn in 300..320 {
+            gravar(1).await.unwrap();
+            assert_eq!(firme.next().await.unwrap().unwrap().lsn, lsn);
+            assert!(duraveis() > lsn);
+        }
     }
 
     /// Segunda ronda: num índice vazio o `embedding_layout()` era None para

@@ -5,11 +5,13 @@
 //! `docs/md/FORMATO_DAS_PROVAS.md`.
 
 pub mod arvore;
+pub mod autoria;
 pub mod nota;
 pub mod prova;
 pub mod registo;
 
-pub use nota::{ChavePublica, Estado};
+pub use autoria::{conferir_autoria, Autoria};
+pub use nota::{ChaveDeTestemunha, ChavePublica, Estado, Testemunhas, Testemunho};
 pub use prova::{avancar, conferir, Conferido, Confiado, Consistencia, Conteudo, Evidencia};
 
 /// Porque é que algo não foi aceite.

@@ -65,6 +65,15 @@ ok "pacote adulterado e pasta alheia: recusados"
 
 # ── como serviço ─────────────────────────────────────────────────────────────
 if [ "${DESCARTAVEL:-}" != 1 ]; then echo "serviço: não testado (só com DESCARTAVEL=1)"; exit 0; fi
+# Uma máquina endurecida, em que o /tmp não deixa rodar programas.
+mkdir "$t/noexec"
+sudo mount -t tmpfs -o noexec,mode=1777 tmpfs "$t/noexec"
+trap 'sudo umount "$t/noexec" 2>/dev/null || true; limpar' EXIT
+TMPDIR="$t/noexec" sh "$aqui/instalar.sh" --arquivo "$pacote" --pasta "$t/endurecida" >/dev/null
+"$t/endurecida/bin/heraclitus-server" --version >/dev/null || falha "não instalou com o /tmp sem execução"
+sudo umount "$t/noexec"
+ok "instala com o /tmp que não deixa rodar programas"
+
 url=http://127.0.0.1:7475
 sudo sh "$aqui/instalar.sh" --arquivo "$pacote"
 esperar $url

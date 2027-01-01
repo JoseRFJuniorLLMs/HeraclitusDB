@@ -85,6 +85,10 @@ impl Principal {
 
 impl Alcance for Principal {
     fn ve(&self, e: &Episode) -> bool {
+        // Uma parte de um ficheiro lê-se pelo registo dele.
+        if heraclitus_core::partes::parte(e) {
+            return false;
+        }
         if e_auditoria(e) && !self.allows(AccessRole::Auditor) {
             return false;
         }
@@ -110,5 +114,42 @@ impl Alcance for Principal {
         let mut props = props.to_vec();
         props.push((PRINCIPAL_ATTR.into(), Value::Str(self.name.clone())));
         Ok(props)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heraclitus_core::HeraclitusConfig;
+    use heraclitus_query::alcance::ComAlcance;
+
+    #[test]
+    fn uma_consulta_nao_escreve_nomes_reservados() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: d.path().into(),
+            ..Default::default()
+        };
+        let engine = Engine::open(&cfg).unwrap();
+        let quem = crate::auth::Authenticator::from_config(&cfg)
+            .unwrap()
+            .resolver(None)
+            .unwrap();
+        let visto = ComAlcance {
+            be: &engine,
+            alcance: &quem,
+        };
+        for a in [
+            "__heraclitus_shredded",
+            "__heraclitus_encrypted_fields_v1",
+            "__heraclitus_commitment",
+            "__heraclitus_author_key",
+            PRINCIPAL_ATTR,
+        ] {
+            let r = heraclitus_query::execute(&format!("CREATE (n:Nota {{{a}: \"x\"}})"), &visto);
+            assert!(r.is_err(), "{a}: {r:?}");
+        }
+        heraclitus_query::execute("CREATE (n:Nota {a: \"x\"})", &visto).unwrap();
+        assert_eq!(engine.head(), 1);
     }
 }

@@ -10,7 +10,18 @@ service RaftTransport {
   rpc AppendEntries(RaftEnvelope) returns (RaftEnvelope);
   rpc Vote(RaftEnvelope) returns (RaftEnvelope);
   rpc InstallSnapshot(RaftEnvelope) returns (RaftEnvelope);
+  // Registos do log, para outro nó refazer um segmento que o disco dele estragou.
+  // Só com mTLS, ou no mesmo computador.
+  rpc Records(RaftEnvelope) returns (RaftEnvelope);
 }
 
 // Envelope opaco: `payload` é o bincode do pedido/resposta de raft.
-message RaftEnvelope { bytes payload = 1; }
+//
+// Um pedido para o grupo de um banco que não é o principal leva o nome em `group` e o
+// corpo em `group_payload`, com `payload` vazio: um nó antigo, que não conhece os
+// grupos, não o consegue ler, em vez de o entregar ao grupo errado.
+message RaftEnvelope {
+  bytes payload = 1;
+  string group = 2;
+  bytes group_payload = 3;
+}

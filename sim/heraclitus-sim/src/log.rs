@@ -8,6 +8,8 @@
 //!   lote nunca fica a meio;
 //! * nada aparece que ninguém tenha pedido;
 //! * a raiz de um estado que já se podia ter assinado nunca muda;
+//! * o que se mandou descartar deixa de se ler e continua a provar-se; nada mais
+//!   perde o conteúdo;
 //! * o banco volta a abrir. Só pode recusar se o disco estragou história que já
 //!   estava confirmada, e nesse caso di-lo; nunca responde com outra coisa.
 
@@ -17,6 +19,7 @@ use heraclitus_core::mundo::relogio::Relogio;
 use heraclitus_core::mundo::{entrar, Maquina};
 use heraclitus_core::{Episode, EventId, EventKind, FsyncPolicy, HeraclitusError, Lsn};
 use heraclitus_crypto::KeyStore;
+use heraclitus_log::casca::{descartado, Intervalos};
 use heraclitus_log::v6::hrki::IndexPolicySet;
 use heraclitus_log::v6::{copia, EstadoDaArvore, IntegrityLevel, PackingProfile, V6Log};
 use heraclitus_proof::arvore as provas;
@@ -32,6 +35,7 @@ pub struct Relatorio {
     pub recusas_justas: u64,
     pub operacoes: u64,
     pub mensagens: u64,
+    pub descartados: u64,
     /// Igual em duas voltas da mesma semente.
     pub rasto: u64,
 }
@@ -65,6 +69,10 @@ struct Modelo {
     /// Estados que alguém podia ter guardado, assinados.
     estados: Vec<EstadoDaArvore>,
     ultimo_hlc: u64,
+    /// O que já se pediu para descartar: pode estar em casca.
+    pedidos: Intervalos,
+    /// O que o log disse que descartou: tem de estar em casca.
+    fora: Intervalos,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +85,7 @@ struct Plano {
     quedas: u64,
     podridao: bool,
     relogio_louco: bool,
-    pesos: [u64; 14],
+    pesos: [u64; 16],
 }
 
 impl Plano {
@@ -157,6 +165,8 @@ pub fn correr(semente: u64, passos: u64, contar: bool) -> Result<Relatorio, Defe
             pendentes: Vec::new(),
             estados: Vec::new(),
             ultimo_hlc: 0,
+            pedidos: Intervalos::default(),
+            fora: Intervalos::default(),
         },
         estragos: Vec::new(),
         log: None,
@@ -361,7 +371,6 @@ impl Simulacao {
             "o log voltou com {head} registos, {} estavam confirmados, e o dano não foi na cauda",
             self.modelo.duravel
         );
-        let m = &mut self.modelo;
         let lidos = match log.scan(0, u64::MAX) {
             Ok(v) => v,
             Err(e) if !self.estragos.is_empty() && e_corrupcao(&e) => {
@@ -382,8 +391,12 @@ impl Simulacao {
         }
         let lidos: Vec<_> = lidos
             .into_iter()
-            .map(|(_, e)| (e.id, resumo(&e), e.ts_hlc))
-            .collect();
+            .map(|(lsn, e)| Ok((e.id, self.resumo_do_lido(lsn, &e, "arranque")?, e.ts_hlc)))
+            .collect::<R<_>>()?;
+        let m = &mut self.modelo;
+        // O que se perdeu por dano no disco leva consigo o que se sabia dele.
+        m.pedidos = cortar(&m.pedidos, head);
+        m.fora = cortar(&m.fora, head);
         for w in lidos.windows(2) {
             exigir!(w[0].2 < w[1].2, "o carimbo de hora não cresce com o LSN");
         }
@@ -588,6 +601,12 @@ impl Simulacao {
                 })
             }
             12 => self.copiar(),
+            13 => self.descartar(),
+            14 => self.manutencao("suspensão", |l, a| {
+                let de = a.ate(l.head() + 1);
+                let ate = de + a.ate(300);
+                l.set_legal_hold_range(de, ate, a.chance(0.3)).map(drop)
+            }),
             _ => self.apodrecer(),
         }
     }
@@ -711,20 +730,43 @@ impl Simulacao {
         })
     }
 
+    /// O resumo do que está em `lsn`. O de um registo descartado é o que ele tinha,
+    /// se havia ordem para o descartar.
+    fn resumo_do_lido(&self, lsn: Lsn, e: &Episode, onde: &str) -> R<[u8; 32]> {
+        if !descartado(e) {
+            exigir!(
+                !self.modelo.fora.contem(lsn),
+                "{onde}: o LSN {lsn} foi descartado e o conteúdo voltou"
+            );
+            return Ok(resumo(e));
+        }
+        exigir!(
+            self.modelo.pedidos.contem(lsn),
+            "{onde}: o LSN {lsn} perdeu o conteúdo sem ninguém o mandar"
+        );
+        exigir!(
+            e.content.is_empty() && e.agent_id.is_empty() && e.attrs.len() == 1,
+            "{onde}: o LSN {lsn} foi descartado e ainda traz conteúdo"
+        );
+        match self.esperado(lsn) {
+            Some((id, r)) if id == e.id => Ok(r),
+            _ => Err(Defeito(format!(
+                "{onde}: a casca do LSN {lsn} é de outro registo"
+            ))),
+        }
+    }
+
     fn igual(&self, lsn: Lsn, e: &Episode, onde: &str) -> R {
+        let este = (e.id, self.resumo_do_lido(lsn, e, onde)?);
         let Some(certo) = self.esperado(lsn) else {
             // Uma gravação que deu erro pode ter ficado, e ver-se.
-            let este = (e.id, resumo(e));
             let falhadas = self.modelo.pendentes.iter().filter(|p| p.lsn.is_none());
             if falhadas.flat_map(|p| &p.registos).any(|r| *r == este) {
                 return Ok(());
             }
             return Err(Defeito(format!("{onde}: o LSN {lsn} não devia existir")));
         };
-        exigir!(
-            certo == (e.id, resumo(e)),
-            "{onde}: o LSN {lsn} devolveu outro registo"
-        );
+        exigir!(certo == este, "{onde}: o LSN {lsn} devolveu outro registo");
         Ok(())
     }
 
@@ -829,17 +871,14 @@ impl Simulacao {
             match log.provar(&[lsn], &estado) {
                 Ok(v) => {
                     let p = &v[0];
-                    let mut h = blake3::Hasher::new();
-                    h.update(heraclitus_log::v6::DOMAIN_CANONICAL_RECORD);
-                    h.update(&p.registo.canonico);
+                    let folha = p.registo.descartado.unwrap_or_else(|| {
+                        let mut h = blake3::Hasher::new();
+                        h.update(heraclitus_log::v6::DOMAIN_CANONICAL_RECORD);
+                        h.update(&p.registo.canonico);
+                        *h.finalize().as_bytes()
+                    });
                     exigir!(
-                        provas::verificar_inclusao(
-                            h.finalize().as_bytes(),
-                            lsn,
-                            promete,
-                            &p.caminho,
-                            &estado.raiz
-                        ),
+                        provas::verificar_inclusao(&folha, lsn, promete, &p.caminho, &estado.raiz),
                         "a prova do LSN {lsn} não confere"
                     );
                 }
@@ -864,6 +903,77 @@ impl Simulacao {
             }
         } else {
             m.duravel = m.duravel.max(promete);
+        }
+        Ok(())
+    }
+
+    fn descartar(&mut self) -> R {
+        let Some(log) = &self.log else {
+            return Ok(());
+        };
+        // Só se manda descartar o que se sabe o que é.
+        let limite = self.modelo.certo.len() as u64;
+        if limite == 0 {
+            return Ok(());
+        }
+        let mut saem = Intervalos::default();
+        let (mut lsn, fim) = (self.acaso.ate(limite), self.acaso.ate(limite) + 1);
+        while lsn < fim {
+            saem.acrescentar(lsn);
+            lsn += if self.acaso.chance(0.8) {
+                1
+            } else {
+                self.acaso.entre(2, 40)
+            };
+        }
+        if self.acaso.chance(0.4) {
+            // O que o servidor faz: a cada passagem, tudo o que já mandou sair.
+            saem.unir(&self.modelo.pedidos);
+        }
+        self.modelo.pedidos.unir(&saem);
+        let r = log.descartar(&saem);
+        self.dizer(|| format!("descartar {saem:?}: {r:?}"));
+        let feito = match r {
+            Ok(f) => f,
+            Err(e) => {
+                exigir!(self.desculpa(&e), "o descarte falhou sem razão: {e}");
+                self.depois_de_erro();
+                return Ok(());
+            }
+        };
+        self.rel.descartados += feito.registos;
+        exigir!(
+            feito.fora_do_disco.is_empty(),
+            "não há armazenamento frio nesta máquina"
+        );
+        exigir!(
+            feito.por_apagar == 0,
+            "ficaram {} ficheiros por apagar sem ninguém os ler",
+            feito.por_apagar
+        );
+        if !feito.suspensos.is_empty() || self.disco.caido() {
+            return Ok(());
+        }
+        self.modelo.fora.unir(&saem);
+        // De cada segmento por onde passou só pode ficar um ficheiro com registos.
+        let mut quantos = std::collections::BTreeMap::<String, usize>::new();
+        for (p, _) in self.disco.listar() {
+            let n = p.file_name().unwrap_or_default().to_string_lossy();
+            if n.ends_with(".hrkl") && !p.to_string_lossy().contains("copia") {
+                if let Some((segmento, _)) = n.split_once('.') {
+                    *quantos.entry(segmento.into()).or_default() += 1;
+                }
+            }
+        }
+        for d in log.manifest().segments_v2 {
+            if saem.toca(d.first_lsn, d.first_lsn + d.record_count) {
+                let nome = format!("{:020}", d.segment_id);
+                exigir!(
+                    quantos.get(&nome) == Some(&1),
+                    "o segmento {nome} tem {:?} ficheiros depois do descarte: {d:?}",
+                    quantos.get(&nome)
+                );
+            }
         }
         Ok(())
     }
@@ -959,6 +1069,16 @@ impl Plano {
             || self.falhas.sincronizar > 0.0
             || self.falhas.capacidade.is_some()
     }
+}
+
+/// Os de `i` abaixo de `ate`.
+fn cortar(i: &Intervalos, ate: Lsn) -> Intervalos {
+    let dentro: Vec<_> = i
+        .iter()
+        .filter(|(de, _)| *de < ate)
+        .map(|(de, a)| (de, a.min(ate)))
+        .collect();
+    dentro.try_into().unwrap_or_default()
 }
 
 fn e_corrupcao(e: &HeraclitusError) -> bool {

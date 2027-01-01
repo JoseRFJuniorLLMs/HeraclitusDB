@@ -264,7 +264,9 @@ fn estado_assinado_le_se_de_fora() {
     let k = ChaveDeEstado::abrir_ou_criar(dir.path(), "heraclitusdb/teste").unwrap();
     let publica = heraclitus_proof::ChavePublica::ler(&k.publica()).unwrap();
     assert_eq!(publica.texto(), k.publica());
-    let nota = k.assinar_estado(7, &[9; 32], 2, "2026-01-02T03:04:05Z");
+    let nota = k
+        .assinar_estado(7, &[9; 32], 2, "2026-01-02T03:04:05Z")
+        .unwrap();
     let e = Estado::abrir(&nota, &publica).unwrap();
     assert_eq!((e.tamanho, e.raiz, e.base_lsn), (7, [9; 32], 2));
     assert_eq!(e.hora, "2026-01-02T03:04:05Z");

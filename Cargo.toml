@@ -27,6 +27,13 @@ members = [
     "crates/heraclitus-client",
     "crates/heraclitus-auditor",
     "crates/heraclitus-carontes",
+    "crates/heraclitus-http",
+    "crates/heraclitus-witness",
+    "crates/heraclitus-author",
+    "crates/heraclitus-pg",
+    "crates/heraclitus-delivery",
+    "crates/heraclitus-private",
+    "crates/heraclitus-hsm",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
     "tools/heraclitus-qualifier",
@@ -56,7 +63,7 @@ members = [
 exclude = ["sdk/python-embedded", "fuzz"]
 
 [workspace.package]
-version = "4.1.0"
+version = "6.0.0"
 edition = "2021"
 # Com a permissão adicional de GPL-EXCEPTION.md, que não tem identificador SPDX próprio.
 license = "GPL-2.0-only"
@@ -86,6 +93,10 @@ heraclitus-tier = { path = "crates/heraclitus-tier" }
 heraclitus-query = { path = "crates/heraclitus-query" }
 heraclitus-proto = { path = "crates/heraclitus-proto" }
 heraclitus-client = { path = "crates/heraclitus-client" }
+heraclitus-author = { path = "crates/heraclitus-author" }
+heraclitus-pg = { path = "crates/heraclitus-pg" }
+heraclitus-http = { path = "crates/heraclitus-http" }
+heraclitus-hsm = { path = "crates/heraclitus-hsm" }
 heraclitus-analytics = { path = "crates/heraclitus-analytics" }
 heraclitus-raft = { path = "crates/heraclitus-raft" }
 heraclitus-server = { path = "crates/heraclitus-server" }

@@ -1,6 +1,9 @@
 //! Uma credencial limitada a um órgão, ou a um processo, não vê, não grava e
 //! não descobre nada de fora.
 
+#[path = "comum/portas.rs"]
+mod portas;
+
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::{AccessCredential, AccessRole, AccessScope, HeraclitusConfig};
 use std::time::{Duration, Instant};
@@ -16,6 +19,7 @@ fn cred(quem: &str, papel: AccessRole, scopes: Option<Vec<AccessScope>>) -> Acce
         token_blake3: blake3::hash(token(quem).as_bytes()).to_hex().to_string(),
         roles: vec![papel],
         scopes,
+        databases: None,
     }
 }
 
@@ -34,8 +38,7 @@ struct Servidor {
 impl Servidor {
     async fn novo() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [addr, rest, _] = l.map(|l| l.local_addr().unwrap().to_string());
+        let [addr, rest] = portas::livres();
         let so_processo = AccessScope::new([
             ("orgao", vec!["saude"]),
             ("processo", vec!["2026-1", "2026-2"]),
@@ -273,7 +276,7 @@ async fn cada_orgao_so_ve_e_so_grava_o_seu() {
     };
     write!(
         t,
-        "POST /content HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /content HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {basic}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut r = String::new();

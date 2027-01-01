@@ -9,10 +9,10 @@
 //! O estado confiado só avança com prova. Depois de um alarme fica onde estava, e
 //! a resposta que o causou fica guardada ao lado, assinada pelo servidor.
 
-pub mod aviso;
+pub use heraclitus_http::aviso;
 
 use heraclitus_client::{tonic, Client};
-use heraclitus_proof::{avancar, ChavePublica, Confiado, Erro, Estado};
+use heraclitus_proof::{avancar, ChavePublica, Confiado, Erro, Estado, Testemunhas};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -102,6 +102,13 @@ pub struct Caderno {
     chave: ChavePublica,
     confiado: Option<Confiado>,
     idade_maxima_secs: u64,
+    testemunhas: Option<Vigiadas>,
+}
+
+/// As testemunhas que se exigem, e há quanto tempo podem ter visto o estado.
+struct Vigiadas {
+    quem: Testemunhas,
+    max_idade: u64,
 }
 
 impl Caderno {
@@ -110,7 +117,7 @@ impl Caderno {
         let confiado = match std::fs::read_to_string(caminho) {
             Ok(s) => Some(Self::ler(&s, &chave).map_err(|e| {
                 format!(
-                    "{}: {e}. Se a base é outra, use outro ficheiro de estado",
+                    "{}: {e}. Se a base é outra, use outro arquivo de estado",
                     caminho.display()
                 )
             })?),
@@ -134,7 +141,7 @@ impl Caderno {
             if tamanho < hwm.tamanho || (tamanho == hwm.tamanho && raiz != hwm.raiz) {
                 return Err(format!(
                     "{}: o estado guardado ({tamanho} registros) está atrás da marca de água \
-                     ({} registros) — o ficheiro foi reposto para um passado. \
+                     ({} registros) — o arquivo foi reposto para um passado. \
                      Se foi de propósito, apague também {}",
                     caminho.display(),
                     hwm.tamanho,
@@ -146,8 +153,15 @@ impl Caderno {
             caminho: caminho.into(),
             chave,
             confiado,
+            testemunhas: None,
             idade_maxima_secs: IDADE_MAXIMA_OMISSAO_SECS,
         })
+    }
+
+    /// Passa a aceitar só estados que estas testemunhas tenham visto há menos de
+    /// `max_idade` segundos.
+    pub fn exigir(&mut self, quem: Testemunhas, max_idade: u64) {
+        self.testemunhas = Some(Vigiadas { quem, max_idade });
     }
 
     /// Idade máxima aceite para a hora assinada do estado do servidor.
@@ -212,7 +226,7 @@ impl Caderno {
             state: novo.nota.clone(),
             checked_at: agora(),
         };
-        trocar_ficheiro(&self.caminho, &serde_json::to_vec_pretty(&d)?)?;
+        heraclitus_core::ficheiros::trocar(&self.caminho, &serde_json::to_vec_pretty(&d)?)?;
         // Marca de água depois do estado: uma queda entre os dois deixa a
         // marca atrás do estado, que `abrir` aceita (e a próxima volta
         // actualiza). A ordem inversa deixaria a marca à frente e o
@@ -223,7 +237,7 @@ impl Caderno {
             raiz: novo.estado.raiz,
             checked_at: agora(),
         };
-        trocar_ficheiro(
+        heraclitus_core::ficheiros::trocar(
             &Self::caminho_hwm(&self.caminho),
             &serde_json::to_vec_pretty(&hwm)?,
         )?;
@@ -242,7 +256,7 @@ impl Caderno {
             "trusted_key": self.confiado.as_ref().map(|c| c.chave.texto()),
             "server_answer": resposta,
         });
-        trocar_ficheiro(&destino, corpo.to_string().as_bytes())
+        heraclitus_core::ficheiros::trocar(&destino, corpo.to_string().as_bytes())
             .map_err(|e| tracing::error!(error = %e, "a prova do alarme não ficou guardada"))
             .ok()
             .map(|()| destino)
@@ -251,21 +265,53 @@ impl Caderno {
     /// Uma volta completa.
     pub async fn volta(&mut self, cliente: &mut Client) -> Volta {
         let de = self.tamanho();
-        let resposta = match cliente.signed_state(de).await {
-            Ok(r) => r,
-            Err(e) => return Volta::SemResposta(recusa(&e)),
+        let resposta = match &self.testemunhas {
+            Some(_) => cliente.witnessed_state(de).await,
+            None => cliente.signed_state(de).await,
         };
-        self.receber(&resposta)
+        match resposta {
+            Ok(r) => self.receber(&r),
+            Err(e) => Volta::SemResposta(recusa(&e)),
+        }
+    }
+
+    /// Confere as testemunhas de um estado. `Some` é estarem lá, mas há demasiado
+    /// tempo.
+    fn testemunhado(&self, novo: &Confiado) -> Result<Option<String>, Erro> {
+        let Some(v) = &self.testemunhas else {
+            return Ok(None);
+        };
+        let mut horas: Vec<u64> = v
+            .quem
+            .conferir(&novo.nota)?
+            .into_iter()
+            .map(|t| t.hora)
+            .collect();
+        horas.sort_unstable_by(|a, b| b.cmp(a));
+        // A hora a que já tinham assinado as que bastam.
+        let ha = agora().saturating_sub(horas[v.quem.minimo() - 1]);
+        Ok((ha > v.max_idade).then(|| {
+            format!("o último estado com testemunhas que o servidor mostra tem {ha} segundos")
+        }))
     }
 
     /// O que fazer com uma resposta do servidor.
     pub fn receber(&mut self, resposta: &str) -> Volta {
         let de = self.tamanho();
-        match avancar(&self.chave, self.confiado.as_ref(), resposta) {
-            Ok(novo) => {
+        let novo = avancar(&self.chave, self.confiado.as_ref(), resposta);
+        match novo.and_then(|n| Ok((self.testemunhado(&n)?, n))) {
+            // Continua o que se conhece, mas já não é de agora: pode haver outro mais
+            // novo que não nos mostram.
+            Ok((Some(m), _)) => Volta::SemResposta(m),
+            Ok((None, novo)) => {
                 // Frescura: a hora assinada tem de ser de agora. Sem isto
-                // uma resposta antiga repetida congela o histórico.
-                if let Err(motivo) = fresco(&novo.estado.hora, agora(), self.idade_maxima_secs) {
+                // uma resposta antiga repetida congela o histórico. Com testemunhas
+                // quem diz as horas são elas, e já se viram em cima.
+                let velho = match self.testemunhas {
+                    Some(_) => Ok(()),
+                    None => fresco(&novo.estado.hora, agora(), self.idade_maxima_secs),
+                };
+                if let Err(motivo) = velho {
                     return Volta::Alarme(Alarme {
                         tipo: "stale_state",
                         motivo,
@@ -341,28 +387,6 @@ pub async fn comparar(
             prova: None,
         }),
     })
-}
-
-fn trocar_ficheiro(destino: &Path, corpo: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut nome = destino.file_name().unwrap_or_default().to_os_string();
-    nome.push(".tmp");
-    let tmp = destino.with_file_name(nome);
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(corpo)?;
-    f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, destino)?;
-    #[cfg(unix)]
-    if let Some(d) = destino.parent() {
-        let d = if d.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            d
-        };
-        std::fs::File::open(d)?.sync_all()?;
-    }
-    Ok(())
 }
 
 /// A hora assinada é de agora (dentro da idade máxima e do skew futuro)?

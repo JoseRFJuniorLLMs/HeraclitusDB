@@ -115,7 +115,8 @@ fn main() {
     let fim = o.minutos.map(|m| Duration::from_secs(m * 60));
     let proxima = AtomicU64::new(o.desde);
     let parar = AtomicBool::new(false);
-    let (feitas, confirmados, quedas, recusas, operacoes, mensagens, defeitos) = (
+    let (feitas, confirmados, quedas, recusas, operacoes, mensagens, descartados, defeitos) = (
+        AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
         AtomicU64::new(0),
@@ -154,6 +155,7 @@ fn main() {
                             recusas.fetch_add(r.recusas_justas, Ordering::Relaxed);
                             operacoes.fetch_add(r.operacoes, Ordering::Relaxed);
                             mensagens.fetch_add(r.mensagens, Ordering::Relaxed);
+                            descartados.fetch_add(r.descartados, Ordering::Relaxed);
                         }
                         Err(e) => {
                             defeitos.fetch_add(1, Ordering::Relaxed);
@@ -169,13 +171,14 @@ fn main() {
     });
     let d = defeitos.into_inner();
     println!(
-        "{} sementes em {:.0?}: {} registos confirmados, {} quedas, {} operações de disco, {} mensagens, {} recusas por disco estragado, {d} defeitos",
+        "{} sementes em {:.0?}: {} registos confirmados, {} quedas, {} operações de disco, {} mensagens, {} descartados, {} recusas por disco estragado, {d} defeitos",
         feitas.into_inner(),
         inicio.elapsed(),
         confirmados.into_inner(),
         quedas.into_inner(),
         operacoes.into_inner(),
         mensagens.into_inner(),
+        descartados.into_inner(),
         recusas.into_inner(),
     );
     if d > 0 {

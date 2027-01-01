@@ -16,10 +16,15 @@ ADDR = os.environ.get("HERACLITUS_TEST_ADDR")
 pytestmark = pytest.mark.skipif(not ADDR, reason="sem HERACLITUS_TEST_ADDR")
 
 
+def ligar(**mais):
+    ca = os.environ.get("HERACLITUS_TEST_CA")
+    raiz = Path(ca).read_bytes() if ca else None
+    return heraclitusdb.connect(ADDR, root_certificates=raiz, **mais)
+
+
 @pytest.fixture
 def db():
-    ca = os.environ.get("HERACLITUS_TEST_CA")
-    with heraclitusdb.connect(ADDR, root_certificates=Path(ca).read_bytes() if ca else None) as c:
+    with ligar() as c:
         yield c
 
 
@@ -75,3 +80,42 @@ def test_documento_com_versoes_condicao_lote_e_provas(db):
     assert "primeira" in json.dumps(db.history(doc, valid_at="2026-03-05"), ensure_ascii=False)
     assert json.loads(db.prove([r["lsn"], lsns[0]]))
     assert json.loads(db.signed_state(antes.get("size", 0)))
+
+
+def test_ficheiros_em_partes(db, tmp_path):
+    dados = b"HeraclitusDB " * ((9 << 20) // 13)
+    envio = {"agent_id": "protocolo", "upload_id": uuid.uuid4().hex}
+    origem = tmp_path / "laudo nº 1.pdf"
+
+    class Interrompido:
+        def __init__(self):
+            self.i = 0
+
+        def read(self, n):
+            if self.i >= 5 << 20:
+                raise OSError("a luz faltou")
+            self.i += n
+            return dados[self.i - n : self.i]
+
+    with pytest.raises(OSError, match="luz"):
+        db.put_file(Interrompido(), **envio)
+    origem.write_bytes(dados)
+    r = db.put_file(origem, media_type="application/pdf", attrs={"caso": "1"}, **envio)
+    info, troco = db.read_file(r["lsn"], offset=(4 << 20) - 5, length=10)
+    assert b"".join(troco) == dados[(4 << 20) - 5 : (4 << 20) + 5]
+    assert (info["name"], info["size"]) == (origem.name, len(dados))
+    db.download_file(r["lsn"], tmp_path / "copia.pdf")
+    assert (tmp_path / "copia.pdf").read_bytes() == dados
+    assert len(list(tmp_path.iterdir())) == 2
+    with pytest.raises(heraclitusdb.HeraclitusError) as e:
+        db.read_file(999_999_999)
+    assert e.value.code == "NOT_FOUND"
+
+
+@pytest.mark.skipif(not os.environ.get("HERACLITUS_TOKEN"), reason="sem HERACLITUS_TOKEN")
+def test_outro_banco(db):
+    banco = f"p{uuid.uuid4().hex[:8]}"
+    assert db.admin("database-create", banco)["ok"]
+    with ligar(database=banco) as c:
+        r = c.append("Nota", "só aqui", agent_id="a", receipt=True)
+        assert r["lsn"] == 0

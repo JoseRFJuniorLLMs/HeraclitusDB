@@ -17,7 +17,9 @@ Bem-vindo ao portal documental versionado do HeraclitusDB.
 ## Versão 4
 
 - [Guia de migração](md/MIGRACAO_v4.md)
-- [Notas da versão](md/RELEASE_NOTES_v4.0.0.md)
+- [Notas da versão](md/RELEASE_NOTES_v5.0.0.md)
+- [Monitoramento](md/MONITORAMENTO.md)
+- [Bancos isolados e retenção](md/BANCOS-E-RETENCAO.md)
 - [Formato das provas](md/FORMATO_DAS_PROVAS.md)
 
 ## Documentação técnica existente

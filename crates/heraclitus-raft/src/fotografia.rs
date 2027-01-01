@@ -8,8 +8,9 @@
 
 use crate::consensus::{NodeId, TypeConfig};
 use heraclitus_core::mundo::fs;
+use heraclitus_core::retencao::{descartado, Intervalos, Ordem};
 use heraclitus_log::AnyLog;
-use openraft::error::{Fatal, ReplicationClosed, StreamingError};
+use openraft::error::{Fatal, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::snapshot_transport::{Chunked, SnapshotTransport};
 use openraft::network::RPCOption;
 use openraft::raft::{AppendEntriesRequest, SnapshotResponse};
@@ -206,9 +207,10 @@ fn escrever(log: &AnyLog, total: u64, caminho: &Path) -> io::Result<fs::File> {
         |v: &[u8]| bincode::serde::encode_to_vec(v, BINCODE_CFG).map_err(io::Error::other);
     por(&bincode::serde::encode_to_vec(total, BINCODE_CFG).map_err(io::Error::other)?)?;
     let mut esperado = 0u64;
+    let (mut cascas, mut mandados) = (Intervalos::default(), Intervalos::default());
     while esperado < total {
         let lote = log
-            .scan_capped(esperado, total, 4096)
+            .scan_ate(esperado, total, 4096, 64 << 20)
             .map_err(io::Error::other)?;
         if lote.is_empty() {
             return Err(io::Error::other(format!(
@@ -223,10 +225,25 @@ fn escrever(log: &AnyLog, total: u64, caminho: &Path) -> io::Result<fs::File> {
                     "snapshot: o log saltou do LSN {esperado} para {lsn}"
                 )));
             }
+            if descartado(&ep) {
+                cascas.acrescentar(lsn);
+            }
+            if let Some(o) = Ordem::ler(lsn, &ep) {
+                mandados.unir(&o.saem);
+            }
             let ep = bincode::serde::encode_to_vec(&ep, BINCODE_CFG).map_err(io::Error::other)?;
             por(&codificar(&ep)?)?;
             esperado += 1;
         }
+    }
+    // Quem instala isto fica com o estado do LSN `total`. Se faltasse conteúdo que só
+    // uma ordem posterior mandou sair, ficava com outro.
+    let mut com_ordem = mandados.clone();
+    com_ordem.unir(&cascas);
+    if com_ordem != mandados {
+        return Err(io::Error::other(format!(
+            "snapshot de {total} episódios: a retenção descartou registros depois dele; é preciso outro"
+        )));
     }
     saida.write_all(FECHO)?;
     saida.write_all(resumo.finalize().as_bytes())?;
@@ -320,14 +337,13 @@ where
             tokio::time::sleep(batimento).await;
         }
     };
-    let assinatura = snapshot.meta.signature();
     let mandar = async {
-        snapshot.snapshot.preparar().await.map_err(|e| {
-            openraft::StorageError::from(openraft::StorageIOError::read_snapshot(
-                Some(assinatura),
-                &e,
-            ))
-        })?;
+        // Um erro de armazenamento parava o consenso neste nó. Isto é só um snapshot
+        // que não serve: o openraft volta a tentar, com o que houver nessa altura.
+        if let Err(e) = snapshot.snapshot.preparar().await {
+            tracing::warn!(erro = %e, "não se conseguiu preparar o snapshot para enviar");
+            return Err(StreamingError::Unreachable(Unreachable::new(&e)));
+        }
         Chunked::send_snapshot(rede, vote, snapshot, cancel, option).await
     };
     tokio::select! {

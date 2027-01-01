@@ -457,7 +457,7 @@ impl ModelBundleRegistry {
         while cursor < head {
             let janela = self
                 .log
-                .scan_capped(cursor, head, crate::varrimento::JANELA)
+                .scan_leve(cursor, head, crate::varrimento::JANELA)
                 .map_err(|error| ModelBundleError::Storage(error.to_string()))?;
             let Some(&(ultimo, _)) = janela.last() else {
                 break;

@@ -67,7 +67,7 @@ where
 {
     let mut cursor: Lsn = desde;
     while cursor < ate {
-        let janela = log.scan_capped(cursor, ate, JANELA).map_err(&mapear_erro)?;
+        let janela = log.scan_leve(cursor, ate, JANELA).map_err(&mapear_erro)?;
         // Uma janela vazia antes de `ate` significa que não há mais nada a ler
         // — parar aqui em vez de girar para sempre sobre o mesmo cursor.
         let Some(&(ultimo, _)) = janela.last() else {

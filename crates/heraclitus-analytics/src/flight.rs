@@ -98,7 +98,7 @@ fn visit_batches<L: EpisodeLog + ?Sized>(
     let mut pending = Vec::new();
     let mut resident = 0usize;
     while cur < to {
-        let window = log.scan_capped(cur, to, 16)?;
+        let window = log.scan_leve(cur, to, 16)?;
         let Some(&(last, _)) = window.last() else {
             break;
         };

@@ -3,12 +3,17 @@
 
 use heraclitus_compliance::{ComplianceDashboardSnapshot, RegulatoryState, RequirementEffect};
 use heraclitus_core::condicao::Condicao;
+use heraclitus_core::partes::{parte, Ficheiro, FICHEIRO_ATTR, PARTE_KIND};
+use heraclitus_core::retencao::{
+    posteriores, reservado as da_retencao, Intervalos, Ordem, ORDEM_AGENTE,
+};
 use heraclitus_core::vm::{ConsistencyVirtualMachine, VmInstruction, VmState, VmVersion};
 use heraclitus_core::{
     Episode, EventKind, HeraclitusConfig, HeraclitusError, Lsn, ProductPoint, SegmentId,
 };
 use heraclitus_crypto::KeyStore;
 use heraclitus_index_attr::{AberturaCheckpoint, AttrIndex};
+use heraclitus_log::v6::Reparo;
 
 fn validar_namespace_do_indice(
     episode: &heraclitus_core::Episode,
@@ -20,6 +25,12 @@ fn validar_namespace_do_indice(
     {
         return Err(heraclitus_core::HeraclitusError::Query(
             "atributos _agent, _kind e _agent_ev são reservados ao envelope do índice".into(),
+        ));
+    }
+    if heraclitus_core::partes::reservado(episode) {
+        return Err(heraclitus_core::HeraclitusError::Query(
+            "o tipo FilePart e os atributos de ficheiro são reservados; envie o ficheiro em partes"
+                .into(),
         ));
     }
     Ok(())
@@ -173,7 +184,7 @@ fn recusar_keystore_perdida(ks: &KeyStore, log: &AnyLog) -> Result<(), Heraclitu
     // só um registo cifrado distingue os dois casos. O mais recente é o que
     // diz, porque a cifra se liga e não se desliga.
     let head = log.head();
-    let amostra = log.scan_capped(head.saturating_sub(256), head, 256)?;
+    let amostra = log.scan_leve(head.saturating_sub(256), head, 256)?;
     if !amostra
         .iter()
         .any(|(_, e)| e.attrs.contains_key(heraclitus_log::KEY_MISSING_ATTR))
@@ -185,6 +196,22 @@ fn recusar_keystore_perdida(ks: &KeyStore, log: &AnyLog) -> Result<(), Heraclitu
          arrancar. Sem ela o conteúdo não se lê, e escrever agora criaria chaves novas"
             .into(),
     ))
+}
+
+fn agora_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// As classes de registos que nem o apagamento de um titular nem a retenção levam.
+fn classe_a_guardar(e: &Episode) -> bool {
+    e.attrs.get("retention.class").is_some_and(|classe| {
+        matches!(
+            classe.as_str(),
+            "incident_evidence" | "permanent_archive" | "classified_information" | "legal_hold"
+        )
+    })
 }
 
 /// Kinds da meta-auditoria (`audit_query`, `audit_admin`,
@@ -235,13 +262,26 @@ fn is_audit_reserved(episode: &Episode) -> bool {
 const PRIVACIDADE_RESERVADA: &str =
     "o kind PrivacyErasureReceipt e o agente heraclitus-privacy são reservados ao apagamento de titulares";
 
+const RETENCAO_RESERVADA: &str =
+    "os tipos RetentionPolicy, RetentionApplied e Discarded e o agente heraclitus-retention são reservados à retenção";
+
+const REGISTO_RESERVADO: &str =
+    "os tipos DatabaseDefined e UserDefined e o agente heraclitus-registry são reservados à administração do servidor";
+
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
+mod autoria;
 mod gravacao;
+mod indice;
+pub mod partes;
+pub mod registo;
+pub mod retencao;
+mod testemunhas;
 #[cfg(feature = "replication")]
 pub(crate) use gravacao::episodio_por_gravar;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
+use indice::FioDoIndice;
 #[cfg(feature = "search")]
 mod busca;
 #[cfg(not(feature = "search"))]
@@ -324,6 +364,11 @@ pub struct Engine {
     /// para controlar o checkpoint/replay e o arranque rápido.
     attr: Arc<RwLock<AttrIndex>>,
     attr_dir: std::path::PathBuf,
+    /// Quem grava `attr`. Nenhuma escrita espera por ele.
+    gravador: FioDoIndice,
+    /// Uma gravação das views de cada vez, e nenhuma enquanto são refeitas.
+    /// Toma-se antes do `index_gate`.
+    vez_das_views: Mutex<()>,
     /// Raiz do cold tier (object store local); `demote` materializa segmentos aqui.
     #[cfg(feature = "tier")]
     cold_tier_path: std::path::PathBuf,
@@ -350,7 +395,7 @@ pub struct Engine {
     /// e não no `ViewRegistry` (auditoria 2026-09-05, A50): o índice de
     /// atributos é um componente à parte, e `view rebuild` materializa as views
     /// sem lhe tocar — logo baixar uma marca não pode baixar a outra.
-    attr_nao_materializado: std::sync::atomic::AtomicBool,
+    attr_nao_materializado: Arc<std::sync::atomic::AtomicBool>,
     /// Teto e política da memória dos índices (`index_memory_budget_bytes`,
     /// `index_memory_policy`), a última amostra e se ela passou do teto. A
     /// amostra é periódica (`amostrar_memoria_dos_indices`); as entradas de
@@ -372,6 +417,7 @@ pub struct Engine {
     replication: std::sync::OnceLock<Arc<dyn ReplRouter>>,
     /// Quem assina o estado do log. `None` no formato antigo, que não tem árvore.
     notario: Option<gravacao::Notario>,
+    autores: Option<autoria::Autores>,
     /// O fuso das datas que chegam sem fuso.
     fuso: heraclitus_core::data::Fuso,
     /// R16: serializa o par (ler head → append) das escritas H-VM, para que
@@ -395,7 +441,7 @@ pub struct Engine {
     /// custo zero), `write` no checkpoint. Truncar o watermark PERSISTIDO em
     /// watermarks.json não serviria: quem manda no arranque é o watermark do
     /// snapshot (`View::watermark`) e o do `AttrIndex`, não o JSON.
-    index_gate: std::sync::RwLock<()>,
+    index_gate: Arc<std::sync::RwLock<()>>,
     /// Serializa check+append de uma chave externa. O índice de atributos é
     /// persistente/reconstruível pelo log, portanto isto fecha tanto corridas
     /// concorrentes quanto retries depois de crash/restart.
@@ -445,6 +491,9 @@ pub struct Engine {
     pub trusted_admin: Arc<crate::trusted_admin::TrustedAdminProtocol>,
     limite_de_recusas: crate::recusas::LimiteDeRecusas,
     vigia: crate::vigia::Vigia,
+    retencao: retencao::Retencao,
+    registo_mudou: tokio::sync::watch::Sender<Lsn>,
+    registo_vez: Mutex<()>,
     limites: Arc<crate::limites::Limites>,
 }
 
@@ -471,6 +520,17 @@ pub trait ReplRouter: Send + Sync {
     ) -> Result<Option<Lsn>, HeraclitusError>;
     /// Estado do nó no cluster (papel, líder atual, membros) para `/state`.
     fn status(&self) -> serde_json::Value;
+    /// Os outros nós, para lhes pedir registos que este perdeu. Bloqueiam quem os usa.
+    fn outras_copias(&self) -> heraclitus_log::v6::Fontes<'static> {
+        Vec::new()
+    }
+    /// `true` se é este nó que manda agora.
+    fn lidera(&self) -> bool;
+    /// Prepara este nó para apagar do disco conteúdo que saiu por ordens anteriores
+    /// ao LSN `ate`: o snapshot tem de já as incluir, senão um nó atrasado recebia as
+    /// falhas antes das ordens que as explicam; e o que o consenso guardou para
+    /// reenviar também tem o conteúdo. `false` se ainda não está pronto.
+    fn pronto_a_descartar(&self, ate: Lsn) -> Result<bool, HeraclitusError>;
 }
 
 /// O hash com que um reenvio se reconhece.
@@ -508,6 +568,8 @@ fn hash_do_pedido(
 fn marcar_com_chave(episode: &mut Episode, key: &str) -> Result<(), HeraclitusError> {
     let mut attrs = episode.attrs.clone();
     attrs.remove(PRINCIPAL_ATTR);
+    // O mesmo envio assinado outra vez, a outra hora, é o mesmo envio.
+    attrs.remove(autoria::ATRIBUTO_PROVA);
     let hash = hash_do_pedido(episode, &attrs)?;
     episode
         .attrs
@@ -555,6 +617,9 @@ impl<T: View> View for Shared<T> {
     fn checkpoint(&self, dir: &std::path::Path) -> Result<(), HeraclitusError> {
         self.0.read().unwrap().checkpoint(dir)
     }
+    fn fotografar(&self) -> Option<Box<dyn heraclitus_views::Fotografia>> {
+        T::fotografar_partilhada(&self.0)
+    }
     fn restore(&mut self, dir: &std::path::Path) -> Result<bool, HeraclitusError> {
         self.0.write().unwrap().restore(dir)
     }
@@ -571,6 +636,9 @@ impl<T: View> View for Shared<T> {
     // que nenhuma view os suporta.
     fn state_hash(&self) -> Option<[u8; 32]> {
         self.0.read().unwrap().state_hash()
+    }
+    fn esquecer(&mut self, saem: &Intervalos) -> bool {
+        self.0.write().unwrap().esquecer(saem)
     }
 }
 
@@ -678,7 +746,8 @@ impl Engine {
             log
         };
 
-        let notario = gravacao::Notario::abrir(&config.signing_dir(), &log)?;
+        let notario = gravacao::Notario::abrir(config, &log)?;
+        let autores = autoria::Autores::abrir(config, &log)?;
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;
@@ -718,6 +787,8 @@ impl Engine {
             health
         });
 
+        let ordens = retencao::ordens(&log)?;
+
         // O índice de atributos abre ANTES do replay das views, para os dois
         // serem alimentados na MESMA passagem pelo log (boot.md P1-C,
         // conferido em 2026-10-02 — antes o log era varrido e decifrado duas
@@ -730,12 +801,26 @@ impl Engine {
         } else {
             AttrIndex::open_reportando(&attr_dir)
         };
+        // À frente do log só fica com um corte de energia numa base até à 4.1.0,
+        // que gravava o índice sem esperar pelo log (ver `log_no_disco_ate`).
+        // Esses LSNs vão ser de outros registos: refaz-se tudo.
+        if attr_indice.has_applied() && attr_indice.watermark() >= log.head() {
+            tracing::warn!(
+                indice = attr_indice.watermark(),
+                log = log.head(),
+                "o índice de atributos está à frente do log; vai ser reconstruído"
+            );
+            heraclitus_views::View::reset(&mut attr_indice);
+        }
         // A cauda do índice começa DEPOIS do watermark (inclusivo).
         let attr_desde = if attr_indice.has_applied() || !attr_indice.is_empty() {
             attr_indice.watermark().saturating_add(1)
         } else {
             0
         };
+        // Todas as ordens, também as que o índice já viu: uma queda pode ter deixado
+        // nos segmentos em disco o que elas levam.
+        attr_indice.ordens_ao_abrir(posteriores(&ordens, 0));
         let mut attr_alimentado = false;
 
         // The slow phase on a big log: replay the tail into every view. The
@@ -743,6 +828,7 @@ impl Engine {
         let registry = {
             let p = boot.phase("Replay das views a partir do log");
             let mut registry = ViewRegistry::open(&config.data_dir)?;
+            registry.descartes(ordens.clone());
             registry.register(Box::new(Shared(graph.clone())));
             for view in busca.iter().flat_map(|b| b.views()) {
                 registry.register(view);
@@ -845,6 +931,7 @@ impl Engine {
                     // último LSN já aplicado (inclusivo). Começar nele fazia o
                     // primeiro lote nunca vir vazio, e o índice inteiro era
                     // regravado em cada arranque mesmo sem nada novo.
+                    let fora = posteriores(&ordens, 0);
                     let mut cur = if idx.has_applied() || !idx.is_empty() {
                         idx.watermark().saturating_add(1)
                     } else {
@@ -857,13 +944,13 @@ impl Engine {
                         cur = head.saturating_add(1);
                     }
                     while cur <= head {
-                        let batch = log.scan_capped(cur, head, 256)?;
+                        let batch = log.scan_leve(cur, head, 256)?;
                         if batch.is_empty() {
                             break;
                         }
                         let last = batch.last().unwrap().0;
                         for (lsn, ep) in &batch {
-                            if vm_bridge::is_hvm(ep) {
+                            if vm_bridge::is_hvm(ep) || fora.contem(*lsn) {
                                 continue; // H-VM frame — fora do índice attr.
                             }
                             idx.apply(*lsn, ep);
@@ -874,6 +961,8 @@ impl Engine {
                         idx.save(&attr_dir)?;
                     }
                 }
+                // Daqui em diante há quem espere: sela-se fora do lock.
+                idx.selar_por_fora();
                 idx.keys()
             };
             if skip_replay {
@@ -918,7 +1007,17 @@ impl Engine {
                 .unwrap_or(0),
         );
 
+        let index_gate = Arc::new(std::sync::RwLock::new(()));
+        let attr_nao_materializado = Arc::new(std::sync::atomic::AtomicBool::new(skip_replay));
         let engine = Self {
+            gravador: FioDoIndice::novo(
+                attr.clone(),
+                index_gate.clone(),
+                log.clone(),
+                attr_dir.clone(),
+                attr_nao_materializado.clone(),
+            ),
+            vez_das_views: Mutex::new(()),
             log,
             modulos,
             views: Mutex::new(registry),
@@ -931,7 +1030,7 @@ impl Engine {
             attr_dir,
             keystore,
             log_only,
-            attr_nao_materializado: std::sync::atomic::AtomicBool::new(skip_replay),
+            attr_nao_materializado,
             memoria_teto: config.index_memory_budget_bytes,
             memoria_politica: config.index_memory_policy,
             memoria_amostra: Mutex::new(None),
@@ -939,11 +1038,12 @@ impl Engine {
             audit_queries: config.audit_queries,
             audit_admin: config.audit_admin,
             notario,
+            autores,
             fuso: config.fuso()?,
             replication: std::sync::OnceLock::new(),
             hvm_lock: Mutex::new(()),
             hvm_cache: Mutex::new(None),
-            index_gate: std::sync::RwLock::new(()),
+            index_gate,
             idempotency_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
             #[cfg(feature = "soc")]
             case_locks: (0..IDEMPOTENCY_SHARDS).map(|_| Mutex::new(())).collect(),
@@ -953,6 +1053,9 @@ impl Engine {
             trusted_admin: Arc::new(crate::trusted_admin::TrustedAdminProtocol::new()),
             limite_de_recusas: Default::default(),
             vigia: Default::default(),
+            retencao: retencao::Retencao::nova(&ordens),
+            registo_mudou: Default::default(),
+            registo_vez: Mutex::new(()),
             limites: crate::limites::Limites::novos(config.client_limits),
             cold_range_reads: std::sync::atomic::AtomicU64::new(0),
             cold_bytes_downloaded: std::sync::atomic::AtomicU64::new(0),
@@ -981,12 +1084,7 @@ impl Engine {
         let Some(ks) = &self.keystore else {
             return Ok(0);
         };
-        let recibos = self
-            .attr
-            .read()
-            .unwrap()
-            .lookup("_kind", ERASURE_KIND)
-            .to_vec();
+        let recibos = self.no_indice(|i| i.lookup("_kind", ERASURE_KIND).to_vec())?;
         let mut voltaram = 0;
         for lsn in recibos {
             let Some((_, e)) = self.log.read(lsn)? else {
@@ -1147,6 +1245,15 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Pergunta ao índice de atributos. Erro se um segmento dele já não se lê, porque
+    /// um "não há" desses gravava duas vezes a mesma chave ou apagava partes em uso.
+    fn no_indice<T>(&self, f: impl FnOnce(&AttrIndex) -> T) -> Result<T, HeraclitusError> {
+        let idx = self.attr.read().unwrap_or_else(|e| e.into_inner());
+        let r = f(&idx);
+        idx.integro()?;
+        Ok(r)
+    }
+
     /// Publica nas views e no índice de atributos; `true` se o episódio deve
     /// ainda ir para a memtable.
     fn vai_para_a_memtable(&self, lsn: Lsn, episode: &Episode) -> bool {
@@ -1164,9 +1271,22 @@ impl Engine {
             EventKind::Custom(kind) if kind == "AgentEvidence"
         );
         self.views.lock().unwrap().apply(lsn, episode);
-        self.attr.write().unwrap().apply(lsn, episode);
+        let selar = {
+            let mut attr = self.attr.write().unwrap();
+            attr.apply(lsn, episode);
+            attr.precisa_de_selar()
+        };
+        if selar {
+            self.gravador.selar_ao_lado();
+        }
+        if let Some(ordem) = Ordem::ler(lsn, episode) {
+            self.aplicar_ordem(&ordem);
+        }
+        if episode.agent_id == registo::REGISTO_AGENTE {
+            self.registo_mudou.send_replace(lsn);
+        }
         // Count/byte eviction is safe only AFTER synchronous view publication.
-        !agent_evidence
+        !agent_evidence && !parte(episode)
     }
 
     /// Meta-auditoria: regista a execução de uma query como EVENTO no log
@@ -1289,19 +1409,39 @@ impl Engine {
 
     /// Deixa na base o que o vigia encontrou. Num seguidor de um cluster não se
     /// consegue: a falha é do disco dele, e fica no log do processo e nas métricas.
-    pub(crate) fn avisar_integridade(&self, de: Lsn, ate: Lsn, motivo: &str) {
+    pub(crate) fn avisar_integridade(&self, de: Lsn, ate: Lsn, ok: bool, motivo: &str) {
         let mut e = Episode::new(
             "heraclitus-audit",
             EventKind::Custom(INTEGRITY_ALERT_KIND.into()),
             motivo.as_bytes().to_vec(),
         );
         e.attrs.insert("audit".into(), "integrity".into());
-        e.attrs.insert("ok".into(), "false".into());
+        e.attrs.insert("ok".into(), ok.to_string());
         e.attrs.insert("from_lsn".into(), de.to_string());
         e.attrs.insert("to_lsn".into(), ate.to_string());
         if let Err(erro) = self.append_internal(e) {
-            tracing::warn!(%erro, "a falha de integridade não ficou registrada na base");
+            tracing::warn!(%erro, "o que o vigia viu não ficou registrado na base");
         }
+    }
+
+    /// Refaz o segmento onde está `lsn`. `None`: afinal estava bom.
+    pub(crate) fn reparar(&self, lsn: Lsn) -> Result<Option<Reparo>, HeraclitusError> {
+        let log = self
+            .log
+            .v6_arc()
+            .ok_or_else(|| HeraclitusError::Config("só no formato HRKL v6".into()))?;
+        let mut fontes = match self.replication.get() {
+            Some(r) => r.outras_copias(),
+            None => Vec::new(),
+        };
+        // Uma cópia, e não a tranca: enquanto se pedem registos, o log continua.
+        let fora = self.retencao.copia_de_fora();
+        let r = log.reparar_segmento(lsn, &fora, &mut fontes)?;
+        // Uma cópia que ainda não descartou traz de volta o que aqui já tinha saído.
+        if r.as_ref().is_some_and(|r| fora.toca(r.de, r.ate)) {
+            self.retencao.ha_por_apagar();
+        }
+        Ok(r)
     }
 
     /// Registra operação administrativa com garantia transacional síncrona (fail-closed).
@@ -1335,44 +1475,10 @@ impl Engine {
 
     /// Grava o checkpoint do índice de atributos (o servidor pode chamar
     /// periodicamente / no shutdown para o arranque seguinte só replayar a cauda).
+    /// Quando volta está tudo no disco, mas as escritas não esperaram por isso:
+    /// ver [`indice`].
     pub fn checkpoint_attr(&self) -> Result<(), HeraclitusError> {
-        // Auditoria 2026-09-05, A47 — a irmã de A46, do lado do índice de
-        // atributos. No arranque com o replay saltado carrega-se o checkpoint
-        // (`AttrIndex::open`, com o watermark antigo) e salta-se o catch-up: o
-        // índice fica com um buraco. A primeira escrita ao vivo empurra o
-        // watermark para além dele (`watermark = max(watermark, lsn)`) e gravar
-        // aqui consolidava a mentira — o arranque normal seguinte parte de
-        // `idx.watermark()` e o intervalo perdido NUNCA mais é indexado.
-        // Zerar o watermark no arranque não resolveria (o próximo `apply`
-        // repõe-o, foi essa a lição de A46): a defesa tem de ser não persistir.
-        // Não gravar mantém o checkpoint anterior, que descreve fielmente um
-        // estado mais antigo — o boot seguinte replaya mais log, e acerta.
-        if self
-            .attr_nao_materializado
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            tracing::warn!(
-                "índice de atributos não materializado (replay saltado no arranque): \
-                 checkpoint RECUSADO para não consolidar um buraco permanente"
-            );
-            return Ok(());
-        }
-        // Auditoria 2026-09-05, A07 — barreira de consistência. Esperar pelo
-        // lado exclusivo do `index_gate` garante que NENHUM append está entre o
-        // log e o `index_applied`; tomar o lock do índice ANTES de largar a
-        // barreira impede que um append novo se intrometa. Larga-se a barreira
-        // logo a seguir para não bloquear a escrita durante o `save` inteiro:
-        // um append que entre a partir daí fica à espera do lock do índice, e o
-        // LSN dele é maior que o watermark gravado — o replay da cauda cobre-o.
-        let voo = self.index_gate.write().unwrap();
-        let idx = self.attr.read().unwrap();
-        drop(voo);
-        if !idx.is_dirty() {
-            // Nada aplicado desde o último save: o ficheiro em disco já
-            // descreve exactamente este estado.
-            return Ok(());
-        }
-        idx.save(&self.attr_dir)
+        self.gravador.gravar()
     }
 
     /// Fast boot: persiste o snapshot de TODAS as views (vector/text/graph/
@@ -1381,6 +1487,7 @@ impl Engine {
     /// arranque seguinte restaura e replaya só a cauda `(watermark, head]`.
     pub fn checkpoint_views(&self) -> Result<(), HeraclitusError> {
         {
+            let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
             // Auditoria 2026-09-05, A07 — barreira de consistência: esperar
             // pelo lado exclusivo do `index_gate` garante que nenhum append
             // está entre o log e o `index_applied`. Ordem única de locks em
@@ -1410,12 +1517,30 @@ impl Engine {
             // precisa dele) esperava pela soma. Cada snapshot leva o seu
             // watermark, que é a autoridade no arranque; a barreira por view
             // continua a garantir que esse watermark não salta um LSN em voo.
+            //
+            // 2027-01-01: nem sequer durante a serialização de UMA view. Tira-se
+            // a fotografia com o lock e grava-se sem ele; a pausa crescia com a
+            // base (1,5 s com 1,2 milhões de registos no grafo). As views que não
+            // se sabem fotografar (`View::fotografar`) ainda são gravadas aqui.
             let n = self.views.lock().unwrap().view_count();
             for i in 0..n {
-                let voo = self.index_gate.write().unwrap();
+                let fotografia = {
+                    let voo = self.index_gate.write().unwrap();
+                    let mut views = self.views.lock().unwrap();
+                    drop(voo);
+                    views.comecar_checkpoint(i)?
+                };
+                let Some(fotografia) = fotografia else {
+                    continue;
+                };
+                let ate = fotografia.watermark();
+                let gravada = self
+                    .gravador
+                    .log_no_disco_ate(ate)
+                    .and_then(|()| fotografia.gravar(&self.attr_dir));
                 let mut views = self.views.lock().unwrap();
-                drop(voo);
-                views.checkpoint_view(i)?;
+                views.acabar_checkpoint(i, gravada.is_ok().then_some(ate));
+                gravada?;
             }
             self.views.lock().unwrap().finish_checkpoint()?;
         }
@@ -1616,6 +1741,11 @@ impl Engine {
     /// `tier` demote appenda o recibo direto ao log) para os recusar sob
     /// replicação em vez de deixar um nó divergir. O H-VM já passa por
     /// `Engine::append` (logo pelo consenso), por isso deixou de precisar disto.
+    /// `true` se é este servidor que decide: sozinho, ou líder do cluster.
+    pub fn lidera(&self) -> bool {
+        self.replication.get().is_none_or(|r| r.lidera())
+    }
+
     pub fn is_replicated(&self) -> bool {
         self.replication.get().is_some()
     }
@@ -1770,7 +1900,7 @@ impl Engine {
         let head = self.log.head();
         let mut cur = 0u64;
         while cur < head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
@@ -1891,7 +2021,7 @@ impl Engine {
         let mut out = Vec::new();
         let mut cur = 0u64;
         while cur < head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
@@ -1971,9 +2101,9 @@ impl Engine {
         if from >= head {
             return Ok(Vec::new());
         }
-        let episodes =
-            self.log
-                .scan_capped(from, head, heraclitus_query::backend::QUERY_SCAN_CAP)?;
+        let episodes = self
+            .log
+            .scan_leve(from, head, heraclitus_query::backend::QUERY_SCAN_CAP)?;
         // Fronteira coberta: o próximo tick continua daqui (não do head, para o
         // caso de o cap ter truncado a janela).
         let next_cursor = episodes.last().map(|(l, _)| l + 1).unwrap_or(head);
@@ -2332,12 +2462,7 @@ impl Engine {
     /// frames H-VM, sem `AgentEvidence`) para as duas vias contarem o mesmo.
     fn lsns_do_agente(&self, agent_id: &str) -> Result<(Vec<Lsn>, bool), HeraclitusError> {
         if heraclitus_index_attr::agente_indexavel(agent_id) {
-            let candidates = self
-                .attr
-                .read()
-                .unwrap()
-                .lookup("_agent", agent_id)
-                .to_vec();
+            let candidates = self.no_indice(|i| i.lookup("_agent", agent_id).to_vec())?;
             let mut lsns = Vec::with_capacity(candidates.len());
             for lsn in candidates {
                 if let Some((_, ep)) = self.log.read(lsn)? {
@@ -2355,14 +2480,15 @@ impl Engine {
         let mut lsns = Vec::new();
         let mut cur = 0u64;
         while cur < head {
-            let lote = self.log.scan_capped(cur, head, 20_000)?;
+            let lote = self.log.scan_leve(cur, head, 20_000)?;
             let Some(&(ultimo, _)) = lote.last() else {
                 break;
             };
             for (lsn, ep) in &lote {
                 let agent_evidence =
                     matches!(&ep.kind, EventKind::Custom(k) if k == "AgentEvidence");
-                if ep.agent_id == agent_id && !agent_evidence && !vm_bridge::is_hvm(ep) {
+                let fora = agent_evidence || vm_bridge::is_hvm(ep) || parte(ep);
+                if ep.agent_id == agent_id && !fora {
                     lsns.push(*lsn);
                 }
             }
@@ -2598,7 +2724,7 @@ impl Engine {
         // responde com erro em vez de 200.
         let mut erro: Option<String> = None;
         while cur < head {
-            let lote = match self.log.scan_capped(cur, head, 20_000) {
+            let lote = match self.log.scan_leve(cur, head, 20_000) {
                 Ok(l) => l,
                 Err(e) => {
                     erro = Some(e.to_string());
@@ -2751,7 +2877,13 @@ impl Engine {
                 token.operation_id()
             )));
         }
-        if agent_id == "heraclitus-admin" {
+        if agent_id == heraclitus_crypto::autoria::AGENTE_DECLARACAO {
+            // Sem elas nenhuma assinatura de nenhum autor se conferia mais.
+            return Err(HeraclitusError::Config(
+                "as chaves dos autores não são de nenhum titular e não se apagam".into(),
+            ));
+        }
+        if ["heraclitus-admin", ORDEM_AGENTE, registo::REGISTO_AGENTE].contains(&agent_id) {
             return Err(HeraclitusError::Config(
                 "administrative journal cannot be shredded".into(),
             ));
@@ -2759,6 +2891,10 @@ impl Engine {
         let ks = self.keystore.as_ref().ok_or_else(|| {
             HeraclitusError::Config("encryption at rest is disabled; nothing to shred".into())
         })?;
+        // Uma gravação começada antes do apagamento não pode acabar depois dele:
+        // punha em disco o que se apagou.
+        let _vez_das_views = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
+        let _vez_do_indice = self.gravador.vez();
         let indexing = self.index_gate.write().unwrap();
         // Auditoria recursiva 2026-10-03, iteração 2: um titular shredded
         // ANTES de a marca `.shredded` existir não a tem. Se entretanto voltou
@@ -2836,18 +2972,19 @@ impl Engine {
         let head = self.log.head();
         let mut cur = 0u64;
         while cur <= head {
-            let batch = self.log.scan_capped(cur, head, 256)?;
+            let batch = self.log.scan_leve(cur, head, 256)?;
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
             for (lsn, ep) in &batch {
-                if !vm_bridge::is_hvm(ep) {
+                if !vm_bridge::is_hvm(ep) && !self.descartado(*lsn) {
                     rebuilt.apply(*lsn, ep);
                 }
             }
             cur = last.saturating_add(1);
         }
         rebuilt.save(&self.attr_dir)?;
+        rebuilt.selar_por_fora();
         *self.attr.write().unwrap() = rebuilt;
         // Este é o único caminho que reconstrói AMBOS os lados do estado
         // derivado a partir do LSN 0 (views logo acima, índice de atributos
@@ -2897,62 +3034,14 @@ impl Engine {
                 "crypto-shred bloqueado: estado regulatório inválido: {error}"
             ))
         })?;
-        if let Some(record) =
-            state.decisions.iter().find(|record| {
-                record.decision.context.subject_id == agent_id
-                    && record.decision.requirements.iter().any(|requirement| {
-                        requirement.effect == RequirementEffect::PreventDestruction
-                    })
-            })
+        if let Some((_, motivo)) = self
+            .titulares_a_guardar(&state, agora_ms())
+            .into_iter()
+            .find(|(titular, _)| titular == agent_id)
         {
             return Err(HeraclitusError::Config(format!(
-                "crypto-shred bloqueado pela decisão regulatória {}",
-                record.decision.decision_id
+                "crypto-shred bloqueado {motivo}"
             )));
-        }
-        // `RetainForSeconds` é uma obrigação de retenção mínima (o dashboard
-        // conta-a como "Retention Exception" ao lado de `PreventDestruction`)
-        // e a SPEC-0046 §34 manda o crypto-shred respeitar as obrigações
-        // legais ANTES de destruir a chave. Antes só `PreventDestruction`
-        // vetava: uma avaliação persistida com retenção de um ano deixava o
-        // shred destruir a chave um minuto depois (auditoria recursiva
-        // 2026-10-03, iteração 2). A decisão não traz início de retenção
-        // explícito, por isso a janela ancora no carimbo com que o log gravou
-        // a própria avaliação: a obrigação nunca começa DEPOIS de ser
-        // registada, logo a âncora só pode sobre-proteger (fail-closed).
-        // Avaliação ilegível ou sem carimbo também veta.
-        let agora_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        for record in state
-            .decisions
-            .iter()
-            .filter(|record| record.decision.context.subject_id == agent_id)
-        {
-            let Some(segundos) = record
-                .decision
-                .requirements
-                .iter()
-                .filter_map(|requirement| match requirement.effect {
-                    RequirementEffect::RetainForSeconds { seconds } => Some(seconds),
-                    _ => None,
-                })
-                .max()
-            else {
-                continue;
-            };
-            let expirada = self
-                .ts_ms(record.lsn)
-                .filter(|registada_ms| *registada_ms != 0)
-                .is_some_and(|registada_ms| {
-                    agora_ms >= registada_ms.saturating_add(segundos.saturating_mul(1000))
-                });
-            if !expirada {
-                return Err(HeraclitusError::Config(format!(
-                    "crypto-shred bloqueado pela retenção de {segundos}s da decisão regulatória {}",
-                    record.decision.decision_id
-                )));
-            }
         }
 
         let active_holds: Vec<_> = state
@@ -2968,7 +3057,7 @@ impl Engine {
         let mut ja_apagado = false;
         let mut cursor = 0;
         while cursor < head {
-            let batch = self.log.scan_capped(cursor, head, 256)?;
+            let batch = self.log.scan_leve(cursor, head, 256)?;
             let Some((last_lsn, _)) = batch.last() else {
                 break;
             };
@@ -2993,15 +3082,7 @@ impl Engine {
                         "crypto-shred bloqueado pelo LegalHold {hold_id}"
                     )));
                 }
-                if episode.attrs.get("retention.class").is_some_and(|class| {
-                    matches!(
-                        class.as_str(),
-                        "incident_evidence"
-                            | "permanent_archive"
-                            | "classified_information"
-                            | "legal_hold"
-                    )
-                }) {
+                if classe_a_guardar(episode) {
                     return Err(HeraclitusError::Config(format!(
                         "crypto-shred bloqueado pela classe de retenção no LSN {lsn}"
                     )));
@@ -3019,6 +3100,45 @@ impl Engine {
             cursor = last_lsn.saturating_add(1);
         }
         Ok(ja_apagado)
+    }
+
+    /// Os titulares cujos registos uma decisão regulatória manda guardar, e porquê.
+    ///
+    /// `RetainForSeconds` é uma obrigação de retenção mínima (SPEC-0046 §34). A
+    /// decisão não diz quando começa, por isso conta-se desde que foi gravada: a
+    /// obrigação nunca começa depois disso, logo só pode guardar a mais. Uma
+    /// avaliação sem carimbo legível também guarda.
+    fn titulares_a_guardar(
+        &self,
+        estado: &RegulatoryState,
+        agora_ms: u64,
+    ) -> Vec<(String, String)> {
+        let mut v = Vec::new();
+        for r in &estado.decisions {
+            let id = &r.decision.decision_id;
+            let efeitos = || r.decision.requirements.iter().map(|q| &q.effect);
+            let motivo = if efeitos().any(|e| *e == RequirementEffect::PreventDestruction) {
+                format!("pela decisão regulatória {id}")
+            } else {
+                let prazo = efeitos().filter_map(|e| match e {
+                    RequirementEffect::RetainForSeconds { seconds } => Some(*seconds),
+                    _ => None,
+                });
+                let Some(segundos) = prazo.max() else {
+                    continue;
+                };
+                let expirada = self
+                    .ts_ms(r.lsn)
+                    .filter(|ms| *ms != 0)
+                    .is_some_and(|ms| agora_ms >= ms.saturating_add(segundos.saturating_mul(1000)));
+                if expirada {
+                    continue;
+                }
+                format!("pela retenção de {segundos}s da decisão regulatória {id}")
+            };
+            v.push((r.decision.context.subject_id.clone(), motivo));
+        }
+        v
     }
 
     /// Append + synchronously index into memtable AND views.
@@ -3063,6 +3183,15 @@ impl Engine {
         }
         if is_audit_reserved(episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
+        }
+        if autoria::is_author_reserved(episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
+        }
+        if da_retencao(episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
+        }
+        if registo::do_registo(episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
         }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
@@ -3135,6 +3264,15 @@ impl Engine {
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
+        if autoria::is_author_reserved(&episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
+        }
+        if da_retencao(&episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
+        }
+        if registo::do_registo(&episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
+        }
         if episode.attrs.contains_key(IDEMPOTENCY_KEY_ATTR)
             || episode.attrs.contains_key(IDEMPOTENCY_HASH_ATTR)
         {
@@ -3183,6 +3321,15 @@ impl Engine {
         if is_audit_reserved(&episode) {
             return Err(HeraclitusError::Query(AUDIT_RESERVADO.into()));
         }
+        if autoria::is_author_reserved(&episode) {
+            return Err(HeraclitusError::Query(autoria::RESERVADO.into()));
+        }
+        if da_retencao(&episode) {
+            return Err(HeraclitusError::Query(RETENCAO_RESERVADA.into()));
+        }
+        if registo::do_registo(&episode) {
+            return Err(HeraclitusError::Query(REGISTO_RESERVADO.into()));
+        }
         if key.is_empty() {
             // O `EventId` é gerado por `Episode::new` ANTES de chegar aqui, e
             // `append_internal` nunca lhe toca (só o `ts_hlc` é carimbado pelo
@@ -3207,17 +3354,34 @@ impl Engine {
         episode: Episode,
         key: &str,
     ) -> Result<(Lsn, bool, String), HeraclitusError> {
+        self.append_de_com(principal, episode, key, None)
+    }
+
+    /// `ficheiro` é o envio que este registo conclui, já conferido.
+    fn append_de_com(
+        &self,
+        principal: &crate::auth::Principal,
+        episode: Episode,
+        key: &str,
+        ficheiro: Option<String>,
+    ) -> Result<(Lsn, bool, String), HeraclitusError> {
         // As regras da chave valem para a que o cliente enviou, não para a que
         // sai do alcance.
         self.validar_append(&episode, key)?;
         let propria = principal.autorizar_escrita(self, &episode, key)?;
-        self.append_idempotent(episode, &propria)
-            .map_err(|e| match e {
-                HeraclitusError::IdempotencyConflict { .. } => {
-                    HeraclitusError::IdempotencyConflict { key: key.into() }
-                }
-                e => e,
-            })
+        let r = if let Some(envio) = ficheiro {
+            let mut episode = episode;
+            episode.attrs.insert(FICHEIRO_ATTR.into(), envio);
+            self.append_idempotent_validated(episode, &propria, false)
+        } else {
+            self.append_idempotent(episode, &propria)
+        };
+        r.map_err(|e| match e {
+            HeraclitusError::IdempotencyConflict { .. } => {
+                HeraclitusError::IdempotencyConflict { key: key.into() }
+            }
+            e => e,
+        })
     }
 
     /// O shard que serializa esta chave. Chaves diferentes que caiam no mesmo
@@ -3255,13 +3419,7 @@ impl Engine {
         // `.read()` e não `.write()`: `lookup` é `&self`. Tomar o lock de
         // escrita aqui bloqueava o indexador durante toda a secção crítica —
         // que inclui o append durável — por causa de uma consulta.
-        let previous = self
-            .attr
-            .read()
-            .unwrap()
-            .lookup(IDEMPOTENCY_KEY_ATTR, key)
-            .last()
-            .copied();
+        let previous = self.no_indice(|i| i.lookup(IDEMPOTENCY_KEY_ATTR, key).last().copied())?;
         if let Some(lsn) = previous {
             let (_, existing) = self
                 .log
@@ -3272,6 +3430,7 @@ impl Engine {
                 })?;
             let mut sem_principal = episode.attrs.clone();
             sem_principal.remove(PRINCIPAL_ATTR);
+            sem_principal.remove(autoria::ATRIBUTO_PROVA);
             let payload_hash = hash_do_pedido(episode, &sem_principal)?;
             let hash_com_principal = hash_do_pedido(episode, &episode.attrs)?;
             let mut legacy = blake3::Hasher::new();
@@ -3474,7 +3633,7 @@ impl Engine {
         let mut out: Vec<(Lsn, Episode)> =
             Vec::with_capacity(lsns.len().min(heraclitus_query::backend::QUERY_SCAN_CAP));
         for l in lsns {
-            if let Some(hit) = self.log.read(l)? {
+            if let Some(hit) = self.log.read(l)?.filter(|(_, e)| !parte(e)) {
                 out.push(hit);
             }
             if out.len() > heraclitus_query::backend::QUERY_SCAN_CAP {
@@ -3510,6 +3669,7 @@ impl Engine {
         // que entrasse entre largar a barreira e essa leitura voltava a cair
         // na janela. Mesma ordem de locks que o `shred_effect`
         // (index_gate → views).
+        let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
         let _indexacao = self.index_gate.write().unwrap();
         self.views.lock().unwrap().rebuild(&self.log, view)?;
         Ok(())
@@ -3961,6 +4121,7 @@ impl QueryBackend for Engine {
                 );
             }
         }
+        idx.integro()?;
         lsns.sort_unstable();
         lsns.dedup();
         Ok(Some(lsns))
@@ -3968,11 +4129,13 @@ impl QueryBackend for Engine {
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // R9: capado como o LogBackend de referência — um scan sem teto
         // materializava o log inteiro num Vec (OOM em logs grandes).
-        heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_leve(
             0,
             as_of.unwrap_or(u64::MAX),
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,
-        )?)
+        )?)?;
+        self.esconder(&mut linhas);
+        Ok(linhas)
     }
 
     /// Snapshot do grafo temporal materializado (a view incremental, sem replay).
@@ -3983,11 +4146,13 @@ impl QueryBackend for Engine {
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
         // Windowed + capped: segment pruning makes a time slice cheap, and the
         // QUERY_SCAN_CAP keeps a broad scan from exhausting memory (§query guard).
-        heraclitus_query::backend::complete_query_rows(self.log.scan_capped(
+        let mut linhas = heraclitus_query::backend::complete_query_rows(self.log.scan_leve(
             from,
             to,
             heraclitus_query::backend::QUERY_SCAN_CAP + 1,
-        )?)
+        )?)?;
+        self.esconder(&mut linhas);
+        Ok(linhas)
     }
 
     fn scan_builtin_eq(
@@ -4011,6 +4176,7 @@ impl QueryBackend for Engine {
                         return None;
                     }
                     rows.retain(|(lsn, _)| *lsn < bound);
+                    self.esconder(&mut rows);
                     Some(PrunedScanResult {
                         rows,
                         stats: Some(stats),
@@ -4075,7 +4241,9 @@ impl QueryBackend for Engine {
             if !idx.conhece_campo(field) {
                 return Ok(None);
             }
-            idx.lookup(field, value).to_vec()
+            let lsns = idx.lookup(field, value).to_vec();
+            idx.integro()?;
+            lsns
         };
         if let Some(bound) = as_of {
             lsns.retain(|l| *l < bound);
@@ -4110,9 +4278,9 @@ impl QueryBackend for Engine {
         if !idx.conhece_campo(field) {
             return Ok(None);
         }
-        Ok(Some(
-            idx.lookup_pagina(field, value, depois_de, bound, limit),
-        ))
+        let lsns = idx.lookup_pagina(field, value, depois_de, bound, limit);
+        idx.integro()?;
+        Ok(Some(lsns))
     }
 
     fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
@@ -4134,7 +4302,7 @@ impl QueryBackend for Engine {
         if field != "agent_id" || value == vm_bridge::HVM_AGENT || self.attr_incompleto() {
             return Ok(None);
         }
-        let Some(mut lsns) = self.attr.read().unwrap().lsns_do_agente(value) else {
+        let Some(mut lsns) = self.no_indice(|i| i.lsns_do_agente(value))? else {
             return Ok(None);
         };
         let bound = as_of.unwrap_or_else(|| self.log.head());
@@ -4225,7 +4393,9 @@ impl QueryBackend for Engine {
             if !idx.conhece_campo(field) {
                 return Ok(None);
             }
-            idx.lookup_range(field, to_bound(min), to_bound(max))
+            let lsns = idx.lookup_range(field, to_bound(min), to_bound(max));
+            idx.integro()?;
+            lsns
         };
         if let Some(bound) = as_of {
             lsns.retain(|l| *l < bound);
@@ -4499,6 +4669,7 @@ impl QueryBackend for Engine {
         for (k, v) in props {
             attrs.insert(k.clone(), v.as_text());
         }
+        self.exigir_autoria(&kind)?;
         let mut e = Episode::new("gql", kind, Vec::new());
         e.attrs = attrs.into_iter().collect();
         Engine::append(self, e)

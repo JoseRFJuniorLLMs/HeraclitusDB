@@ -69,3 +69,19 @@ pub fn criar_pastas(pasta: impl AsRef<Path>) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Troca o conteúdo de `destino` por `corpo`: quem abrir o ficheiro, mesmo depois
+/// de uma queda, encontra o antigo ou o novo, inteiros.
+pub fn trocar(destino: &Path, corpo: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut nome = destino.file_name().unwrap_or_default().to_os_string();
+    nome.push(".tmp");
+    let tmp = destino.with_file_name(nome);
+    let mut f = crate::mundo::fs::File::create(&tmp)?;
+    f.write_all(corpo)?;
+    f.sync_all()?;
+    drop(f);
+    substituir(&tmp, destino)?;
+    let pasta = destino.parent().filter(|p| !p.as_os_str().is_empty());
+    sincronizar_pasta(pasta.unwrap_or(Path::new(".")))
+}

@@ -28,6 +28,9 @@ encryption_at_rest = false
 # Onde fica a chave que assina o estado. Sem isto, <data_dir>/signing. Quem a lê
 # assina como a base: em produção, ponha-a noutro disco. HERACLITUS_SIGNING_DIR
 # signing_dir = "/etc/heraclitusdb/signing"
+# Ou num HSM, por PKCS#11, de onde não sai (edição completa). A chave tem de ser
+# Ed25519. Uma base que já tem chave passa-a com `heraclitus signing rotate`.
+# signing_hsm = { module = "/usr/lib/softhsm/libsofthsm2.so", token = "heraclitusdb", pin_file = "/etc/heraclitusdb/hsm.pin" }
 # O fuso das datas escritas sem fuso: Z, ou -03:00.
 #                                                  HERACLITUS_DEFAULT_UTC_OFFSET
 default_utc_offset = "Z"
@@ -47,6 +50,9 @@ rest_addr = "127.0.0.1:7475"
 # tls_client_ca_path = "/etc/heraclitusdb/tls/clientes.crt"
 # A página em http://<rest_addr>/painel. Só lê.                HERACLITUS_PANEL
 panel = false
+# O log do servidor: "text", para ler, ou "json", para o Loki, o Elasticsearch e
+# afins.                                                  HERACLITUS_LOG_FORMAT
+log_format = "text"
 # Sites que podem chamar o HTTP a partir de um navegador.
 #                                                    HERACLITUS_REST_CORS_ORIGINS
 rest_cors_origins = []
@@ -86,6 +92,10 @@ v6_gc_keep_manifests = 3
 # mudou.     HERACLITUS_SCRUB_INTERVAL, HERACLITUS_SCRUB_RECORDS_PER_SEC
 scrub_interval_secs = 86400
 scrub_records_per_sec = 20000
+# E refaz o que estiver estragado, se outra cópia o tiver.   HERACLITUS_SCRUB_REPAIR
+scrub_repair = true
+# De quanto em quanto tempo se aplicam as regras de retenção. Sem regras nada sai.
+retention_interval_secs = 3600                     # HERACLITUS_RETENTION_INTERVAL
 # Guarda o estado dos índices, para arrancar sem reler o log todo.
 #                                                 HERACLITUS_CHECKPOINT_INTERVAL
 checkpoint_interval_secs = 300
@@ -151,6 +161,14 @@ compliance_sovereignty_mode = "off"
 # compliance_crl_dir = "/etc/heraclitusdb/crl"
 compliance_crl_max_staleness_secs = 0
 compliance_crl_exigir_next_update = true
+
+# ── Quem envia assina o que envia ────────────────────────────────────────────
+
+# Desligado sem esta secção. Ver docs/md/ASSINATURA_DE_AUTORIA.md.
+# [authors]
+# registrars = ["orgao.exemplo/registro+1f2e3d4c+AWx..."]   # quem inscreve autores
+# require = ["Decisao"]                 # tipos que só entram assinados; "*" são todos
+# database = "orgao.exemplo/processos"  # só num cluster: o nome comum da base
 
 # ── Limites por cliente; 0 é sem limite ──────────────────────────────────────
 

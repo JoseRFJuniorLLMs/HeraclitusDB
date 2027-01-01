@@ -316,6 +316,41 @@ pub struct AccessCredential {
     /// administra trabalha sobre a base inteira.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<AccessScope>>,
+    /// Os bancos em que a credencial entra. Ausente = só o principal. `["*"]` = todos,
+    /// e com o papel `admin` também cria e suspende bancos e utilizadores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub databases: Option<Vec<String>>,
+}
+
+/// O banco que está na raiz de `data_dir`: o único até à versão 4.
+pub const BANCO_PRINCIPAL: &str = "principal";
+
+/// Ver [`HeraclitusConfig::log_format`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Text,
+    Json,
+}
+/// Numa credencial, quer dizer todos os bancos.
+pub const TODOS_OS_BANCOS: &str = "*";
+
+/// O nome de um banco é o nome de uma pasta, em qualquer sistema.
+pub fn nome_de_banco_valido(nome: &str) -> bool {
+    let reservado_no_windows = matches!(nome, "con" | "prn" | "aux" | "nul")
+        || ["com", "lpt"]
+            .iter()
+            .any(|p| nome.strip_prefix(p).is_some_and(|n| n.len() == 1));
+    (1..=48).contains(&nome.len())
+        && nome
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && nome
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && !reservado_no_windows
 }
 
 /// Um conjunto de atributos e os valores aceites em cada um. O registo cabe se
@@ -529,8 +564,14 @@ pub struct HeraclitusConfig {
     /// De quanto em quanto tempo o vigia começa uma volta à base inteira, a
     /// conferir cada registo com a árvore de histórico. `0` desliga.
     pub scrub_interval_secs: u64,
+    /// De quanto em quanto tempo se aplicam as regras de retenção. Sem regras nada
+    /// sai. `0` desliga as passagens automáticas.
+    pub retention_interval_secs: u64,
     /// O tecto de registos que o vigia relê por segundo.
     pub scrub_records_per_sec: u64,
+    /// O vigia refaz o que o disco estragou, com outra geração do mesmo segmento ou
+    /// com os registos de outro nó do cluster. O ficheiro estragado não se apaga.
+    pub scrub_repair: bool,
     /// O que cada cliente pode ocupar.
     pub client_limits: ClientLimits,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
@@ -656,6 +697,9 @@ pub struct HeraclitusConfig {
     /// Com `false`, o endpoint responde 403 e devolve o comando gRPC
     /// equivalente, que passa pelo RBAC. Ligue-se so onde isso for aceitavel.
     pub rest_allow_erasure: bool,
+    /// Como se escreve o log do servidor: uma linha por acontecimento, para ler ou em
+    /// JSON, para o Loki, o Elasticsearch e afins.
+    pub log_format: LogFormat,
     /// Serve o painel em `http://<rest_addr>/painel`: a situação da base, o
     /// histórico de um documento e as provas, numa página. Só lê.
     pub panel: bool,
@@ -777,6 +821,11 @@ pub struct HeraclitusConfig {
     /// Quem consegue ler esta pasta consegue assinar como o servidor: num sistema
     /// a sério, ponha-a noutro disco, com outras permissões.
     pub signing_dir: Option<PathBuf>,
+    /// O HSM onde está a chave que assina o estado, em vez de um ficheiro. Pede a
+    /// feature `hsm` no servidor.
+    pub signing_hsm: Option<SigningHsm>,
+    /// Aceitar registos assinados por quem os envia. `None`: desligado.
+    pub authors: Option<AuthorsConfig>,
     /// O fuso das datas escritas sem fuso, em consultas e em `valid_from`/
     /// `valid_to`: `Z` (o default) ou um deslocamento como `-03:00`. Não segue o
     /// horário de verão; onde ele existe, escreva o fuso em cada data.
@@ -846,6 +895,34 @@ pub enum RaftTransport {
     /// gRPC/tonic sobre os mesmos tipos serde — a superfície unificada do
     /// servidor (requer a feature `replication`).
     Grpc,
+}
+
+/// Quem pode dizer de quem é cada chave de autor, e o que só entra assinado.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorsConfig {
+    /// As chaves públicas de quem inscreve autores.
+    pub registrars: Vec<String>,
+    /// Os tipos de registo que só entram assinados. `"*"` são todos.
+    #[serde(default)]
+    pub require: Vec<String>,
+    /// O nome desta base que os autores assinam. `None`: o que está na chave
+    /// pública dela. Num cluster cada servidor tem a sua, e este tem de ser o
+    /// mesmo em todos.
+    #[serde(default)]
+    pub database: Option<String>,
+}
+
+/// Como chegar ao HSM que guarda a chave de assinatura.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningHsm {
+    /// A biblioteca PKCS#11 do fabricante.
+    pub module: PathBuf,
+    /// A etiqueta do token, ou o número de série.
+    pub token: String,
+    /// Ficheiro com o PIN, só legível por quem corre o servidor.
+    pub pin_file: PathBuf,
 }
 
 /// Configuração de um nó no cluster de consenso (SPEC-015/021).
@@ -942,7 +1019,9 @@ impl Default for HeraclitusConfig {
             v6_packing_interval_secs: 30,
             v6_seal_interval_secs: 3_600,
             scrub_interval_secs: 86_400,
+            retention_interval_secs: 3_600,
             scrub_records_per_sec: 20_000,
+            scrub_repair: true,
             client_limits: ClientLimits::default(),
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
@@ -961,6 +1040,7 @@ impl Default for HeraclitusConfig {
             rest_basic_auth: None,
             rest_cors_origins: Vec::new(),
             rest_allow_erasure: false,
+            log_format: LogFormat::Text,
             panel: false,
             checkpoint_interval_secs: 300,
             audit_queries: false,
@@ -983,6 +1063,8 @@ impl Default for HeraclitusConfig {
             replication: None,
             modules: Vec::new(),
             signing_dir: None,
+            signing_hsm: None,
+            authors: None,
             default_utc_offset: "Z".into(),
             sentinel: SentinelConfig::default(),
         }
@@ -1057,7 +1139,7 @@ pub fn ler_credenciais(path: &std::path::Path) -> Result<Vec<AccessCredential>, 
     Ok(lidas)
 }
 
-fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), HeraclitusError> {
+pub fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), HeraclitusError> {
     let invalid = |message: String| HeraclitusError::Config(message);
     let mut principals = std::collections::BTreeSet::new();
     let mut token_hashes = std::collections::BTreeSet::new();
@@ -1107,6 +1189,19 @@ fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), Heraclitu
                 )));
             }
         }
+        if let Some(bancos) = &cred.databases {
+            if bancos.is_empty()
+                || !bancos
+                    .iter()
+                    .all(|b| b == TODOS_OS_BANCOS || nome_de_banco_valido(b))
+            {
+                return Err(invalid(format!(
+                    "a credencial {} tem databases vazio ou com um nome inválido; os nomes têm \
+                     letras minúsculas sem acento, algarismos, '-' e '_'",
+                    cred.principal
+                )));
+            }
+        }
         if !token_hashes.insert(cred.token_blake3.to_ascii_lowercase()) {
             return Err(invalid(
                 "duas credenciais RBAC não podem compartilhar o mesmo token".into(),
@@ -1144,6 +1239,33 @@ fn oid_decimal_valido(value: &str) -> bool {
 }
 
 impl HeraclitusConfig {
+    /// A configuração de outro banco do mesmo servidor: a mesma, com as pastas dele.
+    pub fn do_banco(&self, nome: &str) -> Self {
+        let sub = std::path::Path::new("bancos").join(nome);
+        let mut c = self.clone();
+        c.data_dir = self.data_dir.join(&sub);
+        c.cold_tier_path = self.cold_tier_path.join(&sub);
+        c.signing_dir = self.signing_dir.as_ref().map(|d| d.join(&sub));
+        if !c.v6_lakehouse_path.is_empty() {
+            c.v6_lakehouse_path = format!(
+                "{}/bancos/{nome}",
+                self.v6_lakehouse_path.trim_end_matches('/')
+            );
+        }
+        // Uma assinatura feita para um banco não pode servir noutro.
+        if let Some(d) = c.authors.as_mut().and_then(|a| a.database.as_mut()) {
+            *d = format!("{d}/{nome}");
+        }
+        if let Some(r) = &mut c.replication {
+            r.raft_dir = PathBuf::new();
+            r.sm_dir = PathBuf::new();
+        }
+        // Têm porta própria, que é do principal.
+        c.flight_addr = None;
+        c.sentinel.enabled = false;
+        c
+    }
+
     /// Lê [`Self::default_utc_offset`](HeraclitusConfig#structfield.default_utc_offset).
     pub fn fuso(&self) -> Result<crate::data::Fuso, HeraclitusError> {
         crate::data::Fuso::ler(self.default_utc_offset.trim()).ok_or_else(|| {
@@ -1385,6 +1507,18 @@ impl HeraclitusConfig {
             &mut self.rest_allow_erasure,
         )?;
         env_bool("HERACLITUS_PANEL", &mut self.panel)?;
+        if let Ok(v) = std::env::var("HERACLITUS_LOG_FORMAT") {
+            self.log_format = match v.trim() {
+                "" => self.log_format,
+                "text" => LogFormat::Text,
+                "json" => LogFormat::Json,
+                _ => {
+                    return Err(HeraclitusError::Config(format!(
+                        "HERACLITUS_LOG_FORMAT deve ser text ou json; recebido {v:?}"
+                    )))
+                }
+            };
+        }
         env_num("HERACLITUS_SEGMENT_MAX_BYTES", &mut self.segment_max_bytes)?;
         env_num(
             "HERACLITUS_CHECKPOINT_INTERVAL",
@@ -1498,6 +1632,11 @@ impl HeraclitusConfig {
             &mut self.v6_seal_interval_secs,
         )?;
         env_num("HERACLITUS_SCRUB_INTERVAL", &mut self.scrub_interval_secs)?;
+        env_bool("HERACLITUS_SCRUB_REPAIR", &mut self.scrub_repair)?;
+        env_num(
+            "HERACLITUS_RETENTION_INTERVAL",
+            &mut self.retention_interval_secs,
+        )?;
         env_num(
             "HERACLITUS_SCRUB_RECORDS_PER_SEC",
             &mut self.scrub_records_per_sec,
@@ -2271,12 +2410,14 @@ max_graph_hops = 6
             token_blake3: "a".repeat(64),
             roles: vec![AccessRole::Admin],
             scopes: None,
+            databases: None,
         });
         cfg.access_credentials.push(AccessCredential {
             principal: "forge".into(),
             token_blake3: "b".repeat(64),
             roles: vec![AccessRole::Writer],
             scopes: None,
+            databases: None,
         });
         // O MODO manda, não o esquema do URL: `mode=http` com um URL `https://`
         // continua a ser o cliente em claro, e é recusado.

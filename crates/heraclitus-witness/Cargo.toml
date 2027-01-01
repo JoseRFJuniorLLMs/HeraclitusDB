@@ -1,0 +1,33 @@
+[package]
+name = "heraclitus-witness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Testemunha do HeraclitusDB: outra instituição confere que o histórico só cresceu e assina o estado"
+
+[dependencies]
+heraclitus-client = { workspace = true, features = ["clap"] }
+heraclitus-core = { workspace = true }
+heraclitus-crypto = { workspace = true }
+heraclitus-http = { workspace = true }
+heraclitus-proof = { workspace = true }
+axum = { workspace = true }
+base64 = "0.22"
+clap = { workspace = true, features = ["env"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+heraclitus-auditor = { path = "../heraclitus-auditor" }
+tokio = { workspace = true, features = ["process"] }
+heraclitus-server = { path = "../heraclitus-server" }
+heraclitus-log = { workspace = true }
+heraclitus-cli = { path = "../heraclitus-cli" }
+blake3 = { workspace = true }
+tempfile = { workspace = true }

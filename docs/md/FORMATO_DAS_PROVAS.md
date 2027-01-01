@@ -5,7 +5,7 @@ HeraclitusDB, com o detalhe que chega para escrever um conferidor noutra linguag
 sem ler o código do banco. O `heraclitus-verify` foi escrito assim: não partilha uma
 linha com o servidor.
 
-Em `crates/heraclitus-proof/vetores` há provas boas e 28 estragadas, com o resultado
+Em `crates/heraclitus-proof/vetores` há provas boas e 37 estragadas, com o resultado
 que cada uma tem de dar.
 
 ## O que fica provado
@@ -18,11 +18,13 @@ Com dois estados, fica provado que o segundo só acrescentou ao primeiro.
 
 Não fica provado:
 
-- que o conteúdo é verdade, ou que quem o gravou é quem diz ser;
+- que o conteúdo é verdade;
+- que quem o gravou é quem diz ser, a não ser que tenha assinado (secção 7);
 - a data. A hora é a do relógio do servidor; quem precisa dela de outra fonte usa o
   carimbo do tempo;
 - que todos veem o mesmo histórico. Um servidor desonesto pode mostrar um a cada um,
-  até dois auditores compararem os seus estados (`heraclitus-auditor compare`);
+  até dois auditores compararem os seus estados (`heraclitus-auditor compare`). Com
+  testemunhas (secção 6) deixa de o conseguir sozinho;
 - que nada foi omitido **antes** do primeiro estado que alguém guardou.
 
 ## 1. O registro canónico
@@ -155,6 +157,21 @@ Sem `opening`, prova-se que o registro existe, e não o que diz. É assim que fi
 de um titular apagado: o servidor já não a consegue abrir. Uma cópia com a abertura que
 alguém tenha guardado continua a abrir-se.
 
+### Registos descartados
+
+Quando a retenção deita fora o conteúdo de um registo, a folha dele continua na árvore.
+Em vez de `record` vem o que ficou:
+
+```json
+{ "discarded": { "lsn": 7, "record_hash": "<resumo da secção 1, em hexadecimal>" },
+  "path": ["..."] }
+```
+
+Confere-se a inclusão com esse resumo e esse LSN. Prova que ali esteve um registo com
+aquele resumo, e quem tenha guardado uma cópia vê se é a mesma. Um pacote pedido antes do
+descarte continua a conferir sem mudar nada. Um registo traz `record` ou `discarded`,
+nunca os dois.
+
 ## 5. A continuidade
 
 `GET /v1/state?known_size=5`, ou `SignedState` por gRPC:
@@ -199,6 +216,155 @@ nova precisa dela, e chega lá por um estado.
 
 Se a chave antiga foi roubada, uma troca assinada por ela não vale nada: a chave nova
 tem de chegar aos auditores por outro canal.
+
+## 6. As testemunhas
+
+Uma testemunha é outra instituição que confere que o histórico só cresceu, e junta a sua
+assinatura ao estado. Ficam por baixo da assinatura da base, na mesma nota:
+
+```text
+heraclitusdb/9b20357324a2402410dcd2b847e7be1d
+3
+<raiz, em base64>
+base-lsn 0
+time 2026-12-31T07:12:12.053Z
+
+— heraclitusdb/9b20357324a2402410dcd2b847e7be1d <base64>
+— orgao-a.exemplo/testemunha <base64>
+```
+
+É uma cossinatura Ed25519 de [`tlog-cosignature`](https://c2sp.org/tlog-cosignature). O
+base64 são 4 bytes de identificação da chave, 8 bytes com a hora em segundos desde 1970
+(big-endian) e 64 da assinatura. O que se assina é
+
+```text
+cosignature/v1
+time <a mesma hora, em decimal>
+<o texto do estado, até ao último \n antes da linha vazia>
+```
+
+A chave pública escreve-se como a de uma base, com `0x04` em vez de `0x01` nos dois
+sítios. Uma não serve no lugar da outra.
+
+Quem confere traz as chaves das testemunhas em que confia e quantas bastam. Para cada
+chave procura a linha com o mesmo nome e a mesma identificação; se lá está e a assinatura
+não confere, a prova não presta. O texto assinado não diz o nome da testemunha: duas
+chaves iguais com nomes diferentes contam como uma.
+
+Com testemunhas que bastem fica também provado que **elas viram este estado, à hora que
+dizem, e que ele continua todos os que já tinham visto desta base**. Se as testemunhas não
+estiverem todas combinadas com o servidor, ninguém mais recebeu outro histórico com as
+assinaturas delas.
+
+Um pacote normal prova-se contra o estado de agora, que as testemunhas ainda não viram.
+Pedido com `"witnessed": true` em `POST /v1/prove`, em `GET /v1/state?witnessed=true` ou
+por gRPC, prova-se contra o último que elas assinaram. O formato é o mesmo, e um conferidor
+que não saiba de testemunhas lê-o como leu sempre.
+
+O protocolo entre a base e a testemunha é o
+[`tlog-witness`](https://c2sp.org/tlog-witness), com um acrescento: `POST
+heraclitusdb/add-rotation`, com a nota de uma troca de chave da secção 5.
+
+## 7. A assinatura de quem enviou
+
+Um registo pode vir assinado por quem o enviou. O desenho das chaves, e o porquê, estão em
+[ASSINATURA_DE_AUTORIA.md](ASSINATURA_DE_AUTORIA.md). As chaves são Ed25519 e escrevem-se
+como a de uma base (secção 3). O nome de um autor tem de 1 a 80 caracteres de
+`A-Z a-z 0-9 . _ - @ / :`.
+
+### O que se assina
+
+O **resumo do envio** cobre o que o autor enviou, com os tipos da secção 1:
+
+```text
+resumo do envio = SHA-256("HRKL6:SUBMISSION:V1" || agente || sessao || tipo || conteudo ||
+                          vetor || atributos || pais || valido_de || valido_ate)
+```
+
+com duas diferenças para o registo: `tipo` é sempre um `texto` com o nome (`Observation`,
+`Despacho`), e em `atributos` não entram os que começam por `__heraclitus_`, que são do
+servidor. Um `-0.0` no vetor conta como `0.0`, e um NaN como `7fc00000`.
+
+O autor assina este texto, com as seis linhas acabadas em `\n`:
+
+```text
+heraclitusdb authorship v1
+<a base>
+author <nome>
+submission <a chave de idempotência do pedido, sem espaços>
+sha256 <resumo do envio, em base64>
+time <milissegundos desde 1970>
+```
+
+A base é o nome da chave pública dela. Num cluster, em que cada servidor tem a sua, é o nome
+comum que estiver configurado em `[authors] database`.
+
+Manda-se no pedido, em `author`: o nome, a hora e os 64 bytes da assinatura (em base64 no
+JSON).
+
+```json
+{ "agent_id": "processo-7", "kind": "Despacho", "content": "defiro",
+  "idempotency_key": "01J...", 
+  "author": { "name": "maria.silva", "signed_at_ms": 1798700000000, "signature": "..." } }
+```
+
+Fica no registo em dois atributos:
+
+| atributo | |
+|---|---|
+| `__heraclitus_author` | o nome |
+| `__heraclitus_author_proof` | `<envio> <hora> <LSN da declaração que deu a chave> <assinatura em base64>` |
+
+Para experimentar outra implementação: o envio com agente `protocolo`, tipo `Observation`,
+conteúdo `olá`, o atributo `doc_id` = `7`, `valido_de` = 1773100800000 e o resto vazio tem o
+resumo `WjbSRWFpl8maYZp0kWF7eVe8xHKiIwE34Pa5fho1HbY=`.
+
+### As declarações
+
+Cada mudança na chave de um autor é um registo com o agente `heraclitus-authors` e o tipo
+`AuthorKey`. O conteúdo é uma nota:
+
+```text
+heraclitusdb author key v1
+<a base>
+rotate
+after 12
+old <chave pública antiga>
+key <chave pública nova>
+time 1798700000000
+
+— maria.silva <assinatura da antiga>
+— maria.silva <assinatura da nova>
+```
+
+| terceira linha | linhas, por esta ordem | quem tem de assinar |
+|---|---|---|
+| `enroll` | `after`, `key`, `time` | a chave nova, e quem inscreve |
+| `rotate` | `after`, `old`, `key`, `time` | a chave antiga e a nova |
+| `revoke` | `after`, `key`, `since` (se houver), `time` | quem inscreve, ou a própria chave |
+
+`after` é o LSN da declaração anterior desse autor, ou `none`. `key` é a chave que fica ativa
+ou, num `revoke`, a que deixa de o ser. `since` é a data, em milissegundos, desde quando se
+desconfia dela. Os números escrevem-se sem zeros à esquerda, e uma linha a mais ou fora de
+ordem faz da nota uma nota ilegível.
+
+### Conferir
+
+Um pacote com um registo assinado traz também, provadas como os outros, todas as declarações
+do autor até ao estado. Depois de conferir o pacote (secção 4), para cada registo assinado:
+
+1. a declaração que ele indica está no pacote, tem um LSN menor, e dá uma chave ao autor;
+2. não há no pacote outra declaração desse autor entre ela e o registo;
+3. dessa declaração até um `enroll`, seguindo `after`, cada uma está assinada por quem a tem
+   de assinar, e a chave `old` de cada `rotate` é a que a anterior deu;
+4. quem assinou o `enroll` é alguém em quem se confia. A chave que está a ser inscrita não
+   conta. Sem uma chave de confiança, a autoria fica **por confirmar**;
+5. a base das declarações é a esperada, e a assinatura do registo confere.
+
+Se houver depois um `revoke` com `since` anterior à gravação do registo, a autoria é
+**duvidosa**.
+
+Um registo cifrado e sem abertura não diz se está assinado.
 
 ## Versões
 

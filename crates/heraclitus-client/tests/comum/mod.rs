@@ -1,6 +1,8 @@
 //! Um servidor de verdade dentro do teste.
 #![allow(dead_code)]
 
+mod portas;
+
 use heraclitus_client::Client;
 use heraclitus_core::{AccessCredential, AccessRole, AccessScope, FsyncPolicy, HeraclitusConfig};
 use heraclitus_proof::ChavePublica;
@@ -17,6 +19,7 @@ pub fn cred(quem: &str, papel: AccessRole, scopes: Option<Vec<AccessScope>>) -> 
         token_blake3: blake3::hash(token(quem).as_bytes()).to_hex().to_string(),
         roles: vec![papel],
         scopes,
+        databases: None,
     }
 }
 
@@ -44,8 +47,7 @@ impl Servidor {
     }
 
     async fn tentar(dir: &Path, config: HeraclitusConfig, prazo: Instant) -> Result<Self, String> {
-        let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [addr, rest, _] = l.map(|l| l.local_addr().unwrap().to_string());
+        let [addr, rest] = portas::livres();
         let config = HeraclitusConfig {
             data_dir: dir.join("data"),
             grpc_addr: addr.clone(),

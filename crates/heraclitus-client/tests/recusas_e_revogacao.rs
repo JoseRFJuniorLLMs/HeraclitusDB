@@ -1,17 +1,14 @@
 //! Quem é recusado fica registado, e quem perde a credencial perde o acesso sem
 //! ser preciso reiniciar o servidor.
 
+#[path = "comum/portas.rs"]
+mod portas;
+
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::HeraclitusConfig;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tonic::Code;
-
-/// Reservadas ao mesmo tempo, para não sair duas vezes a mesma porta.
-fn portos() -> [String; 3] {
-    let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    l.map(|l| l.local_addr().unwrap().to_string())
-}
 
 fn token(quem: &str) -> String {
     format!("{quem}-0123456789abcdef0123456789abcdef")
@@ -45,7 +42,7 @@ fn http(addr: &str, caminho: &str) -> u16 {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "GET {caminho} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        "GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
     let mut r = String::new();
@@ -63,7 +60,7 @@ async fn recusas_ficam_no_log_e_a_revogacao_vale_sem_reinicio() {
         ("auditor", "auditor"),
     ];
     gravar_credenciais(&cred, &todos);
-    let [grpc, rest, _] = portos();
+    let [grpc, rest] = portas::livres();
     let config = HeraclitusConfig {
         data_dir: dir.path().join("data"),
         grpc_addr: grpc.clone(),

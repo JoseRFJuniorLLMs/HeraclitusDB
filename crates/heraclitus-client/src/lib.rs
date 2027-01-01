@@ -15,6 +15,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// demorar; ajustável com [`Client::with_request_timeout`].
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// O que chega numa subscrição.
+pub use heraclitus_proto::v1::EventMessage;
 /// Re-exporta o `tonic` com que este cliente foi construído.
 ///
 /// Toda a API pública devolve `Result<_, tonic::Status>`, portanto qualquer
@@ -40,6 +42,54 @@ pub struct Client {
     /// de vida longa e legitimamente silencioso entre eventos.
     request_timeout: Duration,
     authorization: Option<MetadataValue<Ascii>>,
+    database: Option<MetadataValue<Ascii>>,
+}
+
+/// Os argumentos com que um programa de linha de comando diz a que servidor se liga.
+#[cfg(feature = "clap")]
+#[derive(Debug, Clone, clap::Args)]
+pub struct Servidor {
+    /// O servidor, como http://127.0.0.1:7474 ou https://base.exemplo:7474.
+    #[arg(long)]
+    pub server: String,
+    /// Ficheiro com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
+    #[arg(long)]
+    pub token_file: Option<std::path::PathBuf>,
+    /// Autoridade que assinou o certificado do servidor, em PEM.
+    #[arg(long)]
+    pub ca: Option<std::path::PathBuf>,
+    /// O nome no certificado, se não for o do endereço.
+    #[arg(long)]
+    pub tls_name: Option<String>,
+    /// O banco do servidor, se não for o da credencial.
+    #[arg(long)]
+    pub database: Option<String>,
+}
+
+#[cfg(feature = "clap")]
+impl Servidor {
+    /// Relê os ficheiros de cada vez: trocar o token não obriga a reiniciar.
+    pub async fn ligar(&self) -> Result<Client, String> {
+        let ler = |p: &std::path::PathBuf| {
+            std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let token = match &self.token_file {
+            Some(f) => Some(ler(f)?),
+            None => std::env::var("HERACLITUS_TOKEN").ok(),
+        };
+        let ca = self.ca.as_ref().map(ler).transpose()?;
+        let c = Client::open(
+            &self.server,
+            ca.map(String::into_bytes),
+            self.tls_name.as_deref(),
+            token.as_deref(),
+        )
+        .await?;
+        match &self.database {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +161,7 @@ impl AppendOptions {
             }),
             valid_from: self.valid_from,
             valid_to: self.valid_to,
+            author: None,
         }
     }
 }
@@ -123,6 +174,9 @@ fn resultado(r: pb::AppendResponse) -> AppendResult {
         receipt: (!r.receipt.is_empty()).then_some(r.receipt),
     }
 }
+
+mod ficheiros;
+pub use ficheiros::{FileOptions, FileReader, PART_SIZE};
 
 impl Client {
     pub async fn connect(addr: impl Into<String>) -> Result<Self, tonic::transport::Error> {
@@ -177,6 +231,7 @@ impl Client {
             inner,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         })
     }
 
@@ -215,6 +270,13 @@ impl Client {
         Ok(self)
     }
 
+    /// Em que banco do servidor trabalhar. Sem isto é o da credencial, se ela só entra
+    /// num, ou o principal.
+    pub fn with_database(mut self, name: &str) -> Result<Self, InvalidMetadataValue> {
+        self.database = Some(name.parse()?);
+        Ok(self)
+    }
+
     /// Ajusta o teto por chamada unária (não afeta o `subscribe`).
     pub fn with_request_timeout(mut self, t: Duration) -> Self {
         self.request_timeout = t;
@@ -235,6 +297,11 @@ impl Client {
                 .metadata_mut()
                 .insert("authorization", value.clone());
         }
+        if let Some(value) = &self.database {
+            request
+                .metadata_mut()
+                .insert("heraclitus-database", value.clone());
+        }
     }
 
     pub async fn append(
@@ -253,8 +320,29 @@ impl Client {
         content: &[u8],
         opts: AppendOptions,
     ) -> Result<AppendResult, tonic::Status> {
-        let request = self.req(opts.pedido(agent_id, content));
+        self.append_request(opts.pedido(agent_id, content)).await
+    }
+
+    /// Envia um pedido já montado, como os que o `heraclitus-author` assina.
+    pub async fn append_request(
+        &mut self,
+        pedido: pb::AppendRequest,
+    ) -> Result<AppendResult, tonic::Status> {
+        let request = self.req(pedido);
         Ok(resultado(self.inner.append(request).await?.into_inner()))
+    }
+
+    /// Entrega uma mudança assinada na chave de um autor.
+    pub async fn submit_author_key(&mut self, note: &str) -> Result<AppendResult, tonic::Status> {
+        let request = self.req(pb::AuthorKeyStatement { note: note.into() });
+        let r = self.inner.submit_author_key(request).await?;
+        Ok(resultado(r.into_inner()))
+    }
+
+    /// As chaves que um autor já teve, e de quando a quando, em JSON.
+    pub async fn author_keys(&mut self, name: &str) -> Result<String, tonic::Status> {
+        let request = self.req(pb::AuthorKeysRequest { name: name.into() });
+        Ok(self.inner.author_keys(request).await?.into_inner().json)
     }
 
     /// Grava todos os itens, seguidos, ou nenhum. Com `receipt`, o segundo valor é
@@ -290,8 +378,19 @@ impl Client {
 
     /// Um pacote de evidência com estes registos, para o `heraclitus-verify`.
     pub async fn prove(&mut self, lsns: &[u64]) -> Result<String, tonic::Status> {
+        self.provar(lsns, false).await
+    }
+
+    /// Como [`Client::prove`], contra o último estado que as testemunhas assinaram.
+    /// `Unavailable` enquanto elas não virem um destes registos.
+    pub async fn prove_witnessed(&mut self, lsns: &[u64]) -> Result<String, tonic::Status> {
+        self.provar(lsns, true).await
+    }
+
+    async fn provar(&mut self, lsns: &[u64], witnessed: bool) -> Result<String, tonic::Status> {
         let request = self.req(pb::ProveRequest {
             lsns: lsns.to_vec(),
+            witnessed,
         });
         Ok(self.inner.prove(request).await?.into_inner().json)
     }
@@ -299,8 +398,38 @@ impl Client {
     /// O estado assinado de agora, com a prova de que continua o que tinha
     /// `known_size` registos (0 = nenhum).
     pub async fn signed_state(&mut self, known_size: u64) -> Result<String, tonic::Status> {
-        let request = self.req(pb::SignedStateRequest { known_size });
+        self.estado(known_size, false).await
+    }
+
+    /// Como [`Client::signed_state`], do último estado que as testemunhas assinaram.
+    pub async fn witnessed_state(&mut self, known_size: u64) -> Result<String, tonic::Status> {
+        self.estado(known_size, true).await
+    }
+
+    async fn estado(&mut self, known_size: u64, witnessed: bool) -> Result<String, tonic::Status> {
+        let request = self.req(pb::SignedStateRequest {
+            known_size,
+            witnessed,
+        });
         Ok(self.inner.signed_state(request).await?.into_inner().json)
+    }
+
+    /// A prova de que o log com `to_size` registos continua o que tinha `from_size`.
+    pub async fn consistency(
+        &mut self,
+        from_size: u64,
+        to_size: u64,
+    ) -> Result<Vec<Vec<u8>>, tonic::Status> {
+        let request = self.req(pb::ConsistencyRequest { from_size, to_size });
+        Ok(self.inner.consistency(request).await?.into_inner().proof)
+    }
+
+    /// Entrega ao servidor um estado dele, já com as assinaturas das testemunhas.
+    /// Pede uma credencial de Auditor.
+    pub async fn submit_witnessed_state(&mut self, note: &str) -> Result<u64, tonic::Status> {
+        let request = self.req(pb::WitnessedState { note: note.into() });
+        let r = self.inner.submit_witnessed_state(request).await?;
+        Ok(r.into_inner().size)
     }
 
     /// Execute a GQL statement (supports EXPLAIN / AS OF / RECALL / NEAREST).
@@ -345,7 +474,24 @@ impl Client {
         &mut self,
         from_lsn: u64,
     ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
-        let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn });
+        self.subscrever(from_lsn, false).await
+    }
+
+    /// Como [`Client::subscribe`], só com registos que já estão no disco: para quem os
+    /// copia para outro lado.
+    pub async fn subscribe_durable(
+        &mut self,
+        from_lsn: u64,
+    ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
+        self.subscrever(from_lsn, true).await
+    }
+
+    async fn subscrever(
+        &mut self,
+        from_lsn: u64,
+        durable: bool,
+    ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
+        let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn, durable });
         self.authorize(&mut request);
         Ok(self.inner.subscribe(request).await?.into_inner())
     }
@@ -363,6 +509,7 @@ mod tests {
             inner: Grpc::new(channel),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             authorization: None,
+            database: None,
         }
         .with_bearer_token("secret-token")
         .unwrap();

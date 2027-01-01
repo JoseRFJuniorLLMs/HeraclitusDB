@@ -30,10 +30,12 @@
 //! (`read_exact_at`), sem carregar a secção.
 
 use super::{Lsn, ResidentSnapshot, TABELA_CRC32};
+use heraclitus_core::retencao::Intervalos;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"HATTRSG1";
 /// v2 (auditoria 2027-01-01, achado #1): CRC-32 do ficheiro inteiro no
@@ -218,7 +220,7 @@ impl Bloom {
 }
 
 /// Um segmento selado: metadados em RAM, postings em disco.
-pub(crate) struct Segmento {
+pub struct Segmento {
     pub(crate) path: PathBuf,
     pub(crate) watermark: Lsn,
     pub(crate) exact_count: usize,
@@ -230,6 +232,93 @@ pub(crate) struct Segmento {
     esparso_numeric: Vec<(String, u64, u64)>,
     bloom: Bloom,
     pub(crate) campos: Vec<String>,
+    /// Aberto enquanto o segmento viver: abri-lo a cada consulta falhava quando o
+    /// processo ficasse sem descritores, e uma falha dessas lia-se como "não há".
+    ficheiro: std::fs::File,
+    /// Uma leitura falhou, ou o que se leu não se entende.
+    avariado: AtomicBool,
+    /// Quantos dos registos que já saíram foram tirados daqui.
+    limpo: AtomicU64,
+}
+
+/// As secções de um segmento, a encher por ordem de chave.
+struct Seccoes {
+    exact: Vec<u8>,
+    exact_count: usize,
+    esparso_exact: Vec<(String, String, u64)>,
+    numeric: Vec<u8>,
+    numeric_count: usize,
+    esparso_numeric: Vec<(String, u64, u64)>,
+    bloom: Bloom,
+    campos: BTreeSet<String>,
+}
+
+impl Seccoes {
+    fn novas(chaves: usize) -> Self {
+        Self {
+            exact: Vec::new(),
+            exact_count: 0,
+            esparso_exact: Vec::new(),
+            numeric: Vec::new(),
+            numeric_count: 0,
+            esparso_numeric: Vec::new(),
+            bloom: Bloom::novo(chaves),
+            campos: BTreeSet::new(),
+        }
+    }
+
+    fn campo(&mut self, campo: &str) {
+        if !self.campos.contains(campo) {
+            self.campos.insert(campo.to_owned());
+        }
+    }
+
+    fn exacta(&mut self, campo: &str, valor: &str, postings: &[Lsn]) {
+        if self.exact_count.is_multiple_of(PASSO_ESPARSO) {
+            let onde = self.exact.len() as u64;
+            self.esparso_exact
+                .push((campo.to_owned(), valor.to_owned(), onde));
+        }
+        self.exact_count += 1;
+        self.campo(campo);
+        self.bloom.inserir(campo, valor);
+        escrever_texto(&mut self.exact, campo);
+        escrever_texto(&mut self.exact, valor);
+        escrever_postings(&mut self.exact, postings);
+    }
+
+    fn numerica(&mut self, campo: &str, codificado: u64, postings: &[Lsn]) {
+        if self.numeric_count.is_multiple_of(PASSO_ESPARSO) {
+            let onde = self.numeric.len() as u64;
+            self.esparso_numeric
+                .push((campo.to_owned(), codificado, onde));
+        }
+        self.numeric_count += 1;
+        self.campo(campo);
+        escrever_texto(&mut self.numeric, campo);
+        self.numeric.extend_from_slice(&codificado.to_le_bytes());
+        escrever_postings(&mut self.numeric, postings);
+    }
+}
+
+/// Lê o ficheiro a partir de uma posição, sem mexer na dele.
+struct Desde<'a>(&'a std::fs::File, u64);
+
+impl Read for Desde<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let n = self.0.read_at(buf, self.1)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+}
+
+/// Quantos dos LSN até `watermark` já saíram.
+fn saidos(fora: &Intervalos, watermark: Lsn) -> u64 {
+    let fim = watermark.saturating_add(1);
+    fora.iter()
+        .map(|(de, ate)| ate.min(fim).saturating_sub(de))
+        .sum()
 }
 
 fn por_u64(cabeca: &mut [u8; CABECALHO], offset: usize, v: u64) {
@@ -265,7 +354,7 @@ fn varint_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<u64> {
 
 fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
     let len = varint_stream(r, resto)? as usize;
-    if len as u64 > *resto || len > (1 << 20) {
+    if len as u64 > *resto {
         return None;
     }
     let mut buf = vec![0u8; len];
@@ -275,6 +364,14 @@ fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
 }
 
 impl Segmento {
+    pub(crate) fn nome(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// Sela o snapshot residente num ficheiro novo em `dir` e devolve o
     /// segmento pronto a consultar. Escrita tmp+rename+sync: um crash a meio
     /// deixa no máximo um `.tmp` órfão, nunca um segmento meio-escrito com
@@ -306,37 +403,50 @@ impl Segmento {
         }
         numeric.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
-        let mut campos_set: BTreeSet<&str> = BTreeSet::new();
-        let mut bloom = Bloom::novo(exact.len());
-        let mut sec_exact: Vec<u8> = Vec::new();
-        let mut esparso_exact: Vec<(String, String, u64)> = Vec::new();
-        for (i, (campo, valor, postings)) in exact.iter().enumerate() {
-            if i % PASSO_ESPARSO == 0 {
-                esparso_exact.push((
-                    (*campo).to_owned(),
-                    (*valor).to_owned(),
-                    sec_exact.len() as u64,
-                ));
-            }
-            campos_set.insert(campo);
-            bloom.inserir(campo, valor);
-            escrever_texto(&mut sec_exact, campo);
-            escrever_texto(&mut sec_exact, valor);
-            escrever_postings(&mut sec_exact, postings);
+        let mut seccoes = Seccoes::novas(exact.len());
+        for (campo, valor, postings) in exact {
+            seccoes.exacta(campo, valor, postings);
         }
-
-        let mut sec_numeric: Vec<u8> = Vec::new();
-        let mut esparso_numeric: Vec<(String, u64, u64)> = Vec::new();
-        for (i, (campo, codificado, postings)) in numeric.iter().enumerate() {
-            if i % PASSO_ESPARSO == 0 {
-                esparso_numeric.push(((*campo).to_owned(), *codificado, sec_numeric.len() as u64));
-            }
-            campos_set.insert(campo);
-            escrever_texto(&mut sec_numeric, campo);
-            sec_numeric.extend_from_slice(&codificado.to_le_bytes());
-            escrever_postings(&mut sec_numeric, postings);
+        for (campo, codificado, postings) in numeric {
+            seccoes.numerica(campo, codificado, postings);
         }
+        std::fs::create_dir_all(dir)?;
+        let nome = format!("attr_seg_{:020}_{:06}.bin", snap.watermark, seq);
+        let tmp = dir.join(format!("{nome}.tmp"));
+        let mut segmento = Self::gravar(&tmp, seccoes, snap.watermark, snap.applied)?;
+        segmento.mudar_para(dir.join(&nome))?;
+        Ok(segmento)
+    }
 
+    /// Dá ao ficheiro o nome com que fica, por cima do que lá estiver.
+    pub(crate) fn mudar_para(&mut self, path: PathBuf) -> std::io::Result<()> {
+        heraclitus_core::ficheiros::substituir(&self.path, &path)?;
+        // O rename só é durável com fsync do diretório; sem ele um crash
+        // pode ressuscitar o estado sem o segmento (ou com o .tmp).
+        if let Some(dir) = path.parent() {
+            heraclitus_core::ficheiros::sincronizar_pasta(dir)?;
+        }
+        self.path = path;
+        Ok(())
+    }
+
+    /// Escreve as secções em `path`, já no disco quando devolve.
+    fn gravar(
+        path: &Path,
+        seccoes: Seccoes,
+        watermark: Lsn,
+        applied: bool,
+    ) -> std::io::Result<Segmento> {
+        let Seccoes {
+            exact: sec_exact,
+            exact_count,
+            esparso_exact,
+            numeric: sec_numeric,
+            numeric_count,
+            esparso_numeric,
+            bloom,
+            campos,
+        } = seccoes;
         let mut sec_esparso: Vec<u8> = Vec::new();
         escrever_varint(&mut sec_esparso, esparso_exact.len() as u64);
         for (campo, valor, offset) in &esparso_exact {
@@ -351,17 +461,13 @@ impl Segmento {
             sec_esparso.extend_from_slice(&offset.to_le_bytes());
         }
 
-        let campos: Vec<String> = campos_set.into_iter().map(str::to_owned).collect();
+        let campos: Vec<String> = campos.into_iter().collect();
         let mut sec_campos: Vec<u8> = Vec::new();
         escrever_varint(&mut sec_campos, campos.len() as u64);
         for campo in &campos {
             escrever_texto(&mut sec_campos, campo);
         }
 
-        std::fs::create_dir_all(dir)?;
-        let nome = format!("attr_seg_{:020}_{:06}.bin", snap.watermark, seq);
-        let path = dir.join(&nome);
-        let tmp = dir.join(format!("{nome}.tmp"));
         let exact_off = CABECALHO as u64;
         let numeric_off = exact_off + sec_exact.len() as u64;
         let esparso_off = numeric_off + sec_numeric.len() as u64;
@@ -371,10 +477,10 @@ impl Segmento {
         let mut cabeca = [0u8; CABECALHO];
         cabeca[..8].copy_from_slice(MAGIC);
         cabeca[8..10].copy_from_slice(&VERSAO.to_le_bytes());
-        por_u64(&mut cabeca, 16, snap.watermark);
-        cabeca[24] = u8::from(snap.applied);
-        por_u64(&mut cabeca, 32, exact.len() as u64);
-        por_u64(&mut cabeca, 40, numeric.len() as u64);
+        por_u64(&mut cabeca, 16, watermark);
+        cabeca[24] = u8::from(applied);
+        por_u64(&mut cabeca, 32, exact_count as u64);
+        por_u64(&mut cabeca, 40, numeric_count as u64);
         por_u64(&mut cabeca, 48, exact_off);
         por_u64(&mut cabeca, 56, sec_exact.len() as u64);
         por_u64(&mut cabeca, 64, numeric_off);
@@ -401,26 +507,28 @@ impl Segmento {
         }
         cabeca[CRC_OFF..CRC_OFF + 4].copy_from_slice(&(!crc).to_le_bytes());
 
-        {
-            let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp)?);
-            f.write_all(&cabeca)?;
-            f.write_all(&sec_exact)?;
-            f.write_all(&sec_numeric)?;
-            f.write_all(&sec_esparso)?;
-            f.write_all(&bloom.bits)?;
-            f.write_all(&sec_campos)?;
-            f.flush()?;
-            f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        }
-        heraclitus_core::ficheiros::substituir(&tmp, &path)?;
-        // O rename só é durável com fsync do diretório; sem ele um crash
-        // pode ressuscitar o estado sem o segmento (ou com o .tmp).
-        heraclitus_core::ficheiros::sincronizar_pasta(dir)?;
+        let mut f = std::io::BufWriter::with_capacity(
+            64 << 10,
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?,
+        );
+        f.write_all(&cabeca)?;
+        f.write_all(&sec_exact)?;
+        f.write_all(&sec_numeric)?;
+        f.write_all(&sec_esparso)?;
+        f.write_all(&bloom.bits)?;
+        f.write_all(&sec_campos)?;
+        let ficheiro = f.into_inner().map_err(|e| e.into_error())?;
+        ficheiro.sync_all()?;
 
         Ok(Segmento {
-            path,
-            watermark: snap.watermark,
-            exact_count: exact.len(),
+            path: path.to_owned(),
+            watermark,
+            exact_count,
             exact_off,
             exact_len: sec_exact.len() as u64,
             numeric_off,
@@ -429,6 +537,87 @@ impl Segmento {
             esparso_numeric,
             bloom,
             campos,
+            ficheiro,
+            avariado: AtomicBool::new(false),
+            limpo: AtomicU64::new(0),
+        })
+    }
+
+    /// Uma cópia deste segmento sem os registos que saíram, escrita em `tmp`. `None`
+    /// se não tem nenhum.
+    pub(crate) fn sem(&self, fora: &Intervalos, tmp: &Path) -> std::io::Result<Option<Segmento>> {
+        let n = saidos(fora, self.watermark);
+        if self.limpo.load(Ordering::Relaxed) == n {
+            return Ok(None);
+        }
+        let mal = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: segmento do índice ilegível", self.path.display()),
+            )
+        };
+        let mut seccoes = Seccoes::novas(self.exact_count);
+        let mut mudou = false;
+        let mut fica = |mut postings: Vec<Lsn>| {
+            let antes = postings.len();
+            postings.retain(|l| !fora.contem(*l));
+            mudou |= postings.len() != antes;
+            (!postings.is_empty()).then_some(postings)
+        };
+        let bloco = self.ler_bloco(self.exact_off, self.exact_len)?;
+        let mut cur = Cursor {
+            dados: &bloco,
+            pos: 0,
+        };
+        while cur.pos < bloco.len() {
+            let campo = cur.texto().ok_or_else(mal)?;
+            let valor = cur.texto().ok_or_else(mal)?;
+            if let Some(p) = fica(cur.postings().ok_or_else(mal)?) {
+                seccoes.exacta(campo, valor, &p);
+            }
+        }
+        drop(bloco);
+        let bloco = self.ler_bloco(self.numeric_off, self.numeric_len)?;
+        let mut cur = Cursor {
+            dados: &bloco,
+            pos: 0,
+        };
+        while cur.pos < bloco.len() {
+            let campo = cur.texto().ok_or_else(mal)?;
+            let codificado = cur.u64_le().ok_or_else(mal)?;
+            if let Some(p) = fica(cur.postings().ok_or_else(mal)?) {
+                seccoes.numerica(campo, codificado, &p);
+            }
+        }
+        if !mudou {
+            self.limpo.store(n, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let novo = Self::gravar(tmp, seccoes, self.watermark, true)?;
+        novo.limpo.store(n, Ordering::Relaxed);
+        Ok(Some(novo))
+    }
+
+    /// Nada do que está em `fora` chegou aqui.
+    pub(crate) fn marcar_limpo(&self, fora: &Intervalos) {
+        self.limpo
+            .store(saidos(fora, self.watermark), Ordering::Relaxed);
+    }
+
+    /// Uma consulta a este segmento já não se leu. O que ele respondeu pode não ser tudo.
+    pub(crate) fn avariado(&self) -> bool {
+        self.avariado.load(Ordering::Relaxed)
+    }
+
+    fn ou_avaria<T: Default>(&self, lido: Option<T>) -> T {
+        lido.unwrap_or_else(|| {
+            if !self.avariado.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "heraclitus: o segmento {} do índice de atributos não se lê",
+                    self.path.display()
+                );
+            }
+            T::default()
         })
     }
 
@@ -562,27 +751,17 @@ impl Segmento {
             esparso_numeric,
             bloom: Bloom { bits: bloom_bits },
             campos,
+            ficheiro: f,
+            avariado: AtomicBool::new(false),
+            limpo: AtomicU64::new(0),
         })
     }
 
-    fn ler_bloco(&self, offset_abs: u64, len: u64) -> Option<Vec<u8>> {
-        if len > (1 << 31) {
-            return None;
-        }
+    fn ler_bloco(&self, offset_abs: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
         let mut buf = vec![0u8; len as usize];
-        let f = std::fs::File::open(&self.path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            f.read_exact_at(&mut buf, offset_abs).ok()?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = f;
-            f.seek(SeekFrom::Start(offset_abs)).ok()?;
-            f.read_exact(&mut buf).ok()?;
-        }
-        Some(buf)
+        self.ficheiro.read_exact_at(&mut buf, offset_abs)?;
+        Ok(buf)
     }
 
     /// Postings de `(campo, valor)` neste segmento (vazio se ausente).
@@ -590,12 +769,16 @@ impl Segmento {
         if !self.bloom.pode_conter(campo, valor) {
             return Vec::new();
         }
+        self.ou_avaria(self.procurar(campo, valor))
+    }
+
+    fn procurar(&self, campo: &str, valor: &str) -> Option<Vec<Lsn>> {
         // Último bloco esparso com chave <= alvo.
         let idx = self
             .esparso_exact
             .partition_point(|(c, v, _)| (c.as_str(), v.as_str()) <= (campo, valor));
         if idx == 0 {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let inicio = self.esparso_exact[idx - 1].2;
         let fim = self
@@ -603,27 +786,20 @@ impl Segmento {
             .get(idx)
             .map(|e| e.2)
             .unwrap_or(self.exact_len);
-        let Some(bloco) = self.ler_bloco(self.exact_off + inicio, fim - inicio) else {
-            return Vec::new();
-        };
+        let bloco = self.ler_bloco(self.exact_off + inicio, fim - inicio).ok()?;
         let mut cur = Cursor {
             dados: &bloco,
             pos: 0,
         };
         while cur.pos < bloco.len() {
-            let Some(c) = cur.texto() else { break };
-            let Some(v) = cur.texto() else { break };
+            let (c, v) = (cur.texto()?, cur.texto()?);
             match (c, v).cmp(&(campo, valor)) {
-                std::cmp::Ordering::Equal => return cur.postings().unwrap_or_default(),
-                std::cmp::Ordering::Greater => return Vec::new(),
-                std::cmp::Ordering::Less => {
-                    if cur.saltar_postings().is_none() {
-                        break;
-                    }
-                }
+                std::cmp::Ordering::Equal => return cur.postings(),
+                std::cmp::Ordering::Greater => break,
+                std::cmp::Ordering::Less => cur.saltar_postings()?,
             }
         }
-        Vec::new()
+        Some(Vec::new())
     }
 
     /// Uma página dos postings de `(campo, valor)`: os próximos `limit`
@@ -640,78 +816,61 @@ impl Segmento {
         depois_de: Option<Lsn>,
         bound: Lsn,
         limit: usize,
+        fora: &Intervalos,
     ) -> Vec<Lsn> {
         if limit == 0 || !self.bloom.pode_conter(campo, valor) {
             return Vec::new();
         }
+        self.ou_avaria(self.pagina(campo, valor, depois_de, bound, limit, fora))
+    }
+
+    fn pagina(
+        &self,
+        campo: &str,
+        valor: &str,
+        depois_de: Option<Lsn>,
+        bound: Lsn,
+        limit: usize,
+        fora: &Intervalos,
+    ) -> Option<Vec<Lsn>> {
+        let mut out = Vec::new();
         let idx = self
             .esparso_exact
             .partition_point(|(c, v, _)| (c.as_str(), v.as_str()) <= (campo, valor));
         if idx == 0 {
-            return Vec::new();
+            return Some(out);
         }
         let inicio = self.esparso_exact[idx - 1].2;
-        let Ok(file) = std::fs::File::open(&self.path) else {
-            return Vec::new();
-        };
-        let mut leitor = std::io::BufReader::with_capacity(64 << 10, file);
-        if leitor
-            .seek(SeekFrom::Start(self.exact_off + inicio))
-            .is_err()
-        {
-            return Vec::new();
-        }
+        let de = Desde(&self.ficheiro, self.exact_off + inicio);
+        let mut leitor = std::io::BufReader::with_capacity(64 << 10, de);
         let mut resto = self.exact_len - inicio;
         while resto > 0 {
-            let Some(c) = texto_stream(&mut leitor, &mut resto) else {
+            let c = texto_stream(&mut leitor, &mut resto)?;
+            let v = texto_stream(&mut leitor, &mut resto)?;
+            let ordem = (c.as_str(), v.as_str()).cmp(&(campo, valor));
+            if ordem.is_gt() {
                 break;
-            };
-            let Some(v) = texto_stream(&mut leitor, &mut resto) else {
-                break;
-            };
-            match (c.as_str(), v.as_str()).cmp(&(campo, valor)) {
-                std::cmp::Ordering::Greater => return Vec::new(),
-                std::cmp::Ordering::Less => {
-                    let Some(n) = varint_stream(&mut leitor, &mut resto) else {
-                        break;
-                    };
-                    let mut ok = true;
-                    for _ in 0..n {
-                        if varint_stream(&mut leitor, &mut resto).is_none() {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if !ok {
-                        break;
-                    }
+            }
+            let n = varint_stream(&mut leitor, &mut resto)?;
+            if ordem.is_lt() {
+                for _ in 0..n {
+                    varint_stream(&mut leitor, &mut resto)?;
                 }
-                std::cmp::Ordering::Equal => {
-                    let Some(n) = varint_stream(&mut leitor, &mut resto) else {
-                        return Vec::new();
-                    };
-                    let mut out = Vec::with_capacity(limit.min(1024));
-                    let mut anterior = 0u64;
-                    for _ in 0..n {
-                        let Some(delta) = varint_stream(&mut leitor, &mut resto) else {
-                            break;
-                        };
-                        anterior = anterior.wrapping_add(delta);
-                        if anterior >= bound {
-                            break;
-                        }
-                        if depois_de.is_none_or(|d| anterior > d) {
-                            out.push(anterior);
-                            if out.len() >= limit {
-                                break;
-                            }
-                        }
-                    }
-                    return out;
+                continue;
+            }
+            let mut lsn = 0u64;
+            for _ in 0..n {
+                lsn = lsn.wrapping_add(varint_stream(&mut leitor, &mut resto)?);
+                if lsn >= bound || out.len() >= limit {
+                    break;
+                }
+                if depois_de.is_none_or(|d| lsn > d) && !fora.contem(lsn) {
+                    out.push(lsn);
                 }
             }
+            break;
         }
-        Vec::new()
+        Some(out)
     }
 
     /// Postings numéricos de `campo` com valor codificado no intervalo.
@@ -719,6 +878,10 @@ impl Segmento {
         if !self.campos.iter().any(|c| c == campo) {
             return Vec::new();
         }
+        self.ou_avaria(self.intervalo(campo, lo, hi))
+    }
+
+    fn intervalo(&self, campo: &str, lo: Bound<u64>, hi: Bound<u64>) -> Option<Vec<Lsn>> {
         let lo_val = match lo {
             Bound::Included(v) | Bound::Excluded(v) => v,
             Bound::Unbounded => 0,
@@ -734,18 +897,16 @@ impl Segmento {
         // Lê do bloco inicial até ao fim da secção, parando ao passar do
         // intervalo. Intervalos largos leem mais — é o preço do fan-out,
         // pago em I/O sequencial, não em RAM.
-        let Some(bloco) = self.ler_bloco(self.numeric_off + inicio, self.numeric_len - inicio)
-        else {
-            return Vec::new();
-        };
+        let bloco = self
+            .ler_bloco(self.numeric_off + inicio, self.numeric_len - inicio)
+            .ok()?;
         let mut out = Vec::new();
         let mut cur = Cursor {
             dados: &bloco,
             pos: 0,
         };
         while cur.pos < bloco.len() {
-            let Some(c) = cur.texto() else { break };
-            let Some(cod) = cur.u64_le() else { break };
+            let (c, cod) = (cur.texto()?, cur.u64_le()?);
             if c > campo {
                 break;
             }
@@ -770,91 +931,37 @@ impl Segmento {
                 break;
             }
             if dentro {
-                match cur.postings() {
-                    Some(mut p) => out.append(&mut p),
-                    None => break,
-                }
-            } else if cur.saltar_postings().is_none() {
-                break;
+                out.append(&mut cur.postings()?);
+            } else {
+                cur.saltar_postings()?;
             }
         }
-        out
+        Some(out)
     }
 
     /// Varre a secção exact inteira em streaming (diff/fields/field_values).
     /// Custo O(segmento) em I/O sequencial, O(entrada) em RAM.
-    pub(crate) fn scan_exact(&self, mut f: impl FnMut(&str, &str, &[Lsn])) {
-        fn varint<R: Read>(r: &mut R, resto: &mut u64) -> Option<u64> {
-            let mut v = 0u64;
-            let mut shift = 0u32;
-            loop {
-                if *resto == 0 {
-                    return None;
-                }
-                let mut b = [0u8; 1];
-                r.read_exact(&mut b).ok()?;
-                *resto -= 1;
-                v |= ((b[0] & 0x7f) as u64) << shift;
-                if b[0] & 0x80 == 0 {
-                    return Some(v);
-                }
-                shift += 7;
-                if shift >= 64 {
-                    return None;
-                }
-            }
-        }
-        fn texto<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
-            let len = varint(r, resto)? as usize;
-            if len as u64 > *resto || len > (1 << 20) {
-                return None;
-            }
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf).ok()?;
-            *resto -= len as u64;
-            String::from_utf8(buf).ok()
-        }
-        let Ok(file) = std::fs::File::open(&self.path) else {
-            return;
-        };
-        let mut leitor = std::io::BufReader::with_capacity(64 << 10, file);
-        if leitor.seek(SeekFrom::Start(self.exact_off)).is_err() {
-            return;
-        }
+    pub(crate) fn scan_exact(&self, f: impl FnMut(&str, &str, &[Lsn])) {
+        self.ou_avaria(self.varrer(f))
+    }
+
+    fn varrer(&self, mut f: impl FnMut(&str, &str, &[Lsn])) -> Option<()> {
+        let de = Desde(&self.ficheiro, self.exact_off);
+        let mut leitor = std::io::BufReader::with_capacity(64 << 10, de);
         let mut resto = self.exact_len;
+        let mut postings = Vec::new();
         while resto > 0 {
-            let Some(campo) = texto(&mut leitor, &mut resto) else {
-                break;
-            };
-            let Some(valor) = texto(&mut leitor, &mut resto) else {
-                break;
-            };
-            let Some(n) = varint(&mut leitor, &mut resto) else {
-                break;
-            };
-            if n > resto + 1 {
-                break;
-            }
-            let mut postings = Vec::with_capacity(n as usize);
-            let mut anterior = 0u64;
-            let mut ok = true;
-            for _ in 0..n {
-                match varint(&mut leitor, &mut resto) {
-                    Some(d) => {
-                        anterior = anterior.wrapping_add(d);
-                        postings.push(anterior);
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok {
-                break;
+            let campo = texto_stream(&mut leitor, &mut resto)?;
+            let valor = texto_stream(&mut leitor, &mut resto)?;
+            postings.clear();
+            let mut lsn = 0u64;
+            for _ in 0..varint_stream(&mut leitor, &mut resto)? {
+                lsn = lsn.wrapping_add(varint_stream(&mut leitor, &mut resto)?);
+                postings.push(lsn);
             }
             f(&campo, &valor, &postings);
         }
+        Some(())
     }
 
     pub(crate) fn resident_bytes(&self) -> u64 {

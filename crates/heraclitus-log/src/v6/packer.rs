@@ -105,10 +105,30 @@ pub fn pack_segment_with_observer(
     hasher: CanonicalHasher<'_>,
     observer: &mut dyn FnMut(PackingStage) -> V6Result<()>,
 ) -> V6Result<PackOutcome> {
-    const CTX: &str = "hrkl v6 packer";
+    publicar_geracao(
+        ler_raw(source)?,
+        source,
+        target,
+        opts,
+        source_generation,
+        target_generation,
+        hasher,
+        &|_, _, p| Ok(p),
+        observer,
+    )
+}
 
-    // 1. pin RAW source — aqui, ler o segmento inteiro; num motor a correr, o
-    //    pin é a referência que impede o GC de mexer nele.
+/// Um segmento selado inteiro em memória, venha de que geração vier.
+pub(super) struct Origem {
+    header: super::header::FileHeaderV6,
+    footer: FooterV6,
+    pub(super) records: Vec<(Lsn, u64, Vec<u8>)>,
+}
+
+/// 1. pin da origem — aqui, ler o segmento inteiro; num motor a correr, o pin é a
+///    referência que impede o GC de mexer nele.
+pub(super) fn ler_raw(source: &Path) -> V6Result<Origem> {
+    const CTX: &str = "hrkl v6 packer";
     let scan = scan_raw_segment(source)?;
     if scan.header.physical_layout != PhysicalLayout::Raw {
         return Err(corrupt(CTX, "source segment is not RAW"));
@@ -142,21 +162,64 @@ pub fn pack_segment_with_observer(
             "sealed segment has trailing bytes after the footer",
         ));
     }
-    if scan.header.canonical_codec != CANONICAL_CODEC_V1 {
+    Ok(Origem {
+        header: scan.header,
+        footer: source_footer,
+        records: scan
+            .records
+            .into_iter()
+            .map(|r| (r.lsn, r.hlc, r.payload))
+            .collect(),
+    })
+}
+
+pub(super) fn ler_packed(source: &Path, opts: &PackOptions) -> V6Result<Origem> {
+    let reader = open_packed(source, opts.max_block_bytes)?;
+    let mut records = Vec::with_capacity(reader.footer.record_count as usize);
+    reader.for_each_record(&mut ScanCounters::default(), |r| {
+        records.push((r.lsn, r.hlc, r.payload.to_vec()));
+        Ok(())
+    })?;
+    Ok(Origem {
+        header: reader.header,
+        footer: reader.footer,
+        records,
+    })
+}
+
+/// Os passos 2–12, com os registos já lidos. `trocar` pode pôr outro payload no
+/// lugar de um registo; a raiz lógica tem de continuar a mesma, o que só uma casca
+/// consegue (ver [`crate::casca`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publicar_geracao(
+    origem: Origem,
+    source: &Path,
+    target: &Path,
+    opts: PackOptions,
+    source_generation: u32,
+    target_generation: u32,
+    hasher: CanonicalHasher<'_>,
+    trocar: &dyn Fn(Lsn, u64, Vec<u8>) -> V6Result<Vec<u8>>,
+    observer: &mut dyn FnMut(PackingStage) -> V6Result<()>,
+) -> V6Result<PackOutcome> {
+    const CTX: &str = "hrkl v6 packer";
+    let Origem {
+        header,
+        footer: source_footer,
+        records,
+    } = origem;
+    if header.canonical_codec != CANONICAL_CODEC_V1 {
         return Err(corrupt(
             CTX,
-            format!(
-                "unsupported canonical codec {}",
-                scan.header.canonical_codec
-            ),
+            format!("unsupported canonical codec {}", header.canonical_codec),
         ));
     }
-    if scan.records.len() as u64 != source_footer.record_count {
+    if records.len() as u64 != source_footer.record_count {
         return Err(corrupt(
             CTX,
             format!(
                 "source has {} records, footer declares {}",
-                scan.records.len(),
+                records.len(),
                 source_footer.record_count
             ),
         ));
@@ -172,19 +235,20 @@ pub fn pack_segment_with_observer(
     let tmp = temp_path(target);
     let _ = heraclitus_core::mundo::fs::remove_file(&tmp);
     let init = SegmentInit {
-        segment_id: scan.header.segment_id,
-        created_hlc: scan.header.created_hlc,
-        first_lsn: scan.header.first_lsn,
-        writer_epoch: scan.header.writer_epoch,
-        storage_namespace_id: scan.header.storage_namespace_id,
+        segment_id: header.segment_id,
+        created_hlc: header.created_hlc,
+        first_lsn: header.first_lsn,
+        writer_epoch: header.writer_epoch,
+        storage_namespace_id: header.storage_namespace_id,
     };
     let mut writer = PackedSegmentWriter::create(&tmp, init, opts)?;
     observer(PackingStage::TempCreated)?;
 
     // 3./4./5./6. stream + canonical verification + blocks + directory
-    for r in &scan.records {
-        let h = hasher(r.lsn, r.hlc, &r.payload)?;
-        writer.push(r.lsn, r.hlc, r.payload.clone(), &h)?;
+    for (lsn, hlc, payload) in records {
+        let payload = trocar(lsn, hlc, payload)?;
+        let h = hasher(lsn, hlc, &payload)?;
+        writer.push(lsn, hlc, payload, &h)?;
     }
     observer(PackingStage::SourceStreamed)?;
 
@@ -240,8 +304,8 @@ pub fn pack_segment_with_observer(
 
     // 12. PackReceipt
     let receipt = PackReceipt {
-        segment_id: scan.header.segment_id,
-        storage_namespace_id: scan.header.storage_namespace_id,
+        segment_id: header.segment_id,
+        storage_namespace_id: header.storage_namespace_id,
         source_generation,
         source_physical_digest: physical_digest_of_file(source)?,
         target_generation,
@@ -263,7 +327,7 @@ pub fn pack_segment_with_observer(
         source_physical_size: heraclitus_core::mundo::fs::metadata(source)?.len(),
         target_physical_size: heraclitus_core::mundo::fs::metadata(target)?.len(),
         packer_version: PACKER_VERSION,
-        created_hlc: scan.header.created_hlc,
+        created_hlc: header.created_hlc,
     };
 
     Ok(PackOutcome {

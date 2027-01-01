@@ -173,5 +173,67 @@
   "saida": 1,
   "diz": "assinatura do estado não confere",
   "estado_antigo": "adulterados/estado-antigo-trocado.txt"
+ },
+ {
+  "ficheiro": "adulterados/sem-uma-testemunha.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 1,
+  "diz": "visto por 1 das 2"
+ },
+ {
+  "ficheiro": "adulterados/sem-testemunhas.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 1,
+  "diz": "visto por 0 das 2"
+ },
+ {
+  "ficheiro": "adulterados/hora-do-testemunho-trocada.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 1,
+  "diz": "o testemunho de orgao-a.exemplo/testemunha não confere"
+ },
+ {
+  "ficheiro": "adulterados/testemunho-de-outra.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 1,
+  "diz": "o testemunho de orgao-a.exemplo/testemunha não confere"
+ },
+ {
+  "ficheiro": "adulterados/testemunho-sem-hora.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 2,
+  "diz": "assinatura com tamanho errado"
+ },
+ {
+  "ficheiro": "adulterados/testemunhas-sem-a-base.json",
+  "chave": "chave-testemunhado.txt",
+  "testemunhas": "testemunhas.txt",
+  "saida": 1,
+  "diz": "não está assinado pela chave"
+ },
+ {
+  "ficheiro": "adulterados/assinado-sem-a-declaracao.json",
+  "chave": "chave-assinado.txt",
+  "registadores": "registadores.txt",
+  "saida": 1,
+  "diz": "falta no pacote"
+ },
+ {
+  "ficheiro": "adulterados/assinado-sem-a-inscricao.json",
+  "chave": "chave-assinado.txt",
+  "saida": 1,
+  "diz": "falta no pacote"
+ },
+ {
+  "ficheiro": "assinado.json",
+  "chave": "chave-assinado.txt",
+  "registadores": "chave-assinado.txt",
+  "saida": 1,
+  "diz": "ninguém em quem confie"
  }
 ]

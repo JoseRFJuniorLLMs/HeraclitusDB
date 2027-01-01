@@ -31,7 +31,8 @@ for p in heraclitus*.anterior; do sudo mv "$p" "${p%.anterior}"; done        # E
 sudo systemctl start heraclitusdb
 ```
 
-No Windows ficam em `C:\Program Files\HeraclitusDB`, com o final `.anterior.exe`.
+**Da 5 para a 4:** a base abre sem conversão, se nela não houver bancos novos, usuários criados em
+execução, arquivos em partes nem prazos de guarda. Se houver, volte com a cópia feita antes de atualizar.
 
 **Da 4 para a 3:** a 3.0.6 e a 3.1.0 abrem a base sem conversão. Antes de as iniciar, tire da
 configuração as chaves que só a 4 conhece: a 3 ignora em silêncio o que não reconhece, e pode

@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::auth::Principal;
-use heraclitus_crypto::assinatura::ChaveDeEstado;
+use heraclitus_crypto::assinatura::{ChaveDeEstado, Cofre};
+use heraclitus_crypto::autoria::{Autoria, ATRIBUTO_CHAVE};
 use heraclitus_log::v6::{EstadoDaArvore, Provado};
 
 /// Um registo por gravar, como o cliente o pediu.
@@ -12,6 +13,22 @@ pub struct Pedido {
     /// Chave de idempotência; vazia se não há.
     pub chave: String,
     pub condicao: Option<Condicao>,
+    /// A assinatura de quem o envia.
+    pub autoria: Option<Autoria>,
+    /// O envio que este registo conclui. Só o põe quem já conferiu as partes.
+    pub(crate) ficheiro: Option<String>,
+}
+
+impl Pedido {
+    pub fn novo(episodio: Episode, chave: String, condicao: Option<Condicao>) -> Self {
+        Self {
+            episodio,
+            chave,
+            condicao,
+            autoria: None,
+            ficheiro: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,30 +42,35 @@ pub struct Gravado {
 /// Assina o estado do log e guarda a última nota, para mil comprovantes do mesmo
 /// instante não custarem mil assinaturas.
 pub(super) struct Notario {
-    chave: ChaveDeEstado,
+    pub(super) chave: ChaveDeEstado,
     ultima: Mutex<Option<(EstadoDaArvore, u64, Arc<str>)>>,
+    pub(super) testemunhado: testemunhas::Testemunhado,
 }
 
 impl Notario {
     pub(super) fn abrir(
-        dir: &std::path::Path,
+        config: &HeraclitusConfig,
         log: &AnyLog,
     ) -> Result<Option<Self>, HeraclitusError> {
+        let cofre = abrir_cofre(config)?;
         let AnyLog::V6(log) = log else {
             return Ok(None);
         };
+        let dir = config.signing_dir();
+        let chave = ChaveDeEstado::abrir_ou_criar_em(&dir, &nome_da_base(log), cofre.as_deref())?;
         Ok(Some(Self {
-            chave: ChaveDeEstado::abrir_ou_criar(dir, &nome_da_base(log))?,
+            testemunhado: testemunhas::Testemunhado::abrir(&dir, &chave),
+            chave,
             ultima: Mutex::new(None),
         }))
     }
 
-    fn assinar(&self, e: &EstadoDaArvore) -> Arc<str> {
+    fn assinar(&self, e: &EstadoDaArvore) -> Result<Arc<str>, HeraclitusError> {
         let agora = agora_ms();
         let mut ultima = self.ultima.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((estado, quando, nota)) = ultima.as_ref() {
             if estado == e && agora.abs_diff(*quando) < 1000 {
-                return nota.clone();
+                return Ok(nota.clone());
             }
         }
         let nota: Arc<str> = self
@@ -59,10 +81,38 @@ impl Notario {
                 e.base,
                 &heraclitus_core::data::iso_ms_utc(agora as i64),
             )
+            .map_err(|e| {
+                // Os registos estão gravados: falta quem assine, e isso passa.
+                HeraclitusError::NotReady(format!("o estado não pôde ser assinado: {e}"))
+            })?
             .into();
         *ultima = Some((*e, agora, nota.clone()));
-        nota
+        Ok(nota)
     }
+}
+
+/// O HSM da configuração. Pedi-lo a um programa que não o traz impede o arranque:
+/// assinar com um ficheiro calado seria pior.
+#[cfg(feature = "hsm")]
+fn abrir_cofre(config: &HeraclitusConfig) -> Result<Option<Box<dyn Cofre>>, HeraclitusError> {
+    let Some(c) = &config.signing_hsm else {
+        return Ok(None);
+    };
+    let h = heraclitus_hsm::Acesso::com_pin_em(&c.module, &c.token, &c.pin_file)
+        .and_then(heraclitus_hsm::Hsm::abrir)
+        .map_err(|e| HeraclitusError::Config(format!("signing_hsm: {e}")))?;
+    Ok(Some(Box::new(h)))
+}
+#[cfg(not(feature = "hsm"))]
+fn abrir_cofre(config: &HeraclitusConfig) -> Result<Option<Box<dyn Cofre>>, HeraclitusError> {
+    if config.signing_hsm.is_none() {
+        return Ok(None);
+    }
+    Err(HeraclitusError::Config(
+        "signing_hsm está configurado, mas esta edição do servidor não fala com um HSM; use a \
+         completa (cargo build --features full, ou a imagem -full)"
+            .into(),
+    ))
 }
 
 /// O nome que entra em tudo o que esta base assina.
@@ -157,19 +207,17 @@ impl Engine {
                 .valor
                 .parse::<heraclitus_core::EventId>()
                 .ok()
-                .and_then(|id| self.lsn_do_episodio(&id)));
+                .and_then(|id| self.lsn_do_episodio(&id))
+                // O grafo de cada nó só perde o que a retenção levou quando o nó limpa
+                // o disco. A resposta tem de ser a mesma em todos, logo à ordem.
+                .filter(|lsn| !self.descartado(*lsn)));
         }
         if self.attr_incompleto() {
             return Err(HeraclitusError::NotReady(
                 "este servidor arrancou sem índices e não consegue avaliar condições".into(),
             ));
         }
-        let lsns = self
-            .attr
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .lookup(&c.atributo, &c.valor)
-            .to_vec();
+        let lsns = self.no_indice(|i| i.lookup(&c.atributo, &c.valor).to_vec())?;
         for lsn in lsns.into_iter().rev() {
             // Sem alcance conta qualquer um, e não é preciso lê-lo.
             let conta =
@@ -201,11 +249,20 @@ impl Engine {
         }
         let mut episodios = Vec::with_capacity(pedidos.len());
         let mut chaves = Vec::with_capacity(pedidos.len());
+        let mut autorias = Vec::with_capacity(pedidos.len());
         let mut condicoes = Vec::new();
-        for p in pedidos {
-            self.validar_append(&p.episodio, &p.chave)?;
-            chaves.push(principal.autorizar_escrita(self, &p.episodio, &p.chave)?);
+        for mut p in pedidos {
+            self.validar_pedido(&p)?;
+            let propria = principal.autorizar_escrita(self, &p.episodio, &p.chave)?;
+            chaves.push(match &p.autoria {
+                Some(a) => self.marcar_autor(&mut p.episodio, a),
+                None => propria,
+            });
+            if let Some(envio) = p.ficheiro {
+                p.episodio.attrs.insert(FICHEIRO_ATTR.into(), envio);
+            }
             episodios.push(p.episodio);
+            autorias.push(p.autoria);
             if let Some(c) = p.condicao {
                 Self::validar_condicao(&c)?;
                 condicoes.push(Condicao {
@@ -214,6 +271,24 @@ impl Engine {
                 });
             }
         }
+        self.gravar_episodios(episodios, chaves, condicoes, |episodios| {
+            episodios
+                .iter_mut()
+                .zip(&autorias)
+                .filter_map(|(e, a)| Some(self.conferir_autoria(e, a.as_ref()?)))
+                .collect()
+        })
+    }
+
+    /// O resto de [`Engine::gravar_junto`]. `conferir` corre quando já se sabe que
+    /// o lote não é uma repetição, e pode juntar condições.
+    pub(super) fn gravar_episodios(
+        &self,
+        mut episodios: Vec<Episode>,
+        chaves: Vec<String>,
+        mut condicoes: Vec<Condicao>,
+        conferir: impl FnOnce(&mut [Episode]) -> Result<Vec<Condicao>, HeraclitusError>,
+    ) -> Result<Vec<Gravado>, HeraclitusError> {
         let mut distintas = std::collections::HashSet::new();
         if let Some(k) = chaves
             .iter()
@@ -240,6 +315,7 @@ impl Engine {
         if let Some(repetidos) = self.lote_ja_gravado(&episodios, &chaves)? {
             return Ok(repetidos);
         }
+        condicoes.extend(conferir(&mut episodios)?);
         let originais = self.replication.get().map(|_| episodios.clone());
         for (e, k) in episodios.iter_mut().zip(&chaves) {
             if !k.is_empty() {
@@ -340,6 +416,12 @@ impl Engine {
     fn condicao_falhada(&self, condicoes: &[Condicao]) -> Result<HeraclitusError, HeraclitusError> {
         for c in condicoes {
             let ultimo = self.ultima_versao(c)?;
+            if ultimo != c.ultimo && c.atributo == ATRIBUTO_CHAVE {
+                return Ok(HeraclitusError::NotReady(format!(
+                    "a chave de {} mudou durante a gravação; tente outra vez",
+                    c.valor
+                )));
+            }
             if ultimo != c.ultimo {
                 return Ok(HeraclitusError::ConditionFailed {
                     atributo: c.atributo.clone(),
@@ -354,19 +436,28 @@ impl Engine {
         ))
     }
 
-    /// Grava um pedido: solto se não tem condição, exclusivo se tem.
+    /// Grava um pedido: solto se não tem condição nem assinatura, exclusivo se tem.
     pub fn gravar(&self, principal: &Principal, p: Pedido) -> Result<Gravado, HeraclitusError> {
-        if p.condicao.is_none() {
+        if p.condicao.is_none() && p.autoria.is_none() {
+            self.exigir_autoria(&p.episodio.kind)?;
             return self
-                .append_de(principal, p.episodio, &p.chave)
+                .append_de_com(principal, p.episodio, &p.chave, p.ficheiro)
                 .map(|(lsn, repetido, id)| Gravado { lsn, repetido, id });
         }
-        self.gravar_junto(principal, vec![p])?
+        let chave = p.chave.clone();
+        self.gravar_junto(principal, vec![p])
+            .map_err(|e| match e {
+                // A do pedido, e não a que sai do alcance ou do autor.
+                HeraclitusError::IdempotencyConflict { .. } => {
+                    HeraclitusError::IdempotencyConflict { key: chave }
+                }
+                e => e,
+            })?
             .pop()
             .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
-    fn notario(&self) -> Result<&Notario, HeraclitusError> {
+    pub(super) fn notario(&self) -> Result<&Notario, HeraclitusError> {
         self.notario.as_ref().ok_or_else(|| {
             HeraclitusError::Config(
                 "this operation needs storage_format v6; migrate the database first".into(),
@@ -384,20 +475,44 @@ impl Engine {
     pub fn evidencia(&self, lsns: &[Lsn]) -> Result<String, HeraclitusError> {
         let notario = self.notario()?;
         let log = self.log.so_v6()?;
+        let lsns = self.com_declaracoes(lsns, Lsn::MAX)?;
         let Some(ultimo) = lsns.iter().max() else {
             return Err(HeraclitusError::Query("nenhum registro pedido".into()));
         };
         log.persistir_ate(*ultimo)?;
         let estado = log.estado_duravel()?;
-        let registos: Vec<_> = log
-            .provar(lsns, &estado)?
+        self.pacote(&lsns, &estado, &notario.assinar(&estado)?)
+    }
+
+    /// O pacote com estes registos, provados contra `estado`, que é o de `nota`.
+    pub(super) fn pacote(
+        &self,
+        lsns: &[Lsn],
+        estado: &EstadoDaArvore,
+        nota: &str,
+    ) -> Result<String, HeraclitusError> {
+        let registos: Vec<_> = self
+            .log
+            .so_v6()?
+            .provar(lsns, estado)?
             .into_iter()
             .map(|Provado { registo, caminho }| {
                 let mut r = serde_json::json!({
-                    "record": b64(&registo.canonico),
                     "path": caminho.iter().map(|h| hex(h)).collect::<Vec<_>>(),
                 });
-                if let Some(a) = registo.abertura {
+                // O que a retenção mandou sair não sai por aqui, mesmo que o disco ainda
+                // o tenha.
+                let saiu = self.descartado(registo.lsn);
+                match registo.descartado.or_else(|| saiu.then(|| registo.folha())) {
+                    Some(folha) => {
+                        r["discarded"] = serde_json::json!({
+                            "lsn": registo.lsn,
+                            "record_hash": hex(&folha),
+                        });
+                    }
+                    None => r["record"] = b64(&registo.canonico).into(),
+                }
+                if let Some(a) = registo.abertura.filter(|_| !saiu) {
                     r["opening"] = serde_json::json!({
                         "salt": hex(&a.sal),
                         "record": b64(&a.canonico),
@@ -408,7 +523,7 @@ impl Engine {
             .collect();
         Ok(serde_json::json!({
             "format": "heraclitusdb/evidence/v1",
-            "state": &*notario.assinar(&estado),
+            "state": nota,
             "records": registos,
         })
         .to_string())
@@ -424,32 +539,43 @@ impl Engine {
         let log = self.log.so_v6()?;
         log.flush()?;
         let estado = log.estado_duravel()?;
+        self.continuacao(conhecido, &estado, &notario.assinar(&estado)?)
+    }
+
+    pub(super) fn continuacao(
+        &self,
+        conhecido: Lsn,
+        estado: &EstadoDaArvore,
+        nota: &str,
+    ) -> Result<String, HeraclitusError> {
         let prova = if conhecido <= estado.tamanho {
-            log.prova_de_consistencia(conhecido, estado.tamanho)?
+            self.log
+                .so_v6()?
+                .prova_de_consistencia(conhecido, estado.tamanho)?
         } else {
             Vec::new()
         };
         Ok(serde_json::json!({
             "format": "heraclitusdb/consistency/v1",
             "from_size": conhecido,
-            "state": &*notario.assinar(&estado),
+            "state": nota,
             "proof": prova.iter().map(|h| hex(h)).collect::<Vec<_>>(),
-            "key_rotations": notario.chave.trocas(),
+            "key_rotations": self.notario()?.chave.trocas(),
         })
         .to_string())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::Weak;
 
     /// O consenso de um líder acabado de eleger: entre o pedido entrar e ser
     /// aplicado, aplica-se o que o líder anterior já tinha comitado.
-    struct LiderNovo {
-        engine: Weak<Engine>,
-        por_aplicar: Mutex<Vec<Episode>>,
+    pub(in crate::engine) struct LiderNovo {
+        pub engine: Weak<Engine>,
+        pub por_aplicar: Mutex<Vec<Episode>>,
     }
 
     impl ReplRouter for LiderNovo {
@@ -483,6 +609,12 @@ mod tests {
         }
         fn status(&self) -> serde_json::Value {
             serde_json::Value::Null
+        }
+        fn lidera(&self) -> bool {
+            true
+        }
+        fn pronto_a_descartar(&self, _: Lsn) -> Result<bool, HeraclitusError> {
+            Ok(true)
         }
     }
 
@@ -523,15 +655,7 @@ mod tests {
         );
         assert_eq!(engine.log.head(), 2);
 
-        let lote = |chaves: [&str; 2]| {
-            chaves
-                .map(|k| Pedido {
-                    episodio: e(k),
-                    chave: k.into(),
-                    condicao: None,
-                })
-                .into()
-        };
+        let lote = |chaves: [&str; 2]| chaves.map(|k| Pedido::novo(e(k), k.into(), None)).into();
         antes(vec![gravado_antes("k3", "k3"), gravado_antes("k4", "k4")]);
         let r = engine.gravar_junto(&quem, lote(["k3", "k4"])).unwrap();
         assert!(r.iter().all(|g| g.repetido), "{r:?}");

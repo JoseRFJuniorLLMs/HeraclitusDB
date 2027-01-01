@@ -3,10 +3,12 @@ pub mod agent;
 pub mod backup;
 #[cfg(feature = "bench")]
 pub mod bench;
+pub mod servidor;
 pub mod top;
 
 use heraclitus_core::runtime::DatabaseManifest;
 use heraclitus_core::{FsyncPolicy, HeraclitusConfig};
+use heraclitus_crypto::assinatura::{Cofre, Guarda};
 use heraclitus_crypto::KeyStore;
 use heraclitus_log::v6::auditar_raiz;
 use heraclitus_log::v6::error::HARD_MAX_BLOCK_BYTES;
@@ -90,7 +92,8 @@ pub fn init_credentials(
         {
             "principal": "admin",
             "token_blake3": blake3::hash(admin.as_bytes()).to_hex().to_string(),
-            "roles": ["admin", "auditor"]
+            "roles": ["admin", "auditor"],
+            "databases": ["*"]
         }
     ]);
     let credentials_path = output.join("credentials.json");
@@ -152,6 +155,50 @@ pub fn raiz_do_log(dir: &std::path::Path) -> Result<RaizDoLog, heraclitus_core::
         candidatos[0].display(),
         candidatos[1].display()
     )))
+}
+
+/// `heraclitus repair`: refaz os segmentos estragados de uma base parada.
+pub fn reparar(
+    dir: &std::path::Path,
+    copias: &[std::path::PathBuf],
+) -> Result<String, heraclitus_core::HeraclitusError> {
+    let raiz = |d: &std::path::Path| match raiz_do_log(d)? {
+        RaizDoLog::V6(r) => Ok(r),
+        RaizDoLog::Legado(p) => Err(heraclitus_core::HeraclitusError::Config(format!(
+            "{} é um log v1–v5; este comando só trata o HRKL v6",
+            p.display()
+        ))),
+    };
+    let copias = copias
+        .iter()
+        // Numa cópia de segurança a base está em `data`.
+        .map(|c| raiz(&c.join("data")).or_else(|_| raiz(c)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let chaves = dir.join("keys");
+    let chaves = chaves
+        .is_dir()
+        .then(|| heraclitus_crypto::KeyStore::open(&chaves))
+        .transpose()?;
+    let feitos = heraclitus_log::v6::reparar_parado(&raiz(dir)?, &copias, chaves.as_deref())?;
+    if feitos.is_empty() {
+        return Ok("nenhum segmento estragado".into());
+    }
+    let mut linhas = Vec::new();
+    for t in &feitos {
+        let onde = format!("segmento {}, LSN {} a {}", t.segmento, t.de, t.ate - 1);
+        linhas.push(match &t.resultado {
+            Ok(r) => format!(
+                "{onde}: reparado, {} registros vieram de outra cópia",
+                r.trazidos
+            ),
+            Err(e) => format!("{onde}: POR REPARAR: {e}"),
+        });
+    }
+    let texto = linhas.join("\n");
+    match feitos.iter().all(|t| t.resultado.is_ok()) {
+        true => Ok(texto),
+        false => Err(heraclitus_core::HeraclitusError::StorageEngine(texto)),
+    }
 }
 
 /// `heraclitus recover-tail`: relata o dano no fim do log e, só com `aceitar`,
@@ -265,7 +312,7 @@ fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
 
 pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
     let raiz = match raiz_do_log(dir)? {
-        RaizDoLog::V6(raiz) => return verify_raiz_v6(&raiz),
+        RaizDoLog::V6(raiz) => return ler_raiz_v6(&raiz)?.ok_or_else(|| sem_registos(&raiz)),
         RaizDoLog::Legado(raiz) => raiz,
     };
     let log = Log::open(&raiz, segmento(), FsyncPolicy::Always)?;
@@ -279,6 +326,27 @@ pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::Heraclit
         "segments: {}  records: {}  merkle ok: {}\nall crc checks passed",
         r.segments, r.records, r.merkle_ok
     ))
+}
+
+/// O HSM indicado na linha de comando.
+#[cfg(feature = "hsm")]
+pub fn abrir_hsm(
+    modulo: &std::path::Path,
+    token: &str,
+    pin: &std::path::Path,
+) -> Result<Box<dyn Cofre>, String> {
+    heraclitus_hsm::Acesso::com_pin_em(modulo, token, pin)
+        .and_then(heraclitus_hsm::Hsm::abrir)
+        .map(|h| Box::new(h) as Box<dyn Cofre>)
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(feature = "hsm"))]
+pub fn abrir_hsm(
+    _: &std::path::Path,
+    _: &str,
+    _: &std::path::Path,
+) -> Result<Box<dyn Cofre>, String> {
+    Err("esta edição do comando não fala com um HSM; use a completa".into())
 }
 
 /// A chave pública com que a base assina o seu estado.
@@ -299,11 +367,21 @@ pub fn chave_de_estado(
         })
 }
 
-/// Troca a chave de assinatura. O servidor tem de estar parado: guarda a chave em
-/// memória e continuaria a assinar com a antiga.
+/// Troca a chave de assinatura, sem HSM.
 pub fn trocar_chave_de_estado(
     dados: &std::path::Path,
     pasta: Option<&std::path::Path>,
+) -> Result<String, String> {
+    trocar_chave_de_estado_para(dados, pasta, None, None)
+}
+
+/// Troca a chave de assinatura. O servidor tem de estar parado: guarda a chave em
+/// memória e continuaria a assinar com a antiga.
+pub fn trocar_chave_de_estado_para(
+    dados: &std::path::Path,
+    pasta: Option<&std::path::Path>,
+    destino: Option<Guarda>,
+    cofre: Option<&dyn Cofre>,
 ) -> Result<String, String> {
     let actual = chave_de_estado(dados, pasta)?;
     let nome = heraclitus_proof::ChavePublica::ler(&actual)
@@ -315,10 +393,12 @@ pub fn trocar_chave_de_estado(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
     let pasta = pasta.map_or_else(|| dados.join("signing"), Into::into);
-    let (antiga, nova) = heraclitus_crypto::assinatura::ChaveDeEstado::trocar(
+    let (antiga, nova) = heraclitus_crypto::assinatura::ChaveDeEstado::trocar_para(
         &pasta,
         &nome,
         &heraclitus_core::data::rfc3339_utc(agora),
+        destino,
+        cofre,
     )
     .map_err(|e| format!("{}: {e}", pasta.display()))?;
     Ok(format!(
@@ -329,10 +409,11 @@ pub fn trocar_chave_de_estado(
 }
 
 /// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
-fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+/// `None` se não tem registo nenhum.
+fn ler_raiz_v6(raiz: &std::path::Path) -> Result<Option<String>, heraclitus_core::HeraclitusError> {
     let a = auditar_raiz(raiz)?;
     if a.registos() == 0 {
-        return Err(sem_registos(raiz));
+        return Ok(None);
     }
     let mut out = format!(
         "HRKL v6: conferência completa de {}\nregistros lidos: {}\n",
@@ -343,7 +424,7 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
         out += "segmentos selados: 0 — nenhuma raiz para conferir\n";
     } else {
         out += &format!(
-            "segmentos selados: {} ({} ficheiros), com {} registros; raízes recalculadas e iguais às do catálogo\n",
+            "segmentos selados: {} ({} arquivos), com {} registros; raízes recalculadas e iguais às do catálogo\n",
             a.segmentos_selados, a.geracoes, a.registos_selados
         );
     }
@@ -358,7 +439,7 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
     }
     out += "Isto prova coerência interna. Uma reescrita total da base só se detecta contra selos \
             guardados fora dela: use `verify-receipts --receipts <pasta>`.";
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// O catálogo de um log cujos registos acabaram de ser conferidos contra ele.
@@ -421,13 +502,29 @@ pub fn verify_target_with_level(
                     .into(),
             ));
         }
-        return verify(target);
+        let mut texto = verify(target)?;
+        // Os outros bancos do servidor, se isto for o directório de dados dele.
+        if let Ok(bancos) = std::fs::read_dir(target.join("bancos")) {
+            let mut bancos: Vec<_> = bancos.filter_map(|b| Some(b.ok()?.path())).collect();
+            bancos.sort();
+            for b in bancos.iter().filter(|b| b.join("log").is_dir()) {
+                let nome = b.file_name().unwrap_or_default().to_string_lossy();
+                // Um banco acabado de criar ainda não tem nada, e isso não é um defeito.
+                let lido = match raiz_do_log(b)? {
+                    RaizDoLog::V6(raiz) => ler_raiz_v6(&raiz)?,
+                    RaizDoLog::Legado(_) => Some(verify(b)?),
+                };
+                let lido = lido.unwrap_or_else(|| "sem registros".into());
+                texto += &format!("\n\nbanco '{nome}'\n{lido}");
+            }
+        }
+        return Ok(texto);
     }
     if target.is_file() {
         return verify_v6(target, logical);
     }
     Err(heraclitus_core::HeraclitusError::Config(format!(
-        "alvo de verify não existe ou não é ficheiro/directório: {}",
+        "alvo de verify não existe ou não é arquivo/directório: {}",
         target.display()
     )))
 }
@@ -1070,7 +1167,7 @@ pub fn anchor(
                 .map_err(|e| format!("trust store `{}`: {e}", dir.display()))?;
             if store.is_empty() {
                 return Err(format!(
-                    "trust store `{}` sem âncoras utilizáveis ({} ficheiro(s) vistos)",
+                    "trust store `{}` sem âncoras utilizáveis ({} arquivo(s) vistos)",
                     dir.display(),
                     relatorio.files_seen
                 ));
@@ -1089,7 +1186,7 @@ pub fn anchor(
                     .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
                 if crls.is_empty() {
                     return Err(format!(
-                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                         cd.display(),
                         rel.files_seen
                     ));
@@ -1184,7 +1281,7 @@ pub fn verify_receipts(
                 .map_err(|e| format!("trust store `{}` não carrega: {e}", d.display()))?;
             if store.is_empty() {
                 return Err(format!(
-                    "trust store `{}` não tem âncoras utilizáveis ({} ficheiro(s) vistos): sem âncoras não há cadeia contra que validar",
+                    "trust store `{}` não tem âncoras utilizáveis ({} arquivo(s) vistos): sem âncoras não há cadeia contra que validar",
                     d.display(),
                     relatorio.files_seen
                 ));
@@ -1196,7 +1293,7 @@ pub fn verify_receipts(
                     .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
                 if crls.is_empty() {
                     return Err(format!(
-                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                         cd.display(),
                         rel.files_seen
                     ));
@@ -1920,7 +2017,7 @@ pub fn trust_store_listar(dir: &std::path::Path) -> Result<String, String> {
         TrustStore::load_dir(dir).map_err(|e| format!("trust store `{}`: {e}", dir.display()))?;
 
     let mut out = format!(
-        "trust store: {}\n  {} ficheiro(s) vistos · {} âncora(s) carregada(s) · {} recusado(s)\n\n",
+        "trust store: {}\n  {} arquivo(s) vistos · {} âncora(s) carregada(s) · {} recusado(s)\n\n",
         dir.display(),
         relatorio.files_seen,
         relatorio.anchors_loaded,
@@ -1976,7 +2073,7 @@ pub fn verify_token(
         .map_err(|e| format!("trust store `{}`: {e}", trust_store_dir.display()))?;
     if store.is_empty() {
         return Err(format!(
-            "trust store `{}` sem âncoras utilizáveis ({} ficheiro(s) vistos): sem âncoras não \
+            "trust store `{}` sem âncoras utilizáveis ({} arquivo(s) vistos): sem âncoras não \
              há nada contra que validar",
             trust_store_dir.display(),
             relatorio.files_seen
@@ -1989,7 +2086,7 @@ pub fn verify_token(
             .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
         if crls.is_empty() {
             return Err(format!(
-                "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                 cd.display(),
                 rel.files_seen
             ));
@@ -2097,7 +2194,7 @@ mod testes_operador {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lixo.pem"), b"nao sou um certificado").unwrap();
         let out = trust_store_listar(dir.path()).unwrap();
-        assert!(out.contains("1 ficheiro(s) vistos"), "{out}");
+        assert!(out.contains("1 arquivo(s) vistos"), "{out}");
         assert!(out.contains("RECUSADOS"), "{out}");
         assert!(out.contains("lixo.pem"), "{out}");
         assert!(out.contains("NENHUMA ÂNCORA UTILIZÁVEL"), "{out}");

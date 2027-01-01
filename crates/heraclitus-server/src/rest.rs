@@ -11,6 +11,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use heraclitus_core::config::TODOS_OS_BANCOS;
 use heraclitus_core::AccessRole;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -82,7 +83,15 @@ pub fn router(
     cors_origins: Vec<String>,
     allow_erasure: bool,
 ) -> Router {
-    router_with_sentinel(engine, None, basic_auth, cors_origins, allow_erasure, None)
+    router_with_sentinel(
+        engine,
+        None,
+        basic_auth,
+        cors_origins,
+        allow_erasure,
+        None,
+        Default::default(),
+    )
 }
 
 /// Build the REST surface with an optional live Sentinel handle.  The legacy
@@ -96,6 +105,7 @@ pub fn router_with_sentinel(
     cors_origins: Vec<String>,
     allow_erasure: bool,
     autenticador: Option<Arc<Authenticator>>,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 ) -> Router {
     // Embutido sem bind conhecido: assume loopback (o default do servidor)
     // e exige Host loopback. Quem liga fora de loopback usa a variante
@@ -108,6 +118,7 @@ pub fn router_with_sentinel(
         allow_erasure,
         autenticador,
         true,
+        bancos,
     )
 }
 
@@ -123,6 +134,7 @@ pub fn router_com_bind(
     allow_erasure: bool,
     autenticador: Option<Arc<Authenticator>>,
     host_local: bool,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
 ) -> Router {
     let routes = Router::new()
         .route("/healthz", get(healthz))
@@ -152,7 +164,11 @@ pub fn router_com_bind(
         .route("/hvm/upsert", axum::routing::post(hvm_upsert))
         .route("/hvm/delete", axum::routing::post(hvm_delete))
         .route("/hvm/checkpoint", axum::routing::post(hvm_checkpoint));
-    let routes = routes.merge(v1::rotas(engine.clone()));
+    let mut servico = crate::grpc::Service::new(engine.clone()).com_bancos(bancos.clone());
+    if let Some(a) = &autenticador {
+        servico = servico.com_autenticador(a.clone());
+    }
+    let routes = routes.merge(v1::rotas(engine.clone(), servico));
     #[cfg(feature = "soc")]
     let routes = soc::rotas(routes);
     // SPEC-016 (feature `analytics`): data plane Flight — o log inteiro como um
@@ -171,6 +187,7 @@ pub fn router_com_bind(
     let routes = routes
         .with_state(engine.clone())
         .layer(Extension(sentinel))
+        .layer(Extension(bancos.clone()))
         .layer(Extension(ErasureAllowed(allow_erasure)));
 
     // A meta-auditoria fica DENTRO da autenticação (camada aplicada antes =
@@ -190,22 +207,6 @@ pub fn router_com_bind(
     // `OPTIONS` sem credenciais nenhumas, portanto se a auth o apanhasse
     // primeiro devolveria 401 e o pedido real nem chegava a ser feito.
     aplicar_cors(protegido, cors_origins)
-}
-
-fn host_sem_porta(addr: &str) -> &str {
-    let addr = addr.trim();
-    if let Some(resto) = addr.strip_prefix('[') {
-        return resto.split(']').next().unwrap_or(resto);
-    }
-    match addr.rsplit_once(':') {
-        Some((h, porta)) if !porta.is_empty() && porta.bytes().all(|b| b.is_ascii_digit()) => h,
-        _ => addr,
-    }
-}
-
-fn host_e_loopback(host: &str) -> bool {
-    let h = host_sem_porta(host).to_ascii_lowercase();
-    h == "localhost" || h == "::1" || h.starts_with("127.")
 }
 
 /// CSRF/DNS-rebinding (auditoria 2027-01-01 #4).
@@ -231,10 +232,12 @@ pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[St
                 .headers()
                 .get(header::HOST)
                 .and_then(|v| v.to_str().ok())
+                // Em HTTP/2 o endereço vem no próprio pedido.
+                .or_else(|| req.uri().authority().map(|a| a.as_str()))
                 .map(str::to_owned);
             if host_local {
                 let permitido = host.as_deref().is_some_and(|h| {
-                    host_e_loopback(h)
+                    heraclitus_core::rede::e_loopback(h)
                         || origens.iter().any(|o| {
                             o.split_once("://")
                                 .map(|(_, resto)| resto.split('/').next().unwrap_or(resto))
@@ -242,11 +245,11 @@ pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[St
                         })
                 });
                 if !permitido {
-                    return (
+                    return recusado(
                         StatusCode::FORBIDDEN,
-                        "Host nao-loopback recusado numa superficie loopback",
-                    )
-                        .into_response();
+                        "o servidor só atende a própria máquina: por trás de um proxy, acrescente o endereço dele a \
+                         rest_cors_origins",
+                    );
                 }
             }
             let mutacao = matches!(
@@ -267,11 +270,10 @@ pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[St
                         _ => false,
                     };
                     if !mesma && !origens.iter().any(|o| o == origin) {
-                        return (
+                        return recusado(
                             StatusCode::FORBIDDEN,
-                            "Origin cross-site recusada em mutacao (CSRF)",
-                        )
-                            .into_response();
+                            "pedido de outro site (Origin): acrescente-o a rest_cors_origins",
+                        );
                     }
                 }
                 if req
@@ -280,11 +282,10 @@ pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[St
                     .and_then(|v| v.to_str().ok())
                     == Some("cross-site")
                 {
-                    return (
+                    return recusado(
                         StatusCode::FORBIDDEN,
-                        "Sec-Fetch-Site cross-site recusado em mutacao (CSRF)",
-                    )
-                        .into_response();
+                        "pedido de outro site (Sec-Fetch-Site)",
+                    );
                 }
             }
             next.run(req).await
@@ -353,8 +354,14 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
     match segmentos.as_slice() {
         ["healthz"] => None,
         // O serviço por trás de `/v1` volta a exigir o papel que cada pedido pede.
+        ["v1", "events"] if !escrita => Some(AccessRole::Reader),
         ["v1", "events"] => Some(AccessRole::Writer),
+        ["v1", "admin"] => Some(AccessRole::Auditor),
+        ["v1", "files", _, "content"] => Some(AccessRole::Reader),
+        ["v1", "files", ..] => Some(AccessRole::Writer),
         ["v1", "query" | "prove" | "state"] => Some(AccessRole::Reader),
+        ["v1", "authors"] => Some(AccessRole::Writer),
+        ["v1", "authors", ..] => Some(AccessRole::Reader),
         // Leituras — o mesmo conjunto que o gRPC classifica como Auditor.
         ["metrics"] | ["stats"] | ["state"] | ["atributos"] | ["diff"] | ["sql"] => {
             Some(AccessRole::Auditor)
@@ -436,6 +443,38 @@ fn basic_partes(cabecalho: &str) -> Option<(String, String)> {
     Some((utilizador.to_owned(), segredo.to_owned()))
 }
 
+/// O segredo que um pedido traz, em `Bearer` ou em `Basic`.
+pub(crate) fn segredo(cabecalhos: &axum::http::HeaderMap) -> Option<String> {
+    let v = cabecalhos.get(header::AUTHORIZATION)?.to_str().ok()?;
+    match v.strip_prefix("Bearer ") {
+        Some(t) => Some(t.trim().to_owned()),
+        None => basic_partes(v).map(|(_, s)| s),
+    }
+}
+
+pub(crate) fn sem_credencial() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")],
+        Json(serde_json::json!({
+            "error": "unauthenticated",
+            "message": "falta uma credencial válida",
+        })),
+    )
+        .into_response()
+}
+
+/// Uma recusa antes de chegar à rota, com a forma dos erros de `/v1`.
+pub(crate) fn recusado(codigo: StatusCode, mensagem: &str) -> Response {
+    let nome = match codigo {
+        StatusCode::FORBIDDEN => "permission_denied",
+        StatusCode::NOT_FOUND => "not_found",
+        _ => "unavailable",
+    };
+    let corpo = serde_json::json!({ "error": nome, "message": mensagem });
+    (codigo, Json(corpo)).into_response()
+}
+
 /// Como o REST decide QUEM esta a chamar.
 ///
 /// Junta as duas fontes de credenciais que o servidor conhece, por ordem de
@@ -476,6 +515,7 @@ impl PoliticaRest {
                     roles: Arc::new(vec![AccessRole::Admin]),
                     credencial: None,
                     scopes: Default::default(),
+                    databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
                 });
             }
         }
@@ -512,6 +552,7 @@ impl PoliticaRest {
             roles: Arc::new(vec![AccessRole::Admin]),
             credencial: None,
             scopes: Default::default(),
+            databases: Arc::new(vec![TODOS_OS_BANCOS.into()]),
         })
     }
 }
@@ -636,7 +677,7 @@ fn aplicar_meta_auditoria(routes: Router, engine: Arc<Engine>) -> Router {
     }))
 }
 
-fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::Recusa {
+pub(crate) fn recusa_rest(req: &Request, principal: Option<&Principal>) -> crate::recusas::Recusa {
     crate::recusas::Recusa {
         superficie: "REST",
         operacao: texto_de_auditoria(req.method(), req.uri()),
@@ -761,15 +802,12 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                     roles: Arc::new(Vec::new()),
                     credencial: None,
                     scopes: Default::default(),
+                    databases: Default::default(),
                 }),
                 (Some(_), None) => {
                     let r = recusa_rest(&req, None);
                     crate::recusas::registar(&engine, r).await;
-                    return Response::builder()
-                        .status(StatusCode::UNAUTHORIZED)
-                        .header(header::WWW_AUTHENTICATE, "Basic realm=\"heraclitus\"")
-                        .body("unauthorized".into())
-                        .unwrap();
+                    return sem_credencial();
                 }
                 // Das rotas do REST só as `/v1` filtram por alcance.
                 (Some(_), Some(principal))
@@ -777,32 +815,19 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                 {
                     let r = recusa_rest(&req, Some(&principal));
                     crate::recusas::registar(&engine, r).await;
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({
-                            "error": format!(
-                                "a credencial '{}' tem alcance limitado e o REST não o aplica; \
-                                 use /v1 ou o gRPC",
-                                principal.name
-                            )
-                        })),
-                    )
-                        .into_response();
+                    let m = format!(
+                        "a credencial '{}' tem alcance limitado e o REST não o aplica; \
+                         use /v1 ou o gRPC",
+                        principal.name
+                    );
+                    return recusado(StatusCode::FORBIDDEN, &m);
                 }
                 (Some(papel), Some(principal)) => {
                     if !principal.allows(papel) {
                         let r = recusa_rest(&req, Some(&principal));
                         crate::recusas::registar(&engine, r).await;
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(serde_json::json!({
-                                "error": format!(
-                                    "principal '{}' nao possui papel {papel:?}",
-                                    principal.name
-                                )
-                            })),
-                        )
-                            .into_response();
+                        let m = format!("'{}' não tem o papel {papel:?}", principal.name);
+                        return recusado(StatusCode::FORBIDDEN, &m);
                     }
                     principal
                 }
@@ -911,7 +936,7 @@ fn aplicar_cors(routes: Router, origens: Vec<String>) -> Router {
                         .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
                         .header(
                             header::ACCESS_CONTROL_ALLOW_HEADERS,
-                            "authorization, content-type",
+                            "authorization, content-type, x-heraclitus-database",
                         )
                         // SEM `Allow-Credentials`, deliberadamente. O painel
                         // envia `Authorization` explicitamente, portanto não
@@ -1760,6 +1785,8 @@ async fn compliance_status(State(engine): State<Arc<Engine>>) -> Response {
 
 async fn metrics(
     State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
+    Extension(bancos): Extension<std::sync::Weak<crate::bancos::Bancos>>,
     #[cfg(feature = "soc")] Extension(sentinel): Extension<Option<Arc<SentinelRuntime>>>,
 ) -> Response {
     // `spawn_blocking`: o `prometheus_metrics` percorre o manifesto e conta
@@ -1768,7 +1795,13 @@ async fn metrics(
     // sempre, portanto é o pior de todos para deixar no reactor.
     let metricas = tokio::task::spawn_blocking({
         let engine = engine.clone();
-        move || engine.prometheus_metrics()
+        move || {
+            // Pelo principal vêem-se todos, cada linha com o seu banco.
+            match bancos.upgrade() {
+                Some(b) if Arc::ptr_eq(b.principal(), &engine) => Ok(b.medidas(&principal)),
+                _ => engine.prometheus_metrics(),
+            }
+        }
     })
     .await
     .unwrap_or_else(|erro| {
@@ -2557,6 +2590,7 @@ mod rbac_tests {
             token_blake3: blake3::hash(segredo.as_bytes()).to_hex().to_string(),
             roles: papeis,
             scopes: None,
+            databases: None,
         };
         vec![
             cred("leitor", "s-leitor", vec![AccessRole::Reader]),
@@ -2590,6 +2624,7 @@ mod rbac_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2834,12 +2869,14 @@ mod meta_auditoria_tests {
                     token_blake3: blake3::hash(b"s-auditora").to_hex().to_string(),
                     roles: vec![AccessRole::Auditor],
                     scopes: None,
+                    databases: None,
                 },
                 AccessCredential {
                     principal: "chefe".into(),
                     token_blake3: blake3::hash(b"s-chefe").to_hex().to_string(),
                     roles: vec![AccessRole::Admin],
                     scopes: None,
+                    databases: None,
                 },
             ],
             ..crate::modulos::configuracao_com_tudo()
@@ -2853,6 +2890,7 @@ mod meta_auditoria_tests {
             Vec::new(),
             false,
             Some(autenticador),
+            Default::default(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2997,16 +3035,19 @@ mod meta_auditoria_tests {
         )
         .await;
         assert_eq!(status, 403, "mutacao cross-site tem de ser recusada");
-        // DNS rebinding: Host do atacante, com credencial valida.
-        let status = pedir_cru(
-            addr,
-            format!(
-                "GET /stats HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
-                b64(b"auditora:s-auditora")
-            ),
-        )
-        .await;
-        assert_eq!(status, 403, "Host nao-loopback tem de ser recusado");
+        // DNS rebinding: Host do atacante, com credencial valida. Um nome que só
+        // começa por um endereço local também é dele.
+        for host in ["evil.example", "127.evil.example", "127.0.0.1.evil.example"] {
+            let status = pedir_cru(
+                addr,
+                format!(
+                    "GET /stats HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
+                    b64(b"auditora:s-auditora")
+                ),
+            )
+            .await;
+            assert_eq!(status, 403, "{host} tem de ser recusado");
+        }
         // Legitimo: Host loopback continua a funcionar.
         assert_eq!(get(addr, "/stats").await, 200);
     }

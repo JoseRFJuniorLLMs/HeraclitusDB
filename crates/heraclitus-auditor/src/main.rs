@@ -4,7 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use heraclitus_auditor::aviso::Destino;
 use heraclitus_auditor::{agora, comparar, Caderno, Volta};
 use heraclitus_client::Client;
-use heraclitus_proof::ChavePublica;
+use heraclitus_proof::{nota::ler_testemunhas, ChavePublica, Testemunhas};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ enum Cmd {
     Watch {
         #[command(flatten)]
         ligacao: Ligacao,
+        #[command(flatten)]
+        exigidas: Exigidas,
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
@@ -44,7 +46,7 @@ enum Cmd {
         /// Endereço que recebe os avisos, por POST em JSON.
         #[arg(long, env = "HERACLITUS_AUDITOR_WEBHOOK", hide_env_values = true)]
         webhook: Option<String>,
-        /// Ficheiro com o token Bearer do webhook.
+        /// Arquivo com o token Bearer do webhook.
         #[arg(long)]
         webhook_token_file: Option<PathBuf>,
     },
@@ -52,6 +54,8 @@ enum Cmd {
     Check {
         #[command(flatten)]
         ligacao: Ligacao,
+        #[command(flatten)]
+        exigidas: Exigidas,
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
@@ -71,15 +75,43 @@ enum Cmd {
 }
 
 #[derive(Args)]
+struct Exigidas {
+    /// Só aceita estados que estas testemunhas tenham assinado: um arquivo com uma
+    /// chave por linha, das que elas entregaram.
+    #[arg(long)]
+    witnesses: Option<PathBuf>,
+    /// Quantas delas bastam. Sem isto, todas.
+    #[arg(long, requires = "witnesses")]
+    need: Option<usize>,
+    /// Segundos que pode ter o último estado com testemunhas.
+    #[arg(long, default_value_t = 600)]
+    max_age: u64,
+}
+
+impl Exigidas {
+    fn aplicar(&self, caderno: &mut Caderno) -> Result<(), String> {
+        let Some(f) = &self.witnesses else {
+            return Ok(());
+        };
+        let no_ficheiro = |e| format!("{}: {e}", f.display());
+        let lista = ler_testemunhas(&ler(f)?).map_err(no_ficheiro)?;
+        let chaves = lista.into_iter().map(|(_, k)| k).collect();
+        let quem = Testemunhas::novas(chaves, self.need).map_err(no_ficheiro)?;
+        caderno.exigir(quem, self.max_age);
+        Ok(())
+    }
+}
+
+#[derive(Args)]
 struct Ligacao {
     /// O servidor, como http://127.0.0.1:7474 ou https://base.exemplo:7474.
     #[arg(long)]
     server: String,
-    /// A chave pública da base, ou @ficheiro com ela. Peça-a ao dono da base por
+    /// A chave pública da base, ou @arquivo com ela. Peça-a ao dono da base por
     /// outro canal, e não ao servidor.
     #[arg(long)]
     key: String,
-    /// Ficheiro com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
+    /// Arquivo com o token de acesso. Também pode vir em HERACLITUS_TOKEN.
     #[arg(long)]
     token_file: Option<PathBuf>,
     /// Autoridade que assinou o certificado do servidor, em PEM.
@@ -88,6 +120,9 @@ struct Ligacao {
     /// O nome no certificado, se não for o do endereço.
     #[arg(long)]
     tls_name: Option<String>,
+    /// O banco, se não for o da credencial.
+    #[arg(long)]
+    database: Option<String>,
 }
 
 fn ler(p: &PathBuf) -> Result<String, String> {
@@ -109,13 +144,17 @@ impl Ligacao {
             None => std::env::var("HERACLITUS_TOKEN").ok(),
         };
         let ca = self.ca.as_ref().map(ler).transpose()?;
-        Client::open(
+        let c = Client::open(
             &self.server,
             ca.map(String::into_bytes),
             self.tls_name.as_deref(),
             token.as_deref(),
         )
-        .await
+        .await?;
+        match &self.database {
+            Some(b) => c.with_database(b).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
     }
 }
 
@@ -175,11 +214,13 @@ async fn correr(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Check {
             ligacao,
+            exigidas,
             state,
             max_state_age,
         } => {
             let mut caderno =
                 Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
+            exigidas.aplicar(&mut caderno)?;
             let v = match ligacao.ligar().await {
                 Ok(mut c) => caderno.volta(&mut c).await,
                 Err(e) => Volta::SemResposta(e),
@@ -188,6 +229,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
         }
         Cmd::Watch {
             ligacao,
+            exigidas,
             state,
             interval,
             silence,
@@ -199,7 +241,9 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             let destino = webhook
                 .map(|u| Destino::ler(u.trim(), token.map(|t| t.trim().to_string())))
                 .transpose()?;
-            let caderno = Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
+            let mut caderno =
+                Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
+            exigidas.aplicar(&mut caderno)?;
             let ronda = vigiar(
                 ligacao,
                 caderno,

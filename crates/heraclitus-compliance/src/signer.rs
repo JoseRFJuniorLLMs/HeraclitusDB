@@ -9,10 +9,8 @@
 //! * [`SoftKeySigner`] — software P-256 key. **Dev only.** A software key file
 //!   (A1 `.pfx`) sitting on the database host is exactly what an órgão security
 //!   review tends to reject.
-//! * [`Pkcs11Signer`] — the production path: the private key lives in an HSM /
-//!   token and is used over PKCS#11. Stubbed here so the integration point is
-//!   explicit; wiring a concrete PKCS#11 provider is deliberately deferred to
-//!   the órgão's homologated module.
+//! * `Pkcs11Signer` — the production path: the private key lives in an HSM /
+//!   token and is used over PKCS#11. Needs the `hsm` feature.
 
 use crate::CompError;
 use p256::ecdsa::signature::Signer as _;
@@ -207,27 +205,41 @@ impl InstitutionalSigner for HybridSigner {
     }
 }
 
-/// Production signer whose key lives in an HSM / PKCS#11 token. Intentionally
-/// not implemented in the open crate: the concrete provider is supplied by the
-/// órgão's homologated build.
+/// A chave da instituição num HSM: ECDSA P-256, por PKCS#11. É a que se usa em
+/// produção.
+#[cfg(feature = "hsm")]
 pub struct Pkcs11Signer {
-    pub module_path: String,
-    pub token_label: String,
-    pub key_label: String,
-    pub subject: String,
+    chave: heraclitus_hsm::P256,
+    subject: String,
 }
 
+#[cfg(feature = "hsm")]
+impl Pkcs11Signer {
+    /// `rotulo` é a etiqueta da chave no equipamento.
+    pub fn abrir(
+        hsm: &heraclitus_hsm::Hsm,
+        rotulo: &str,
+        subject: impl Into<String>,
+    ) -> Result<Self, CompError> {
+        Ok(Self {
+            chave: hsm.p256(rotulo)?,
+            subject: subject.into(),
+        })
+    }
+}
+
+#[cfg(feature = "hsm")]
 impl InstitutionalSigner for Pkcs11Signer {
     fn subject(&self) -> &str {
         &self.subject
     }
 
-    fn sign_snapshot(&self, _data: &[u8]) -> Result<InstitutionalSignature, CompError> {
-        Err(CompError::Unsupported(format!(
-            "assinatura via HSM/PKCS#11 (módulo '{}', token '{}', chave '{}') exige o \
-             provider homologado do órgão — não embutido no core aberto",
-            self.module_path, self.token_label, self.key_label
-        )))
+    fn sign_snapshot(&self, data: &[u8]) -> Result<InstitutionalSignature, CompError> {
+        Ok(InstitutionalSignature {
+            subject: self.subject.clone(),
+            signature: self.chave.assinar(data)?.to_vec(),
+            public_key_sec1: self.chave.publica().to_vec(),
+        })
     }
 }
 
@@ -296,19 +308,5 @@ mod tests {
         let mut bad2 = sig.signature.clone();
         bad2[2] ^= 0xFF;
         assert!(!HybridSigner::verify(&sig.public_key_sec1, data, &bad2));
-    }
-
-    #[test]
-    fn pkcs11_signer_is_explicitly_unsupported() {
-        let s = Pkcs11Signer {
-            module_path: "/usr/lib/libcs.so".into(),
-            token_label: "AGU-HSM".into(),
-            key_label: "agu-sign".into(),
-            subject: "AGU".into(),
-        };
-        assert!(matches!(
-            s.sign_snapshot(b"x"),
-            Err(CompError::Unsupported(_))
-        ));
     }
 }

@@ -10,15 +10,25 @@ use crate::grpc::{Service as Grpc, MAX_REQUEST_BYTES};
 use axum::extract::rejection::JsonRejection;
 use heraclitus_proto::json::{ler, Corpo};
 use heraclitus_proto::v1::{self as pb, heraclitus_server::Heraclitus};
+use std::time::Duration;
+use tokio_stream::StreamExt;
 use tonic::Code;
 
-pub(super) fn rotas(engine: Arc<Engine>) -> Router<Arc<Engine>> {
+#[path = "ficheiros.rs"]
+mod ficheiros;
+
+pub(super) fn rotas(engine: Arc<Engine>, servico: Grpc) -> Router<Arc<Engine>> {
     use axum::routing::post;
     Router::new()
-        .route("/v1/events", post(eventos))
+        .route("/v1/events", post(eventos).get(seguir))
+        .route("/v1/admin", post(administrar))
         .route("/v1/query", post(consultar))
         .route("/v1/prove", post(provar))
         .route("/v1/state", get(estado))
+        .route("/v1/authors", post(declarar))
+        .route("/v1/authors/*name", get(autor))
+        .merge(ficheiros::rotas())
+        .layer(Extension(Arc::new(servico)))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         // Uma recusa por alcance só se sabe depois de o serviço responder.
         .layer(middleware::from_fn(move |req: Request, next: Next| {
@@ -42,8 +52,8 @@ fn pedido<T>(principal: Principal, corpo: T) -> tonic::Request<T> {
     r
 }
 
-fn erro(s: tonic::Status) -> Response {
-    let (http, nome) = match s.code() {
+fn nome_do_erro(s: &tonic::Status) -> (StatusCode, &'static str) {
+    match s.code() {
         Code::InvalidArgument | Code::OutOfRange => (StatusCode::BAD_REQUEST, "invalid_argument"),
         Code::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
         Code::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied"),
@@ -53,7 +63,11 @@ fn erro(s: tonic::Status) -> Response {
         Code::ResourceExhausted => (StatusCode::TOO_MANY_REQUESTS, "resource_exhausted"),
         Code::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
-    };
+    }
+}
+
+fn erro(s: tonic::Status) -> Response {
+    let (http, nome) = nome_do_erro(&s);
     let corpo = serde_json::json!({"error": nome, "message": s.message()});
     (http, Json(corpo)).into_response()
 }
@@ -84,7 +98,7 @@ fn gravado(r: &pb::AppendResponse) -> serde_json::Value {
 /// 201 quando gravou, 200 quando a chave de idempotência já tinha gravado. Ambos
 /// só depois de o registo estar no disco, segundo a política de fsync.
 async fn eventos(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     cabecalhos: axum::http::HeaderMap,
     corpo: Result<Json<serde_json::Value>, JsonRejection>,
@@ -93,7 +107,6 @@ async fn eventos(
         Ok(c) => c,
         Err(e) => return mau(e),
     };
-    let servico = Grpc::new(engine);
     let (novo, corpo) = match corpo {
         Corpo::Um(mut r) => {
             if let Some(k) = cabecalhos.get("idempotency-key") {
@@ -133,13 +146,97 @@ async fn eventos(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Desde {
+    #[serde(default)]
+    from_lsn: u64,
+    #[serde(default)]
+    durable: bool,
+}
+
+/// `GET /v1/events?from_lsn=N`: o log a partir dali e, quando acaba, o que for
+/// entrando. Uma linha de JSON por registo, com o conteúdo em texto (`hex:...` se não
+/// for UTF-8); uma linha em branco de vez em quando diz
+/// que a ligação continua viva. Se alguma coisa falha, a última linha traz `error`.
+/// Com `durable=true`, cada registo só sai depois de estar no disco.
+async fn seguir(
+    Extension(servico): Extension<Arc<Grpc>>,
+    Extension(principal): Extension<Principal>,
+    desde: Result<axum::extract::Query<Desde>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Desde { from_lsn, durable } = match desde {
+        Ok(axum::extract::Query(d)) => d,
+        Err(e) => return mau(e.body_text()),
+    };
+    let pedido = pedido(principal, pb::SubscribeRequest { from_lsn, durable });
+    let registos = match servico.subscribe(pedido).await {
+        Ok(r) => r.into_inner(),
+        Err(s) => return erro(s),
+    };
+    let calado = tokio::time::interval(Duration::from_secs(15));
+    let linhas = registos.timeout_repeating(calado).map(|r| {
+        Ok::<_, std::convert::Infallible>(match r {
+            Err(_) => "\n".into(),
+            Ok(Ok(m)) => m.episode_json + "\n",
+            Ok(Err(s)) => {
+                let (_, nome) = nome_do_erro(&s);
+                let fim = serde_json::json!({"error": nome, "message": s.message()});
+                format!("{fim}\n")
+            }
+        })
+    });
+    (
+        [(header::CONTENT_TYPE, "application/x-ndjson")],
+        axum::body::Body::from_stream(linhas),
+    )
+        .into_response()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ordem {
+    op: String,
+    /// Texto, ou o documento JSON que a operação espera.
+    #[serde(default)]
+    arg: serde_json::Value,
+}
+
+/// `POST /v1/admin` com `{"op": "...", "arg": ...}`: as mesmas operações do gRPC.
+async fn administrar(
+    Extension(servico): Extension<Arc<Grpc>>,
+    Extension(principal): Extension<Principal>,
+    corpo: Result<Json<Ordem>, JsonRejection>,
+) -> Response {
+    let Json(Ordem { op, arg }) = match corpo {
+        Ok(c) => c,
+        Err(e) => return mau(e.body_text()),
+    };
+    let arg = match arg {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(s) => s,
+        outro => outro.to_string(),
+    };
+    match servico
+        .admin(pedido(principal, pb::AdminRequest { op, arg }))
+        .await
+    {
+        Ok(r) => {
+            let r = r.into_inner();
+            let corpo = serde_json::json!({"ok": r.ok, "message": embutir(&r.message)});
+            Json(corpo).into_response()
+        }
+        Err(s) => erro(s),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Consulta {
     gql: String,
 }
 
 /// `POST /v1/query` com `{"gql": "..."}`.
 async fn consultar(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     corpo: Result<Json<Consulta>, JsonRejection>,
 ) -> Response {
@@ -147,7 +244,7 @@ async fn consultar(
         Ok(c) => c,
         Err(e) => return mau(e.body_text()),
     };
-    match Grpc::new(engine)
+    match servico
         .query(pedido(principal, pb::QueryRequest { gql }))
         .await
     {
@@ -160,20 +257,23 @@ async fn consultar(
 #[serde(deny_unknown_fields)]
 struct Prova {
     lsns: Vec<u64>,
+    #[serde(default)]
+    witnessed: bool,
 }
 
-/// `POST /v1/prove` com `{"lsns": [1, 2]}`: o pacote de evidência.
+/// `POST /v1/prove` com `{"lsns": [1, 2]}`: o pacote de evidência. Com
+/// `"witnessed": true`, contra o último estado que as testemunhas assinaram.
 async fn provar(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
     corpo: Result<Json<Prova>, JsonRejection>,
 ) -> Response {
-    let Json(Prova { lsns }) = match corpo {
+    let Json(Prova { lsns, witnessed }) = match corpo {
         Ok(c) => c,
         Err(e) => return mau(e.body_text()),
     };
-    match Grpc::new(engine)
-        .prove(pedido(principal, pb::ProveRequest { lsns }))
+    match servico
+        .prove(pedido(principal, pb::ProveRequest { lsns, witnessed }))
         .await
     {
         Ok(r) => json_cru(r.into_inner().json),
@@ -185,17 +285,65 @@ async fn provar(
 struct Conhecido {
     #[serde(default)]
     known_size: u64,
+    #[serde(default)]
+    witnessed: bool,
 }
 
 /// `GET /v1/state?known_size=N`: o estado assinado, e a prova de que continua o
-/// que tinha N registos.
+/// que tinha N registos. Com `witnessed=true`, o último com testemunhas.
 async fn estado(
-    State(engine): State<Arc<Engine>>,
+    Extension(servico): Extension<Arc<Grpc>>,
     Extension(principal): Extension<Principal>,
-    axum::extract::Query(Conhecido { known_size }): axum::extract::Query<Conhecido>,
+    axum::extract::Query(Conhecido {
+        known_size,
+        witnessed,
+    }): axum::extract::Query<Conhecido>,
 ) -> Response {
-    match Grpc::new(engine)
-        .signed_state(pedido(principal, pb::SignedStateRequest { known_size }))
+    let pergunta = pb::SignedStateRequest {
+        known_size,
+        witnessed,
+    };
+    match servico.signed_state(pedido(principal, pergunta)).await {
+        Ok(r) => json_cru(r.into_inner().json),
+        Err(s) => erro(s),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Declaracao {
+    statement: String,
+}
+
+/// `POST /v1/authors` com `{"statement": "..."}`: uma mudança assinada na chave de
+/// um autor.
+async fn declarar(
+    Extension(servico): Extension<Arc<Grpc>>,
+    Extension(principal): Extension<Principal>,
+    corpo: Result<Json<Declaracao>, JsonRejection>,
+) -> Response {
+    let Json(Declaracao { statement: note }) = match corpo {
+        Ok(c) => c,
+        Err(e) => return mau(e.body_text()),
+    };
+    match servico
+        .submit_author_key(pedido(principal, pb::AuthorKeyStatement { note }))
+        .await
+    {
+        Ok(r) if r.get_ref().deduplicated => Json(gravado(r.get_ref())).into_response(),
+        Ok(r) => (StatusCode::CREATED, Json(gravado(r.get_ref()))).into_response(),
+        Err(s) => erro(s),
+    }
+}
+
+/// `GET /v1/authors/{nome}`: as chaves que esse autor já teve, e de quando a quando.
+async fn autor(
+    Extension(servico): Extension<Arc<Grpc>>,
+    Extension(principal): Extension<Principal>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    match servico
+        .author_keys(pedido(principal, pb::AuthorKeysRequest { name }))
         .await
     {
         Ok(r) => json_cru(r.into_inner().json),

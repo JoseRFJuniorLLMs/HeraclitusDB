@@ -22,6 +22,7 @@ import hmac
 import json
 import os
 import re
+import uuid
 
 import grpc
 
@@ -146,6 +147,15 @@ def _ponto(valor):
     return f"LSN {valor}" if isinstance(valor, int) else f"TIMESTAMP {_tempo(valor)}"
 
 
+def _encher(f, n=4 << 20):
+    """Uma parte inteira, mesmo que o ficheiro a dê aos poucos."""
+    partes, falta = [], n
+    while falta and (b := f.read(falta)):
+        partes.append(b)
+        falta -= len(b)
+    return b"".join(partes)
+
+
 def _resultado(r):
     d = {"lsn": r.lsn, "deduplicated": r.deduplicated, "event_id": r.event_id}
     if r.receipt:
@@ -168,6 +178,7 @@ class Client:
         max_message_mb=256,
         token=None,
         timeout=30.0,
+        database=None,
     ):
         # Quem entrega um certificado quer TLS. Com `tls=False` por omissão ele
         # era ignorado e o token seguia em claro, sem aviso.
@@ -196,6 +207,9 @@ class Client:
                 if not token:
                     raise ValueError("HERACLITUS_TOKEN_FILE está vazio")
         self._md = [("authorization", f"Bearer {token}")] if token else []
+        # Sem ele, o banco é o único em que a credencial entra, ou o principal.
+        if database:
+            self._md.append(("heraclitus-database", database))
         # Queries amplas (ex.: MATCH (n) RETURN n) podem devolver dezenas de MB;
         # o default gRPC (4 MB) estoura. Subimos o limite de envio/receção.
         options = [
@@ -406,6 +420,117 @@ class Client:
             raise _erro("SignedState", e) from e
 
     # ── admin / integridade ──────────────────────────────────────────────
+    # ── ficheiros ────────────────────────────────────────────────────────
+    def put_file(
+        self,
+        origem,
+        *,
+        agent_id,
+        name="",
+        media_type="",
+        upload_id=None,
+        kind="",
+        **registo,
+    ):
+        """Envia um ficheiro de qualquer tamanho, em partes, e grava o registo dele.
+
+        `origem` é um caminho ou um ficheiro aberto em binário. Com o mesmo
+        `upload_id`, um envio interrompido continua onde ia. O resto é como em
+        `append` (`attrs`, `parents`, `valid_from`, `expect`, `receipt`...).
+        """
+        if isinstance(origem, (str, os.PathLike)):
+            nome = name or os.path.basename(origem)
+            with open(origem, "rb") as f:
+                return self.put_file(
+                    f,
+                    agent_id=agent_id,
+                    name=nome,
+                    media_type=media_type,
+                    upload_id=upload_id,
+                    kind=kind,
+                    **registo,
+                )
+        upload_id = upload_id or uuid.uuid4().hex
+        resumo, partes, tamanho = hashlib.sha256(), 0, 0
+        try:
+            r = self._stub.ListParts(
+                pb.ListPartsRequest(upload_id=upload_id), metadata=self._md, timeout=self.timeout
+            )
+            gravadas = set(r.numbers)
+            while dados := _encher(origem):
+                partes += 1
+                tamanho += len(dados)
+                resumo.update(dados)
+                if partes in gravadas:
+                    continue
+                self._stub.PutPart(
+                    pb.PutPartRequest(
+                        upload_id=upload_id, agent_id=agent_id, number=partes, data=dados
+                    ),
+                    metadata=self._md,
+                    timeout=self.timeout,
+                )
+            # Concluir relê o ficheiro inteiro no servidor.
+            prazo = None if self.timeout is None else self.timeout + 60 * (tamanho >> 30)
+            r = self._stub.CompleteFile(
+                pb.CompleteFileRequest(
+                    upload_id=upload_id,
+                    record=_pedido(kind, b"", agent_id=agent_id, **registo),
+                    parts=partes,
+                    size=tamanho,
+                    sha256=resumo.hexdigest(),
+                    name=name,
+                    media_type=media_type,
+                ),
+                metadata=self._md,
+                timeout=prazo,
+            )
+        except grpc.RpcError as e:
+            raise _erro("PutFile", e) from e
+        return _resultado(r)
+
+    def read_file(self, lsn, *, offset=0, length=0):
+        """Os dados do ficheiro (`name`, `media_type`, `size`, `sha256`) e um iterador
+        com os bytes, do registo `lsn`. `length=0` é até ao fim."""
+        chamada = self._stub.ReadFile(
+            pb.ReadFileRequest(lsn=int(lsn), offset=int(offset), length=int(length)),
+            metadata=self._md,
+        )
+
+        def bytes_():
+            try:
+                for c in chamada:
+                    yield c.data
+            except grpc.RpcError as e:
+                raise _erro("ReadFile", e) from e
+
+        try:
+            i = next(chamada).info
+        except grpc.RpcError as e:
+            raise _erro("ReadFile", e) from e
+        info = {"name": i.name, "media_type": i.media_type, "size": i.size, "sha256": i.sha256}
+        return info, bytes_()
+
+    def download_file(self, lsn, caminho):
+        """Baixa o ficheiro. Só fica em `caminho` se o SHA-256 bater com o do registo."""
+        info, dados = self.read_file(lsn)
+        provisorio = f"{os.fspath(caminho)}.{uuid.uuid4().hex}.parte"
+        try:
+            resumo = hashlib.sha256()
+            with open(provisorio, "xb") as f:
+                for b in dados:
+                    resumo.update(b)
+                    f.write(b)
+                f.flush()
+                os.fsync(f.fileno())
+            if resumo.hexdigest() != info["sha256"]:
+                raise HeraclitusError("o ficheiro não chegou inteiro", code="DATA_LOSS")
+            os.replace(provisorio, caminho)
+        finally:
+            if os.path.exists(provisorio):
+                os.remove(provisorio)
+        return info
+
     def admin(self, op, arg=""):
         try:
             resp = self._stub.Admin(

@@ -9,6 +9,7 @@ description = "Carontes: entrada de eventos no HeraclitusDB por HTTP e a partir 
 
 [dependencies]
 heraclitus-client = { workspace = true }
+heraclitus-pg = { workspace = true }
 heraclitus-proto = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true, features = ["env"] }
@@ -20,12 +21,6 @@ tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
 ring = { version = "0.17", default-features = false, features = ["alloc"] }
 ulid = { workspace = true }
-# O protocolo do PostgreSQL e o TLS dele. Só este programa os leva: o servidor
-# continua sem saber que o PostgreSQL existe.
-tokio-postgres = "0.7"
-tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["process"] }

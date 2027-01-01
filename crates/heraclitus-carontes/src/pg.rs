@@ -11,13 +11,13 @@
 //! versões de cada linha entram na base como aconteceram.
 
 use crate::envio::{Falha, Grupo, Origem, MAX_BYTES, MAX_LOTE};
+use heraclitus_pg::tokio_postgres::{self, Client};
+use heraclitus_pg::{porque, Endereco};
 use heraclitus_proto::json::Evento;
 use serde::Serialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
 use std::time::Duration;
-use tokio_postgres::{Client, Config};
 
 /// Impede dois processos de lerem a mesma tabela de saída.
 const TRANCA: i64 = 0x4845_5241_434c_4954; // "HERACLIT"
@@ -243,8 +243,7 @@ struct Grande {
 }
 
 pub struct Saida {
-    config: Config,
-    ca: Option<Vec<u8>>,
+    endereco: Endereco,
     mapa: Mapa,
     intervalo: Duration,
     ligada: Option<Client>,
@@ -257,86 +256,21 @@ pub struct Saida {
 }
 
 impl Saida {
-    pub fn nova(
-        dsn: &str,
-        ca: Option<Vec<u8>>,
-        mapa: Mapa,
-        intervalo: Duration,
-    ) -> Result<Self, String> {
-        let mut config: Config = dsn.parse().map_err(|_| {
-            // A mensagem do analisador podia repetir a palavra-passe.
-            "a ligação ao PostgreSQL não é válida: use postgresql://utilizador@servidor/base"
-                .to_string()
-        })?;
-        // O default do tokio-postgres é SslMode::Prefer: um servidor que
-        // recuse TLS (ou um atacante no caminho a fazê-lo parecer) deitava
-        // a ligação para texto claro sem aviso, com a palavra-passe e a
-        // outbox. Fora de loopback, Prefer passa a Require; só um
-        // sslmode=disable explícito na DSN, escolha do operador, desliga o
-        // TLS. Em loopback/socket Unix não há caminho para atacar e um
-        // PostgreSQL local sem TLS continua a funcionar.
-        let so_local = config.get_hosts().iter().all(|h| match h {
-            tokio_postgres::config::Host::Tcp(nome) => {
-                nome == "localhost"
-                    || nome
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            }
-            #[cfg(unix)]
-            tokio_postgres::config::Host::Unix(_) => true,
-        }) && config.get_hostaddrs().iter().all(|ip| ip.is_loopback());
-        if !so_local && config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer {
-            config.ssl_mode(tokio_postgres::config::SslMode::Require);
-        }
-        config
-            .application_name("heraclitus-carontes")
-            .connect_timeout(Duration::from_secs(10))
-            .keepalives_idle(Duration::from_secs(30));
-        Ok(Self {
-            config,
-            ca,
+    pub fn nova(endereco: Endereco, mapa: Mapa, intervalo: Duration) -> Self {
+        Self {
+            endereco,
             mapa,
             intervalo,
             ligada: None,
             plano: VecDeque::new(),
             grande: None,
             fora: 0,
-        })
+        }
     }
 
     async fn ligar(&self) -> Result<Client, Falha> {
         let passa = |e: tokio_postgres::Error| Falha::Passageira(porque(&e));
-        let mut raizes = rustls::RootCertStore::empty();
-        match &self.ca {
-            Some(pem) => {
-                use rustls::pki_types::{pem::PemObject, CertificateDer};
-                for c in CertificateDer::pem_slice_iter(pem) {
-                    let c = c.map_err(|e| Falha::Fatal(format!("--pg-ca: {e:?}")))?;
-                    raizes
-                        .add(c)
-                        .map_err(|e| Falha::Fatal(format!("--pg-ca: {e}")))?;
-                }
-            }
-            None => {
-                raizes.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            }
-        }
-        let provedor = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provedor)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| Falha::Fatal(e.to_string()))?
-            .with_root_certificates(raizes)
-            .with_no_client_auth();
-        let (c, ligacao) = self
-            .config
-            .connect(tokio_postgres_rustls::MakeRustlsConnect::new(tls))
-            .await
-            .map_err(passa)?;
-        tokio::spawn(async move {
-            if let Err(e) = ligacao.await {
-                tracing::warn!(motivo = %porque(&e), "a ligação ao PostgreSQL caiu");
-            }
-        });
+        let c = self.endereco.ligar().await.map_err(passa)?;
         let tranca = c
             .query_one("select pg_try_advisory_lock($1)", &[&TRANCA])
             .await
@@ -382,8 +316,19 @@ impl Saida {
         sql: &str,
         com: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<tokio_postgres::Row>, Falha> {
-        let r = self.cliente().await?.query(sql, com).await;
-        r.map_err(|e| Falha::Passageira(porque(&e)))
+        let r = match self.cliente().await {
+            Ok(c) => c
+                .query(sql, com)
+                .await
+                .map_err(|e| Falha::Passageira(porque(&e))),
+            Err(e) => Err(e),
+        };
+        if r.is_err() {
+            // O que esta leitura já tinha tirado do plano voltava só no plano
+            // seguinte, e as transações de trás passavam-lhe à frente.
+            self.plano.clear();
+        }
+        r
     }
 
     /// Escolhe as próximas transações. Vazio se não há nada por levar.
@@ -499,16 +444,6 @@ fn peso_de(g: &Grupo<Vec<i64>>) -> usize {
 
 fn cru(s: Option<String>) -> Option<Box<RawValue>> {
     s.and_then(|s| RawValue::from_string(s).ok())
-}
-
-fn porque(e: &tokio_postgres::Error) -> String {
-    match e.as_db_error() {
-        Some(d) => format!("{}: {}", d.code().code(), d.message()),
-        None => {
-            let causa = std::error::Error::source(e).map(|c| format!(": {c}"));
-            format!("{e}{}", causa.unwrap_or_default())
-        }
-    }
 }
 
 impl Origem for Saida {
@@ -698,48 +633,5 @@ mod tests {
         assert!(s.contains("heraclitus.capture('id', 'ano')"));
         assert!(sql(&["a.b".into()]).is_err());
         assert!(sql(&["a.b:".into()]).is_err());
-    }
-
-    #[test]
-    fn tls_do_postgres_e_exigido_e_nao_preferido() {
-        // Auditoria 2027-01-01: o default do tokio-postgres é
-        // SslMode::Prefer — um servidor (ou um atacante no caminho) que
-        // recuse TLS fazia a ligação cair para texto claro sem aviso, com a
-        // palavra-passe e os dados da outbox. Prefer passa a Require; só um
-        // sslmode=disable explícito na DSN desliga o TLS.
-        let mapa = Mapa {
-            agent: "pg".into(),
-            agent_column: None,
-            attr: vec![],
-            valid_from_column: None,
-            valid_to_column: None,
-            pseudonimos: None,
-        };
-        let modo = |dsn: &str| {
-            Saida::nova(dsn, None, mapa.clone(), Duration::from_secs(1))
-                .unwrap()
-                .config
-                .get_ssl_mode()
-        };
-        use tokio_postgres::config::SslMode;
-        assert_eq!(
-            modo("postgresql://u@servidor/base"),
-            SslMode::Require,
-            "sem sslmode na DSN o TLS tem de ser exigido"
-        );
-        assert_eq!(
-            modo("postgresql://u@servidor/base?sslmode=prefer"),
-            SslMode::Require
-        );
-        assert_eq!(
-            modo("postgresql://u@servidor/base?sslmode=disable"),
-            SslMode::Disable,
-            "disable explícito é escolha do operador"
-        );
-        assert_eq!(
-            modo("postgresql://u@127.0.0.1/base"),
-            SslMode::Prefer,
-            "loopback sem TLS continua a funcionar: não há caminho para atacar"
-        );
     }
 }

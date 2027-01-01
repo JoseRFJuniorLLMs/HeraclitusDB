@@ -62,6 +62,13 @@ db.history("of-12", valid_at="2026-03-10")  # a que valia naquele dia
 db.history("of-12", as_of="2026-03-10")  # o que se sabia naquele dia
 open("prova.json", "w").write(db.prove([r["lsn"]]))  # confere com o heraclitus-verify
 
+# arquivo grande, em partes; com o mesmo upload_id, um envio interrompido continua
+f = db.put_file("laudo.pdf", agent_id="protocolo", media_type="application/pdf")
+db.download_file(f["lsn"], "copia.pdf")  # confere o SHA-256
+
+# o banco de um órgão no mesmo servidor
+saude = heraclitusdb.connect("127.0.0.1:7474", token="...", database="saude")
+
 # integridade criptográfica (Árvore de Merkle)
 db.verify()  # {'ok': True, 'message': '{"merkle_ok":0,...}'}
 
@@ -74,7 +81,7 @@ for ev in db.subscribe(from_lsn=db.head()):
 
 | Método | O quê |
 |---|---|
-| `connect(addr, *, tls, root_certificates, private_key, certificate_chain, token)` | abre conexão (gRPC) |
+| `connect(addr, *, tls, root_certificates, private_key, certificate_chain, token, database)` | abre conexão (gRPC) |
 | `append(kind, content, *, attrs, parents, agent_id, session_id, idempotency_key, valid_from, valid_to, expect, receipt)` | grava um registro → LSN, ou um dicionário com o comprovante |
 | `append_many(events, *, atomic=False, receipt=False)` | grava vários; com `atomic`, todos ou nenhum |
 | `history(doc_id, *, attr, valid_at, as_of, proof)` | todas as versões de um documento |
@@ -86,6 +93,8 @@ for ev in db.subscribe(from_lsn=db.head()):
 | `recall(text, k=10)` | recall semântico |
 | `subscribe(from_lsn=0)` | gerador de eventos (stream) |
 | `pseudonym(segredo, valor)` | pseudónimo para pôr em `agent_id`, que fica legível no disco, no lugar de um CPF |
+| `put_file(origem, *, agent_id, name, media_type, upload_id, ...)` | envia um arquivo em partes |
+| `read_file(lsn, *, offset=0, length=0)` / `download_file(lsn, caminho)` | lê um arquivo, ou baixa-o conferido |
 | `head()` | LSN da cabeça do log |
 | `verify()` / `stats()` | Admin (Merkle / estatísticas) |
 

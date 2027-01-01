@@ -15,9 +15,11 @@ path = "src/lib.rs"
 
 [dependencies]
 heraclitus-agent = { workspace = true, optional = true }
+heraclitus-client = { workspace = true }
 heraclitus-core = { workspace = true }
 heraclitus-compliance = { workspace = true }
 heraclitus-crypto = { workspace = true }
+heraclitus-hsm = { workspace = true, optional = true }
 heraclitus-proof = { workspace = true }
 heraclitus-log = { workspace = true }
 heraclitus-manifold = { workspace = true, optional = true }
@@ -26,7 +28,7 @@ heraclitus-index-vector = { workspace = true, optional = true }
 # `object_store`, Parquet, Iceberg e Delta vivem. O CLI so o conduz.
 heraclitus-tier = { workspace = true, optional = true }
 tokio = { workspace = true }
-clap = { workspace = true }
+clap = { workspace = true, features = ["env"] }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
@@ -40,13 +42,16 @@ toml = { workspace = true }
 [features]
 # O mesmo par de edições do servidor: sem features, só o que o núcleo usa.
 default = []
-full = ["agent", "lakehouse", "bench"]
+full = ["agent", "lakehouse", "bench", "hsm"]
 # `heraclitus agent ...`
 agent = ["dep:heraclitus-agent"]
 # `heraclitus export-lakehouse`: Parquet, Iceberg e Delta.
 lakehouse = ["dep:heraclitus-tier"]
+# `heraclitus signing rotate --to hsm`
+hsm = ["dep:heraclitus-hsm"]
 # `heraclitus bench`: índice vetorial contra força bruta.
 bench = ["dep:heraclitus-index-vector", "dep:heraclitus-manifold"]
 
 [dev-dependencies]
+heraclitus-server = { path = "../heraclitus-server" }
 tempfile = { workspace = true }

@@ -440,25 +440,8 @@ pub fn principal_from(
     })
 }
 
-/// `host[:porta]` de um endereco de bind ou header, sem porta nem colchetes.
-pub(crate) fn host_sem_porta(addr: &str) -> &str {
-    let addr = addr.trim();
-    if let Some(resto) = addr.strip_prefix('[') {
-        return resto.split(']').next().unwrap_or(resto);
-    }
-    match addr.rsplit_once(':') {
-        Some((h, porta)) if porta.bytes().all(|b| b.is_ascii_digit()) && !porta.is_empty() => h,
-        _ => addr,
-    }
-}
-
-pub(crate) fn host_e_loopback(host: &str) -> bool {
-    let h = host_sem_porta(host).to_ascii_lowercase();
-    h == "localhost" || h == "::1" || h.starts_with("127.")
-}
-
 pub(crate) fn addr_e_loopback(addr: &str) -> bool {
-    addr.is_empty() || host_e_loopback(addr)
+    addr.is_empty() || heraclitus_core::rede::e_loopback(addr)
 }
 
 /// Auditoria 2027-01-01 #4 — CSRF/DNS-rebinding nas superficies HTTP.
@@ -484,7 +467,7 @@ pub(crate) fn camada_host_origin(routes: Router, host_local: bool) -> Router {
                 .map(str::to_owned);
             if host_local {
                 match &host {
-                    Some(h) if host_e_loopback(h) => {}
+                    Some(h) if heraclitus_core::rede::e_loopback(h) => {}
                     _ => {
                         return (
                             StatusCode::FORBIDDEN,

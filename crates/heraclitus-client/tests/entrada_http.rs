@@ -22,7 +22,7 @@ impl Http {
             format!("Authorization: Bearer {}\r\n", token(self.quem))
         };
         let pedido = format!(
-            "{linha} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
+            "{linha} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
             corpo.len()
         );
         s.write_all(pedido.as_bytes()).await.unwrap();
@@ -172,4 +172,142 @@ async fn recusa_o_que_o_grpc_recusa() {
         .await;
     assert_eq!(c, 400);
     s.parar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn administra_e_segue_o_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.access_credentials[3].databases = Some(vec!["*".into()]);
+    let s = Servidor::em(dir.path(), cfg).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let op = |op: &str, arg: Value| json!({"op": op, "arg": arg});
+    let (c, _) = como("autor")
+        .post("/v1/admin", op("users", json!(null)))
+        .await;
+    assert_eq!(c, 403);
+    let chefe = como("chefe");
+    let (c, r) = chefe
+        .post("/v1/admin", op("database-create", json!("saude")))
+        .await;
+    assert_eq!((c, &r["ok"]), (200, &json!(true)), "{r}");
+    let novo = json!({"principal": "ana", "roles": ["writer"], "databases": ["saude"]});
+    let (_, r) = chefe.post("/v1/admin", op("user-create", novo)).await;
+    assert!(
+        r["message"]["token"].as_str().is_some_and(|t| t.len() > 20),
+        "{r}"
+    );
+
+    for i in 0..3 {
+        let e = json!({"agent_id": "a", "kind": "Nota", "content": format!("nota {i}")});
+        assert_eq!(como("autor").post("/v1/events", e).await.0, 201);
+    }
+    let mut l = tokio::net::TcpStream::connect(&s.rest).await.unwrap();
+    let pedido = format!(
+        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
+        token("leitor")
+    );
+    l.write_all(pedido.as_bytes()).await.unwrap();
+    let mut visto = String::new();
+    let mut b = [0; 4096];
+    let mut depois = false;
+    while !visto.contains("nota viva") {
+        let n = tokio::time::timeout(std::time::Duration::from_secs(20), l.read(&mut b));
+        let n = n.await.expect("o log não chega").unwrap();
+        assert!(n > 0, "acabou antes do tempo: {visto}");
+        visto += &String::from_utf8_lossy(&b[..n]);
+        if visto.contains("nota 2") && !depois {
+            depois = true;
+            let e = json!({"agent_id": "a", "content": "nota viva"});
+            assert_eq!(como("autor").post("/v1/events", e).await.0, 201);
+        }
+    }
+    assert!(
+        visto.contains("application/x-ndjson") && visto.contains("\"lsn\":"),
+        "{visto}"
+    );
+}
+
+/// A documentação não promete nada que o servidor não tenha: cada operação, com os
+/// exemplos dela, chega a uma rota e tem uma das respostas que lá estão.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_documentacao_diz_a_verdade() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.access_credentials[3].databases = Some(vec!["*".into()]);
+    let s = Servidor::em(dir.path(), cfg).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let (c, api) = como("").cru("GET /openapi.json", "", "").await;
+    assert_eq!(c, 200);
+    assert_eq!(como("").cru("GET /docs", "", "").await.0, 200);
+    // Uma rota que não existe não diz isso a quem não tem credencial.
+    assert_eq!(como("").cru("GET /nada", "", "").await.0, 401);
+    let um = |r: &Value| {
+        let nome = r["$ref"].as_str().and_then(|r| r.strip_prefix("#/"));
+        nome.map_or(r.clone(), |n| {
+            n.split('/').fold(api.clone(), |a, k| a[k].clone())
+        })
+    };
+    let chefe = como("chefe");
+    let primeiro = json!({"agent_id": "a", "content": "o registro 0"});
+    assert_eq!(chefe.post("/v1/events", primeiro).await.0, 201);
+    let mut n = 0;
+    // Do fim para o princípio: as partes de um arquivo antes de o concluir.
+    for (rota, ops) in api["paths"].as_object().unwrap().iter().rev() {
+        for (metodo, op) in ops.as_object().unwrap() {
+            if op["operationId"] == "seguir" {
+                continue; // não acaba; tem o teste dela
+            }
+            let mut caminho = rota.clone();
+            let mut busca = String::new();
+            for p in op["parameters"].as_array().unwrap() {
+                let p = um(p);
+                assert!(p["name"].is_string(), "{rota}: {p}");
+                let nome = p["name"].as_str().unwrap();
+                let v = p["example"].to_string().replace('"', "");
+                match p["in"].as_str().unwrap() {
+                    "path" => caminho = caminho.replace(&format!("{{{nome}}}"), &v),
+                    "query" => busca += &format!("&{nome}={v}"),
+                    _ => {}
+                }
+            }
+            let conteudo = op["requestBody"]["content"].as_object();
+            let exemplos: Vec<(String, String)> = match conteudo.and_then(|c| c.iter().next()) {
+                None => vec![(String::new(), String::new())],
+                Some((tipo, c)) => match c["examples"].as_object() {
+                    None => vec![(tipo.clone(), "abc".into())],
+                    Some(e) => e
+                        .values()
+                        .map(|e| (tipo.clone(), e["value"].to_string()))
+                        .collect(),
+                },
+            };
+            for (tipo, corpo) in exemplos {
+                let linha = format!("{} {caminho}?{busca}", metodo.to_uppercase());
+                let tipo = format!("Content-Type: {tipo}\r\n");
+                let (c, r) = chefe.cru(&linha, &tipo, &corpo).await;
+                // O que está desligado responde a dizer o que o liga.
+                if let Some(secao) = op["x-ligar"].as_str() {
+                    let m = r["message"].as_str().unwrap_or_default();
+                    assert!(m.contains(secao), "{linha}: {c} {r}");
+                    continue;
+                }
+                assert!(
+                    op["responses"][c.to_string()].is_object() && c != 400 && c != 403,
+                    "{linha} {corpo}: {c} {r}"
+                );
+                if c == 404 {
+                    assert_eq!(r["error"], "not_found", "{linha}: {r}");
+                }
+                n += 1;
+            }
+        }
+    }
+    assert!(n > 20);
 }

@@ -16,6 +16,7 @@
 //! - Canais crossbeam uniformes no worker (sem mistura de runtimes).
 
 use heraclitus_core::mundo::fs::Caminho as _;
+pub mod casca; // o que fica de um registo cujo conteúdo foi descartado
 pub mod cpm;
 pub mod format;
 pub mod io_backend; // SPEC-0073 §7: contrato de I/O do log (PortableFileIo default)
@@ -456,6 +457,12 @@ pub fn decode_episode_payload_with_meta(
     payload: &[u8],
 ) -> Result<DecodedStoragePayload, HeraclitusError> {
     if version >= 4 {
+        if let Some(casca) = casca::Casca::ler(payload) {
+            return Ok(DecodedStoragePayload {
+                opaque_meta: casca.id.0.to_bytes(),
+                episode: casca.episodio(),
+            });
+        }
         let (sp, _): (StoragePayload, usize) =
             bincode::serde::decode_from_slice(payload, BINCODE_CFG)
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
@@ -497,6 +504,9 @@ pub fn canonical_hash_storage_payload_v6(
     record_hlc: u64,
     payload: &[u8],
 ) -> Result<[u8; 32], HeraclitusError> {
+    if let Some(casca) = casca::Casca::ler(payload) {
+        return Ok(casca.folha);
+    }
     let stored = decode_episode_payload_with_meta(format::FORMAT_VERSION, payload)?;
     Ok(v6::hash_episode_record(
         lsn,
@@ -515,6 +525,9 @@ pub(crate) fn encode_storage_payload_v6(
     episode: &Episode,
     keystore: Option<&KeyStore>,
 ) -> Result<Vec<u8>, HeraclitusError> {
+    if let Some(casca) = casca::Casca::do_episodio(episode)? {
+        return Ok(casca.payload());
+    }
     let (stored_content, stored_attrs, stored_embedding) = match keystore {
         Some(ks) => {
             let key = ks
@@ -811,6 +824,10 @@ pub(crate) fn initialize_legacy_policy_from_log(
 }
 
 pub(crate) fn same_replicated_episode(a: &Episode, b: &Episode) -> Result<bool, HeraclitusError> {
+    // Um dos nós já descartou o conteúdo e o outro ainda não.
+    if casca::descartado(a) || casca::descartado(b) {
+        return Ok((a.id, a.ts_hlc) == (b.id, b.ts_hlc));
+    }
     let encode = |ep: &Episode| {
         bincode::serde::encode_to_vec(ep, BINCODE_CFG)
             .map_err(|e| HeraclitusError::Serialization(e.to_string()))

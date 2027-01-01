@@ -1,0 +1,13 @@
+{
+ "format": "heraclitusdb/evidence/v1",
+ "records": [
+  {
+   "path": [
+    "dfdd1d60521887f3b0983fb68efd1efd83f5957caf8959cebe7f4ec633276a98",
+    "77cdba5c21967cc872852a53b8e5d55c3704069aa6e81a3557a3c6101e9693b2"
+   ],
+   "record": "AQAAAAAAAAAAAAcp8cqiAQGiyvEpB6H338raahaGTqYBosrxKQeh99/K2moWhk6mAAAHKfHKogEJcHJvdG9jb2xvAAcGT2ZpY2lvF3NvbGljaXRhIGluZm9ybWHDp8OjbyAyAAIkX19oZXJhY2xpdHVzX2F1dGhlbnRpY2F0ZWRfcHJpbmNpcGFsDXJlc3Qtc2VtLWF1dGgGZG9jX2lkATIAAAA="
+  }
+ ],
+ "state": "heraclitusdb/9b20357324a2402410dcd2b847e7be1d\n3\nQsAEwvbZCmXCwKLlTeazVZJFcl5qCdD0X85Ywe4gNX4=\nbase-lsn 0\ntime 2026-12-31T07:12:12.053Z\n\n— heraclitusdb/9b20357324a2402410dcd2b847e7be1d oT+Aw9zglBQHal4TjCZeM7fkUfVYfzvXxrGsVTey7UaCVnGFH/P3n2PiadGf/Is4MXE4L+Luww4uzKv+Hq77XXl+Rwg=\n— orgao-a.exemplo/testemunha eqVnlwAAAABrNgBMotU7Qcwife7mz11DIKtZlT+/XO0nKmMbR1uafY+unTTHz/8xkUA4iU2Py7xG7VBc+LEsN/2HB6TEDJT7fvCzAA==\n— orgao-b.exemplo/testemunha n+MzEgAAAABrNgBMotU7Qcwife7mz11DIKtZlT+/XO0nKmMbR1uafY+unTTHz/8xkUA4iU2Py7xG7VBc+LEsN/2HB6TEDJT7fvCzAA==\n"
+}
