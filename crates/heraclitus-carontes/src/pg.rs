@@ -316,8 +316,19 @@ impl Saida {
         sql: &str,
         com: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Vec<tokio_postgres::Row>, Falha> {
-        let r = self.cliente().await?.query(sql, com).await;
-        r.map_err(|e| Falha::Passageira(porque(&e)))
+        let r = match self.cliente().await {
+            Ok(c) => c
+                .query(sql, com)
+                .await
+                .map_err(|e| Falha::Passageira(porque(&e))),
+            Err(e) => Err(e),
+        };
+        if r.is_err() {
+            // O que esta leitura já tinha tirado do plano voltava só no plano
+            // seguinte, e as transações de trás passavam-lhe à frente.
+            self.plano.clear();
+        }
+        r
     }
 
     /// Escolhe as próximas transações. Vazio se não há nada por levar.
