@@ -101,8 +101,7 @@ fn conferir_assinatura(cabecalhos: &str, corpo: &str) {
             .find_map(|l| l.strip_prefix(nome)?.strip_prefix(": "))
             .unwrap_or_else(|| panic!("falta {nome}: {cabecalhos}"))
     };
-    let k = CHAVE;
-    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &k);
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, CHAVE);
     let texto = format!("{}.{}.{corpo}", h("webhook-id"), h("webhook-timestamp"));
     let mac = STANDARD
         .decode(h("webhook-signature").strip_prefix("v1,").unwrap())

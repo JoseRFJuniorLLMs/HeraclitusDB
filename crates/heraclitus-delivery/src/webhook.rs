@@ -136,20 +136,11 @@ mod tests {
         let chave = STANDARD.encode(b"chave publica, so para os testes");
         let s = Segredo::ler(&format!("{PREFIXO}{chave}")).unwrap();
         assert_eq!(
-            s.assinar(
-                "msg_1",
-                1614265330,
-                r#"{"test": 2432232314}"#
-            ),
+            s.assinar("msg_1", 1614265330, r#"{"test": 2432232314}"#),
             "v1,by+Ox17bITjri0/U3PB3MGcZKo2eOAh08eI32m98AXw="
         );
         assert!(Segredo::ler(&Segredo::novo()).is_ok());
-        for mau in [
-            "",
-            "whsec_",
-            "whsec_AAAA",
-            chave.as_str(),
-        ] {
+        for mau in ["", "whsec_", "whsec_AAAA", chave.as_str()] {
             assert!(Segredo::ler(mau).is_err(), "{mau}");
         }
     }

@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "heraclitus-server") | .version')
           mkdir -p "$RUNNER_TEMP/payload/bin"
-          cp target/release/heraclitus target/release/heraclitus-{server,verify,auditor,carontes,intake,qualifier} "$RUNNER_TEMP/payload/bin/"
+          cp target/release/heraclitus target/release/heraclitus-{server,verify,auditor,carontes,intake,witness,author,delivery,private,qualifier} "$RUNNER_TEMP/payload/bin/"
           cp "docs/md/RELEASE_NOTES_v$version.md" "$RUNNER_TEMP/payload/RELEASE_NOTES.md"
           jq -n --arg commit "$GITHUB_SHA" --arg version "$version" '{git_commit:$commit,release_version:$version}' > "$RUNNER_TEMP/payload/build-manifest.json"
           bash packaging/build-linux-packages.sh "$RUNNER_TEMP/payload" "$version" "$RUNNER_TEMP/native-packages"
