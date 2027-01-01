@@ -76,10 +76,10 @@ jobs:
               -e RUSTFLAGS="--remap-path-prefix=/target-a=/build --remap-path-prefix=/target-b=/build --remap-path-prefix=/usr/local/cargo=/cargo" \
               rust:1.96.0-bullseye bash -c 'git config --global --add safe.directory /src && exec "$@"' _ \
               cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof \
-                -p heraclitus-auditor -p heraclitus-intake -p heraclitus-qualifier $RECURSOS
+                -p heraclitus-auditor -p heraclitus-carontes -p heraclitus-qualifier $RECURSOS
           done
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
-          for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-qualifier; do
+          for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake heraclitus-qualifier; do
             cmp "$RUNNER_TEMP/a/release/$p" "$RUNNER_TEMP/b/release/$p"
           done
           "$RUNNER_TEMP/a/release/heraclitus-server" --version | grep -F "git $GITHUB_SHA clean"
@@ -180,7 +180,7 @@ jobs:
           $v = $(if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:INPUT_VERSION }).TrimStart('v')
           $completa = $env:COMPLETA -eq 'true'
           $recursos = if ($completa) { @('--features', 'heraclitus-server/full,heraclitus-cli/full') } else { @() }
-          cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake @recursos
+          cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-carontes @recursos
           if ($LASTEXITCODE -ne 0) { throw 'cargo build' }
           $zip = .\windows\montar-pacote.ps1 -Programas target\release -Versao $v -Saida dist -Completa:$completa
           .\windows\test_instalar.ps1 -Pacote $zip
