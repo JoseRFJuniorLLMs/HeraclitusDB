@@ -23,7 +23,7 @@ async fn http(
 ) -> (u16, String, Vec<u8>) {
     let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
     let cabeca = format!(
-        "{pedido} HTTP/1.1\r\nhost: x\r\nconnection: close\r\nauthorization: Bearer {}\r\n\
+        "{pedido} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nauthorization: Bearer {}\r\n\
          content-length: {}\r\n{cabecalhos}\r\n",
         token(quem),
         corpo.len()

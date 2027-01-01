@@ -10,11 +10,6 @@ description = "gRPC (tonic) + minimal REST (axum) server composing the engine"
 name = "heraclitus-server"
 path = "src/main.rs"
 
-# Windows service wrapper: same engine, driven by the Service Control Manager.
-[[bin]]
-name = "heraclitus-service"
-path = "src/bin/service.rs"
-
 [dependencies]
 heraclitus-core = { workspace = true }
 heraclitus-btree = { workspace = true }
@@ -135,10 +130,6 @@ replication = ["dep:heraclitus-raft", "heraclitus-raft/replication"]
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { version = "0.6", optional = true }
 
-# Only the service binary needs these, and only on Windows.
-[target.'cfg(windows)'.dependencies]
-windows-service = { workspace = true }
-tracing-appender = { workspace = true }
 
 [dev-dependencies]
 heraclitus-proof = { workspace = true }

@@ -346,7 +346,7 @@ impl Engine {
     fn candidatos(&self, r: &Regra, fim: Lsn) -> Result<Vec<Lsn>, HeraclitusError> {
         // De partes só saem as que não chegaram a ser ficheiro.
         if r.kind.as_deref() == Some(PARTE_KIND) {
-            return Ok(self.partes_soltas(fim));
+            return self.partes_soltas(fim);
         }
         let sem_indice = || {
             HeraclitusError::Config(format!(
@@ -409,6 +409,8 @@ impl Engine {
                 let mut views = self.views.lock().unwrap();
                 views.refazer_as_marcadas(&self.log)?;
             }
+            let sujo = self.attr.read().unwrap().por_limpar();
+            sujo.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
             self.checkpoint_views()?;
             self.checkpoint_attr()?;
             Ok(Some(feito))
@@ -616,6 +618,56 @@ mod tests {
         let e = abrir(dir.path());
         assert_eq!((quantos(&e, "Sessao"), e.graph_state_hash()), (0, hash));
         assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 6);
+    }
+
+    /// Com muitos registos o índice de atributos passa para ficheiros próprios, que o
+    /// checkpoint não reescreve.
+    #[test]
+    fn os_indices_em_disco_tambem_perdem_o_que_sai() {
+        let dir = tempfile::tempdir().unwrap();
+        let views = dir.path().join("views");
+        let no_disco = |texto: &str| {
+            std::fs::read_dir(&views)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .filter(|p| p.is_file())
+                .any(|p| {
+                    let bytes = std::fs::read(p).unwrap();
+                    bytes.windows(texto.len()).any(|w| w == texto.as_bytes())
+                })
+        };
+        let e = abrir(dir.path());
+        for n in 0..30 {
+            e.append(registo(if n % 2 == 0 { "Sessao" } else { "Processo" }, n))
+                .unwrap();
+            if n % 10 == 9 {
+                e.attr.write().unwrap().selar();
+            }
+        }
+        e.append_idempotent(registo("Sessao", 30), "chave-da-sessao")
+            .unwrap();
+        e.attr.write().unwrap().selar();
+        e.checkpoint_attr().unwrap();
+        assert!(no_disco("p-24") && no_disco("p-25") && no_disco("chave-da-sessao"));
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        let v = e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!(v[0].records, 16);
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        drop(e);
+
+        // O arranque antes de o disco estar limpo, e depois de estar.
+        let e = abrir(dir.path());
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        assert!(no_disco("p-24"));
+        assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 16);
+        assert!(!no_disco("p-24") && !no_disco("chave-da-sessao"));
+        assert!(no_disco("p-25"));
+        drop(e);
+        let e = abrir(dir.path());
+        assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
+        let v = execute("MATCH (n) WHERE n.processo = \"p-25\" RETURN n", &e).unwrap();
+        assert_eq!(v.as_array().map_or(0, Vec::len), 1);
     }
 
     #[test]

@@ -34,7 +34,7 @@ escrito para quem quiser fazer o seu próprio conferidor.
 
 ## Preciso trocar o banco que já uso?
 
-Não. O HeraclitusDB fica ao lado. O `heraclitus-intake` recebe eventos por HTTP ou das tabelas de um
+Não. O HeraclitusDB fica ao lado. O `heraclitus-carontes` recebe eventos por HTTP ou das tabelas de um
 PostgreSQL, sem mudar o sistema que as usa.
 
 ## Como apago os dados de uma pessoa?

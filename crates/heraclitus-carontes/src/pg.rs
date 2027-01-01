@@ -268,8 +268,28 @@ impl Saida {
             "a ligação ao PostgreSQL não é válida: use postgresql://utilizador@servidor/base"
                 .to_string()
         })?;
+        // O default do tokio-postgres é SslMode::Prefer: um servidor que
+        // recuse TLS (ou um atacante no caminho a fazê-lo parecer) deitava
+        // a ligação para texto claro sem aviso, com a palavra-passe e a
+        // outbox. Fora de loopback, Prefer passa a Require; só um
+        // sslmode=disable explícito na DSN, escolha do operador, desliga o
+        // TLS. Em loopback/socket Unix não há caminho para atacar e um
+        // PostgreSQL local sem TLS continua a funcionar.
+        let so_local = config.get_hosts().iter().all(|h| match h {
+            tokio_postgres::config::Host::Tcp(nome) => {
+                nome == "localhost"
+                    || nome
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(_) => true,
+        }) && config.get_hostaddrs().iter().all(|ip| ip.is_loopback());
+        if !so_local && config.get_ssl_mode() == tokio_postgres::config::SslMode::Prefer {
+            config.ssl_mode(tokio_postgres::config::SslMode::Require);
+        }
         config
-            .application_name("heraclitus-intake")
+            .application_name("heraclitus-carontes")
             .connect_timeout(Duration::from_secs(10))
             .keepalives_idle(Duration::from_secs(30));
         Ok(Self {
@@ -323,7 +343,7 @@ impl Saida {
             .map_err(passa)?;
         if !tranca.get::<_, bool>(0) {
             return Err(Falha::Passageira(
-                "outro heraclitus-intake já lê esta base; este fica à espera".into(),
+                "outro heraclitus-carontes já lê esta base; este fica à espera".into(),
             ));
         }
         // As estatísticas de uma fila que ora está vazia ora enorme enganam o
@@ -337,7 +357,7 @@ impl Saida {
                 if e.code().is_some() {
                     Falha::Fatal(format!(
                         "não se consegue ler heraclitus.outbox ({}). Corra o SQL de \
-                         `heraclitus-intake postgres-sql`",
+                         `heraclitus-carontes postgres-sql`",
                         porque(&e)
                     ))
                 } else {
@@ -678,5 +698,48 @@ mod tests {
         assert!(s.contains("heraclitus.capture('id', 'ano')"));
         assert!(sql(&["a.b".into()]).is_err());
         assert!(sql(&["a.b:".into()]).is_err());
+    }
+
+    #[test]
+    fn tls_do_postgres_e_exigido_e_nao_preferido() {
+        // Auditoria 2027-01-01: o default do tokio-postgres é
+        // SslMode::Prefer — um servidor (ou um atacante no caminho) que
+        // recuse TLS fazia a ligação cair para texto claro sem aviso, com a
+        // palavra-passe e os dados da outbox. Prefer passa a Require; só um
+        // sslmode=disable explícito na DSN desliga o TLS.
+        let mapa = Mapa {
+            agent: "pg".into(),
+            agent_column: None,
+            attr: vec![],
+            valid_from_column: None,
+            valid_to_column: None,
+            pseudonimos: None,
+        };
+        let modo = |dsn: &str| {
+            Saida::nova(dsn, None, mapa.clone(), Duration::from_secs(1))
+                .unwrap()
+                .config
+                .get_ssl_mode()
+        };
+        use tokio_postgres::config::SslMode;
+        assert_eq!(
+            modo("postgresql://u@servidor/base"),
+            SslMode::Require,
+            "sem sslmode na DSN o TLS tem de ser exigido"
+        );
+        assert_eq!(
+            modo("postgresql://u@servidor/base?sslmode=prefer"),
+            SslMode::Require
+        );
+        assert_eq!(
+            modo("postgresql://u@servidor/base?sslmode=disable"),
+            SslMode::Disable,
+            "disable explícito é escolha do operador"
+        );
+        assert_eq!(
+            modo("postgresql://u@127.0.0.1/base"),
+            SslMode::Prefer,
+            "loopback sem TLS continua a funcionar: não há caminho para atacar"
+        );
     }
 }

@@ -38,6 +38,9 @@ enum Cmd {
         /// Avisa se o servidor não responder durante tantos segundos.
         #[arg(long, default_value_t = 600)]
         silence: u64,
+        /// Idade máxima (s) da hora assinada do estado; mais velha é replay.
+        #[arg(long, default_value_t = heraclitus_auditor::IDADE_MAXIMA_OMISSAO_SECS)]
+        max_state_age: u64,
         /// Endereço que recebe os avisos, por POST em JSON.
         #[arg(long, env = "HERACLITUS_AUDITOR_WEBHOOK", hide_env_values = true)]
         webhook: Option<String>,
@@ -52,6 +55,9 @@ enum Cmd {
         /// Onde guardar o último estado confiado.
         #[arg(long, default_value = "heraclitus-auditor.json")]
         state: PathBuf,
+        /// Idade máxima (s) da hora assinada do estado; mais velha é replay.
+        #[arg(long, default_value_t = heraclitus_auditor::IDADE_MAXIMA_OMISSAO_SECS)]
+        max_state_age: u64,
     },
     /// Confere que um estado que outra pessoa recebeu está neste histórico.
     ///
@@ -174,8 +180,13 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             };
             Ok(dizer(&v))
         }
-        Cmd::Check { ligacao, state } => {
-            let mut caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+        Cmd::Check {
+            ligacao,
+            state,
+            max_state_age,
+        } => {
+            let mut caderno =
+                Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
             let v = match ligacao.ligar().await {
                 Ok(mut c) => caderno.volta(&mut c).await,
                 Err(e) => Volta::SemResposta(e),
@@ -187,6 +198,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             state,
             interval,
             silence,
+            max_state_age,
             webhook,
             webhook_token_file,
         } => {
@@ -194,7 +206,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             let destino = webhook
                 .map(|u| Destino::ler(u.trim(), token.map(|t| t.trim().to_string())))
                 .transpose()?;
-            let caderno = Caderno::abrir(&state, ligacao.chave()?)?;
+            let caderno = Caderno::abrir(&state, ligacao.chave()?)?.com_idade_maxima(max_state_age);
             let ronda = vigiar(
                 ligacao,
                 caderno,

@@ -429,6 +429,9 @@ mod audit_regressions {
         assert!(verifier.verify().is_err());
         let mut trust = EvidenceTrustPolicy {
             require_signature: true,
+            // Explícito: este teste isola a assinatura; o default exige
+            // também timestamp (ver pacote_reconstruido_e_extras...).
+            require_timestamp: false,
             ..Default::default()
         };
         assert!(verifier.verify_with_trust(&trust).is_err());
@@ -440,6 +443,34 @@ mod audit_regressions {
         rewrite(dir.path(), &m);
         assert!(verifier.verify_with_trust(&trust).is_err());
     }
+    #[test]
+    fn pacote_reconstruido_e_extras_nao_passam_por_confianca() {
+        // Auditoria 2027-01-01: verify() é autorreferente (manifest +
+        // manifest.sha256 + merkle recalculáveis por quem reconstrói o
+        // pacote) e os defaults de confiança não exigiam assinatura nem
+        // timestamp. O perfil de integridade tem de se chamar isso, os
+        // defaults têm de falhar fechado, e ficheiros extra não listados
+        // no manifesto não podem passar despercebidos.
+        assert!(EvidenceTrustPolicy::default().require_signature);
+        assert!(EvidenceTrustPolicy::default().require_timestamp);
+        let dir = tempfile::tempdir().unwrap();
+        EvidencePackageBuilder::new(manifest())
+            .build(dir.path())
+            .unwrap();
+        assert!(EvidenceVerifier::new(dir.path())
+            .verify_integrity_only()
+            .is_ok());
+        // Sem assinatura/timestamp, a política default recusa.
+        assert!(EvidenceVerifier::new(dir.path())
+            .verify_with_trust(&EvidenceTrustPolicy::default())
+            .is_err());
+        // Ficheiro extra escondido no pacote: recusado.
+        fs::write(dir.path().join("evidence-escondida.txt"), b"extra").unwrap();
+        assert!(EvidenceVerifier::new(dir.path())
+            .verify_integrity_only()
+            .is_err());
+    }
+
     #[test]
     fn invalid_schema_count_timestamp_and_proof_never_pass() {
         let dir = tempfile::tempdir().unwrap();

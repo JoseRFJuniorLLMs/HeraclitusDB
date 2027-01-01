@@ -26,7 +26,7 @@ members = [
     "crates/heraclitus-cli",
     "crates/heraclitus-client",
     "crates/heraclitus-auditor",
-    "crates/heraclitus-intake",
+    "crates/heraclitus-carontes",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
     "tools/heraclitus-qualifier",
@@ -131,8 +131,6 @@ pest = "2"
 pest_derive = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-tracing-appender = "0.2"
-windows-service = "0.7"
 metrics = "0.24"
 ulid = { version = "1", features = ["serde"] }
 toml = "0.8"

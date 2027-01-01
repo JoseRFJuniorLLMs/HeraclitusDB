@@ -56,8 +56,7 @@ que já existem, sem substituir nenhum.
 curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
 ```
 
-A versão 5 é testada e entregue em Linux de 64 bits. O código e os scripts para Windows continuam no
-repositório, sem teste nem pacote nesta versão.
+O HeraclitusDB roda em Linux de 64 bits.
 
 ### O que a instalação faz
 
@@ -394,11 +393,12 @@ confiança são instaladas por quem opera; nenhuma vem pronta. As chaves estão 
 
 ### Por HTTP, com fila
 
-O `heraclitus-intake` recebe os eventos, guarda em uma fila no disco e responde na hora. Se o banco
+O `heraclitus-carontes` (o Carontes, antes `heraclitus-intake` — o nome antigo continua
+funcionando como alias) recebe os eventos, guarda em uma fila no disco e responde na hora. Se o banco
 estiver parado, eles esperam; quando voltar, entram em ordem e uma vez só.
 
 ```bash
-heraclitus-intake http --server http://127.0.0.1:7474 --token-file writer.token --queue /var/lib/heraclitus-fila
+heraclitus-carontes http --server http://127.0.0.1:7474 --token-file writer.token --queue /var/lib/heraclitus-fila
 ```
 
 O sistema de origem manda o mesmo JSON de `/v1/events` para `http://127.0.0.1:7480/v1/events`. O
@@ -410,9 +410,9 @@ Cada `INSERT`, `UPDATE` e `DELETE` das tabelas escolhidas vira um evento, sem mu
 as usa:
 
 ```bash
-heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql
+heraclitus-carontes postgres-sql public.contratos:id public.pagamentos:id > captura.sql
 psql -f captura.sql
-heraclitus-intake postgres --server http://127.0.0.1:7474 --token-file writer.token \
+heraclitus-carontes postgres --server http://127.0.0.1:7474 --token-file writer.token \
   --dsn-file ligacao.txt --attr orgao=cod_orgao
 ```
 
@@ -557,7 +557,7 @@ reescrito, e todas as provas continuam conferindo. Uma cópia de segurança rest
 pessoa de volta, e o servidor avisa se alguém repuser uma chave antiga. O apagamento fica registrado
 e tem a sua própria prova.
 
-Só funciona com a cifra ligada desde a gravação. O `heraclitus-intake` faz os mesmos pseudônimos com
+Só funciona com a cifra ligada desde a gravação. O `heraclitus-carontes` faz os mesmos pseudônimos com
 `--pseudonym-key-file`.
 
 ---
@@ -706,7 +706,7 @@ flowchart TB
 | `heraclitus-cli` | o comando `heraclitus` |
 | `heraclitus-proof` | o conferidor independente |
 | `heraclitus-auditor` | o auditor externo |
-| `heraclitus-intake` | a entrada por HTTP e pelo PostgreSQL |
+| `heraclitus-carontes` | a entrada por HTTP e pelo PostgreSQL |
 | `heraclitus-client`, `sdk/` | os clientes em Rust, Python, Java, .NET, Node e Go |
 | `heraclitus-raft` | a replicação |
 | `heraclitus-sim` | o simulador de falhas de disco, rede e relógio |
@@ -733,8 +733,9 @@ flowchart TB
   as guarda.
 - **Não divide a máquina entre os bancos.** Eles não se leem, mas partilham memória e disco. Os limites
   por cliente ajudam; para garantir recursos, rode um servidor por órgão.
-- **Não mantém os índices em disco.** Eles ficam na memória e são refeitos ao iniciar. No nosso teste,
-  200 mil registros pequenos ocuparam 134 MB, e o servidor reiniciou em 0,6 s.
+- **Não mantém todos os índices em disco.** Os de atributos ficam em arquivos, com uma parte recente na
+  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Com a
+  cifra em disco ligada, e nos módulos de busca e de grafo, os índices ficam na memória.
 - **Não substitui o seu banco relacional.** Ele fica ao lado, guardando o que aconteceu.
 
 ---
@@ -744,7 +745,7 @@ flowchart TB
 Precisa do [Rust](https://rustup.rs); a versão certa é escolhida pelo `rust-toolchain.toml`.
 
 ```bash
-cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake
+cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-carontes
 cargo build --release -p heraclitus-server --features full      # a edição completa
 cargo test --workspace --all-features
 ```
@@ -788,6 +789,7 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 | [Especificações](docs/md/SPEC-new/STATUS.md) | o estado de cada uma |
 | [O que falta para produção regulada](docs/BLOQUEIOS-PRODUCAO.md) | e de quem depende |
 | [Notas da versão 5.0.0](docs/md/RELEASE_NOTES_v5.0.0.md) | |
+| [Notas da versão 4.1.0](docs/md/RELEASE_NOTES_v4.1.0.md) | |
 | [Notas da versão 4.0.0](docs/md/RELEASE_NOTES_v4.0.0.md) | |
 
 ## Segurança

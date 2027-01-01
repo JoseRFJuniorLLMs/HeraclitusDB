@@ -119,23 +119,23 @@ impl Engine {
             return Err(HeraclitusError::Config(IDEMPOTENCIA_SEM_INDICE.into()));
         }
         let envio = envio_de(quem, envio)?;
-        let attr = self.attr.read().unwrap_or_else(|e| e.into_inner());
-        let mut faltam = attr.lookup(PARTE_ATTR, &envio).len();
-        Ok((1..=MAX_PARTES)
-            .take_while(|n| {
-                let procurar = faltam > 0;
-                let ha = !attr
-                    .lookup(IDEMPOTENCY_KEY_ATTR, &chave_da_parte(&envio, *n))
-                    .is_empty();
-                faltam -= usize::from(ha && procurar);
-                procurar
-            })
-            .filter(|n| {
-                !attr
-                    .lookup(IDEMPOTENCY_KEY_ATTR, &chave_da_parte(&envio, *n))
+        self.no_indice(|attr| {
+            let mut faltam = attr.lookup(PARTE_ATTR, &envio).len();
+            let mut ha = Vec::with_capacity(faltam);
+            for n in 1..=MAX_PARTES {
+                if faltam == 0 {
+                    break;
+                }
+                if !attr
+                    .lookup(IDEMPOTENCY_KEY_ATTR, &chave_da_parte(&envio, n))
                     .is_empty()
-            })
-            .collect())
+                {
+                    faltam -= 1;
+                    ha.push(n);
+                }
+            }
+            ha
+        })
     }
 
     /// Confere as partes e grava o registo do ficheiro.
@@ -168,11 +168,8 @@ impl Engine {
         let mut resumo = Sha256::new();
         let mut partes = Vec::with_capacity(gravadas.len());
         for n in gravadas {
-            let lsn = {
-                let attr = self.attr.read().unwrap_or_else(|e| e.into_inner());
-                let lsns = attr.lookup(IDEMPOTENCY_KEY_ATTR, &chave_da_parte(&envio, n));
-                lsns.last().copied()
-            };
+            let chave = chave_da_parte(&envio, n);
+            let lsn = self.no_indice(|i| i.lookup(IDEMPOTENCY_KEY_ATTR, &chave).last().copied())?;
             let lsn = lsn.ok_or_else(|| mau(format!("a parte {n} já não existe")))?;
             let dados = self.conteudo_da_parte(lsn, &envio, &p.episodio.agent_id)?;
             resumo.update(&dados);
@@ -267,17 +264,17 @@ impl Engine {
     }
 
     /// As partes que não chegaram a ser ficheiro.
-    pub(super) fn partes_soltas(&self, antes_de: Lsn) -> Vec<Lsn> {
-        let attr = self.attr.read().unwrap_or_else(|e| e.into_inner());
-        let mut soltas: Vec<Lsn> = attr
-            .field_values(PARTE_ATTR)
-            .into_iter()
-            .filter(|(envio, _)| attr.lookup(FICHEIRO_ATTR, envio).is_empty())
-            .flat_map(|(envio, _)| attr.lookup(PARTE_ATTR, &envio).to_vec())
-            .filter(|lsn| *lsn < antes_de)
-            .collect();
+    pub(super) fn partes_soltas(&self, antes_de: Lsn) -> Result<Vec<Lsn>, HeraclitusError> {
+        let mut soltas: Vec<Lsn> = self.no_indice(|attr| {
+            attr.field_values(PARTE_ATTR)
+                .into_iter()
+                .filter(|(envio, _)| attr.lookup(FICHEIRO_ATTR, envio).is_empty())
+                .flat_map(|(envio, _)| attr.lookup(PARTE_ATTR, &envio).to_vec())
+                .filter(|lsn| *lsn < antes_de)
+                .collect()
+        })?;
         soltas.sort_unstable();
-        soltas
+        Ok(soltas)
     }
 }
 

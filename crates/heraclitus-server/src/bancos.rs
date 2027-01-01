@@ -164,13 +164,18 @@ impl Bancos {
             engine.limites().clone(),
             "gRPC",
         );
-        let rotas = rest::router_with_sentinel(
+        let host_local = config
+            .rest_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback());
+        let rotas = rest::router_com_bind(
             engine.clone(),
             sentinel,
             config.rest_basic_auth.clone(),
             config.rest_cors_origins.clone(),
             config.rest_allow_erasure,
             Some(autenticador.clone()),
+            host_local,
             Arc::downgrade(self),
         );
         // Por esta ordem: de duas, o axum fica com a resposta às rotas que não existem da
@@ -181,6 +186,8 @@ impl Bancos {
         } else {
             rotas
         };
+        // As páginas juntam-se depois do router: também passam pela conferência.
+        let rotas = rest::proteger_host_origin(rotas, host_local, &config.rest_cors_origins);
         Ok(Banco {
             engine,
             autenticador,

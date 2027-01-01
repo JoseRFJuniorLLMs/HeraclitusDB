@@ -17,7 +17,7 @@ trap 'rm -rf -- "$trabalho"' EXIT
 d=$trabalho/$nome
 
 mkdir -p "$d/bin" "$d/docs" "$d/sbom" "$saida"
-for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake heraclitus-qualifier; do
+for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake heraclitus-qualifier; do
   install -m 0755 "$programas/$p" "$d/bin/$p"
 done
 cd "$raiz"

@@ -1,5 +1,8 @@
 //! Os comandos que administram um servidor ligado, e a cópia de todos os bancos.
 
+#[path = "../../heraclitus-client/tests/comum/portas.rs"]
+mod portas;
+
 use heraclitus_core::{AccessCredential, AccessRole, Episode, EventKind, HeraclitusConfig};
 use heraclitus_server::Engine;
 use std::path::Path;
@@ -15,8 +18,7 @@ struct Servidor {
 
 impl Servidor {
     fn em(dados: &Path) -> Self {
-        let l = [0; 2].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [addr, rest] = l.map(|l| l.local_addr().unwrap().to_string());
+        let [addr, rest] = portas::livres();
         let config = HeraclitusConfig {
             data_dir: dados.into(),
             grpc_addr: addr.clone(),

@@ -48,6 +48,17 @@ pub const PRODUCT_SQDIST_WGSL: &str = r#"
 @group(0) @binding(2) var<storage, read_write> distances: array<f32>;
 @group(0) @binding(3) var<uniform>             params:    vec2<u32>; // (dim, n)
 
+// Auditoria 2027-01-01: sem esta guarda um NaN atravessava o shader e
+// quantizava para 0 no CPU (chave minima = mais proximo). Nao-finito e
+// infinitamente longe, como na referencia CPU.
+fn is_nan_guard(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+fn finite_or_inf(x: f32) -> f32 {
+    if (is_nan_guard(x)) { return bitcast<f32>(0x7f800000u); }
+    return x;
+}
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.x;
@@ -60,7 +71,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let d = vectors[base + j] - query[j];
         acc = acc + d * d;
     }
-    distances[row] = acc;
+    distances[row] = finite_or_inf(acc);
 }
 "#;
 
@@ -76,7 +87,16 @@ pub fn batch_sqdist_cpu(query: &[f32], vectors: &[f32], dim: usize) -> Vec<f32> 
     );
     vectors
         .chunks_exact(dim)
-        .map(|row| row.iter().zip(query).map(|(a, b)| (a - b) * (a - b)).sum())
+        .map(|row| {
+            let s: f32 = row.iter().zip(query).map(|(a, b)| (a - b) * (a - b)).sum();
+            // NaN quantiza para 0 (chave mínima) em `rank`: recusar como
+            // infinitamente longe, como nas componentes do produto.
+            if s.is_finite() {
+                s
+            } else {
+                f32::INFINITY
+            }
+        })
         .collect()
 }
 
@@ -193,8 +213,10 @@ fn dist_sph_cpu(u: &[f32], v: &[f32], k2: f64) -> f64 {
     let to64 = |x: &[f32]| -> Vec<f64> { x.iter().map(|&z| z as f64).collect() };
     let (u, v) = (to64(u), to64(v));
     let (nu, nv) = (norm64(&u), norm64(&v));
-    if nu == 0.0 || nv == 0.0 {
-        return 0.0;
+    // Auditoria 2027-01-01: idem manifold — esférico zero é degenerado,
+    // não distância zero.
+    if nu == 0.0 || nv == 0.0 || !nu.is_finite() || !nv.is_finite() {
+        return f64::INFINITY;
     }
     let dotp: f64 = u.iter().zip(&v).map(|(a, b)| a * b).sum();
     let cos = (dotp / (nu * nv)).clamp(-1.0, 1.0);
@@ -316,6 +338,14 @@ struct Params {
 // acosh(x) = ln(x + sqrt(x^2 - 1)), x >= 1.
 fn acosh_approx(x: f32) -> f32 { return log(x + sqrt(x * x - 1.0)); }
 
+// Auditoria 2027-01-01: as mesmas recusas da referencia CPU. Sem elas,
+// max(NaN, 1.0) / acos(NaN) / esferico zero davam distancia 0 ou NaN, e
+// NaN quantiza para a chave minima no ranking.
+fn is_nan_guard(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+fn pos_inf() -> f32 { return bitcast<f32>(0x7f800000u); }
+
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.x;
@@ -343,7 +373,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let denom = (1.0 - params.c1 * nu * nu) * (1.0 - params.c1 * nv * nv);
         let arg = 1.0 + (2.0 * params.c1 * diff2 / denom);
-        dh = (1.0 / sqrt(params.c1)) * acosh_approx(max(arg, 1.0));
+        if (is_nan_guard(arg) || is_nan_guard(nq) || is_nan_guard(nvn)) {
+            dh = pos_inf();
+        } else {
+            dh = (1.0 / sqrt(params.c1)) * acosh_approx(max(arg, 1.0));
+        }
     }
 
     // --- spherical ---
@@ -355,9 +389,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             sdot = sdot + q * v; snu2 = snu2 + q * q; snv2 = snv2 + v * v;
         }
         let snu = sqrt(snu2); let snv = sqrt(snv2);
-        if (snu > 0.0 && snv > 0.0) {
+        if (snu == 0.0 || snv == 0.0 || is_nan_guard(snu) || is_nan_guard(snv)) {
+            // Componente presente mas degenerada: nao e distancia zero.
+            ds = pos_inf();
+        } else {
             let cosv = clamp(sdot / (snu * snv), -1.0, 1.0);
-            ds = acos(cosv) / sqrt(params.k2);
+            if (is_nan_guard(cosv)) { ds = pos_inf(); }
+            else { ds = acos(cosv) / sqrt(params.k2); }
         }
     }
 
@@ -370,9 +408,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             de2 = de2 + d * d;
         }
     }
-    let de = sqrt(de2);
+    var de = sqrt(de2);
+    if (is_nan_guard(de)) { de = pos_inf(); }
 
+    // Recusa antes dos pesos (0.0 * inf = NaN ressuscitaria o candidato),
+    // como na referencia CPU.
+    if (is_nan_guard(dh) || is_nan_guard(ds) || is_nan_guard(de)
+        || dh == pos_inf() || ds == pos_inf() || de == pos_inf()) {
+        distances[row] = pos_inf();
+        return;
+    }
     let dist2 = params.w1 * dh * dh + params.w2 * ds * ds + params.w3 * de * de;
+    if (is_nan_guard(dist2)) { distances[row] = pos_inf(); return; }
     distances[row] = sqrt(dist2);
 }
 "#;
@@ -382,7 +429,9 @@ fn rank(dists: impl Iterator<Item = f32>, m: usize, scale: f32) -> Vec<Candidate
     let mut cands: Vec<Candidate> = dists
         .enumerate()
         .map(|(i, d)| Candidate {
-            qdist: execute_op_quantize(d, scale),
+            // Defesa em profundidade: uma distância NaN vinda do readback
+            // da GPU nunca pode quantizar para a chave mínima.
+            qdist: execute_op_quantize(if d.is_nan() { f32::INFINITY } else { d }, scale),
             index: i as u32,
         })
         .collect();
@@ -689,6 +738,35 @@ pub const GPU_MIN_VECTORS: usize = 8_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_ou_nan_nunca_vence_o_topm() {
+        // Auditoria 2027-01-01: esférico zero dava ds=0 e NaN no sqdist
+        // quantizava para 0 (chave mínima) — o candidato corrupto vencia.
+        let sig = ProductSig {
+            a: 1,
+            b: 2,
+            c: 1,
+            ..Default::default()
+        };
+        let q = vec![0.0, 1.0, 0.0, 0.0];
+        let rows = vec![
+            0.0, 0.0, 0.0, 0.0, // sph zero
+            0.0, 1.0, 0.0, 0.1, // comparável, perto
+        ];
+        let d = product_dist_cpu(&q, &rows, &sig);
+        assert_eq!(d[0], f64::INFINITY, "sph zero tem de ser recusado");
+        assert!(d[1].is_finite());
+        assert_eq!(topm_product_cpu(&q, &rows, &sig, 1, 1e3)[0].index, 1);
+        // sqdist euclidiano com NaN também não pode quantizar para 0.
+        let top = topm_cpu(&[0.0], &[f32::NAN, 0.5], 1, 1, 1e3);
+        assert_eq!(top[0].index, 1, "NaN não pode ser o mais próximo");
+        // WGSL: as guardas têm de existir no shader, não só no CPU.
+        for src in [PRODUCT_SQDIST_WGSL, PRODUCT_MANIFOLD_DIST_WGSL] {
+            assert!(src.contains("is_nan_guard"), "WGSL sem guarda NaN");
+        }
+        assert!(PRODUCT_MANIFOLD_DIST_WGSL.contains("snu == 0.0"));
+    }
 
     #[test]
     fn sqdist_matches_manual() {

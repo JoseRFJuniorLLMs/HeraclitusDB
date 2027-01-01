@@ -165,23 +165,31 @@ impl Busca {
             .flatten()
             .map(|(_, e)| e.ts_hlc >> 16)
             .unwrap_or(0);
+        // Auditoria recursiva 2027-01-01 (#7): os canais pediam sempre
+        // RECALL_N, fosse qual fosse o k — RECALL(k=10000) devolvia ≤200
+        // em silêncio, e o over-fetch do AS OF (que cresce o k para
+        // compensar os filtrados) marcava "esgotado" à primeira volta,
+        // devolvendo vazio havendo matches antigos. O fetch de cada canal
+        // acompanha o k pedido (quem chama já o capa: MAX_TOP_K, ou
+        // 4×MAX_TOP_K no over-fetch).
+        let fetch = heraclitus_retrieval::RECALL_N.max(k);
         let txt_hits: Vec<_> = {
             let idx = self.text.read().unwrap();
-            idx.search(text, heraclitus_retrieval::RECALL_N)
+            idx.search(text, fetch)
                 .into_iter()
                 .map(|h| (h.id, h.lsn, h.score))
                 .collect()
         };
         let act_hits: Vec<_> = {
             let act = self.activation.read().unwrap();
-            act.top_k(now, heraclitus_retrieval::RECALL_N)
+            act.top_k(now, fetch)
                 .into_iter()
                 .map(|h| (h.id, h.score))
                 .collect()
         };
         let mem_hits: Vec<_> = self
             .memtable
-            .text_search(text, heraclitus_retrieval::RECALL_N)
+            .text_search(text, fetch)
             .into_iter()
             .map(|h| (h.id, h.lsn, h.score))
             .collect();
@@ -305,13 +313,18 @@ impl Busca {
             fetch = fetch.saturating_mul(4).min(indexados.max(k));
         }
         // Merge the memtable tail (exact) for read-your-own-writes.
+        // Dedup por conjunto: a varredura linear por candidato era
+        // O(fetch × memtable) — quadrática no over-fetch do AS OF
+        // (auditoria recursiva 2027-01-01, extra NEAREST).
         let mem = self.memtable.knn(&self.metric, &dims, fetch);
         let visibility = self.vector.read().unwrap();
+        let mut vistos: std::collections::HashSet<Lsn> =
+            candidatos.iter().map(|(lsn, _)| *lsn).collect();
         for m in mem
             .into_iter()
             .filter(|m| in_snapshot(m.lsn) && visibility.event_visible_at(&m.id, as_of))
         {
-            if !candidatos.iter().any(|(lsn, _)| *lsn == m.lsn) {
+            if vistos.insert(m.lsn) {
                 candidatos.push((m.lsn, m.score));
             }
         }

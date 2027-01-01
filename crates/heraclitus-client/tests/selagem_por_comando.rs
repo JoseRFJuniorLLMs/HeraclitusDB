@@ -1,13 +1,11 @@
 //! `admin seal` e a selagem por idade, por um servidor real.
 
+#[path = "comum/portas.rs"]
+mod portas;
+
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::HeraclitusConfig;
 use std::time::{Duration, Instant};
-
-fn porto() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", l.local_addr().unwrap().port())
-}
 
 async fn servidor(
     dir: &std::path::Path,
@@ -17,11 +15,11 @@ async fn servidor(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<()>,
 ) {
-    let grpc = porto();
+    let [grpc, rest] = portas::livres();
     let config = HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         grpc_addr: grpc.clone(),
-        rest_addr: porto(),
+        rest_addr: rest,
         v6_seal_interval_secs: idade,
         ..HeraclitusConfig::default()
     };

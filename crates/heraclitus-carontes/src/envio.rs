@@ -72,9 +72,12 @@ fn veredicto(s: &Status) -> Veredicto {
         Code::InvalidArgument
         | Code::OutOfRange
         | Code::AlreadyExists
-        | Code::FailedPrecondition
-        | Code::PermissionDenied => Veredicto::Recusado,
-        Code::Unauthenticated | Code::Unimplemented => Veredicto::Parado,
+        | Code::FailedPrecondition => Veredicto::Recusado,
+        // PermissionDenied é da credencial (ex.: token só de leitura), não
+        // do evento: tratá-lo como recusa definitiva punha cada evento de
+        // lado e perdia-o. Como Unauthenticated, pára e tenta outra vez —
+        // o token é relido em cada ligação, por isso corrigi-lo chega.
+        Code::Unauthenticated | Code::Unimplemented | Code::PermissionDenied => Veredicto::Parado,
         _ => Veredicto::Repetir,
     }
 }
@@ -354,5 +357,21 @@ mod tests {
             .map(|g| g.iter().map(|g| g.1.len()).collect())
             .collect();
         assert_eq!(formas, [vec![1, 3, 996], vec![1], vec![1000]]);
+    }
+
+    #[test]
+    fn permission_denied_e_credencial_e_nao_rejeicao_do_evento() {
+        // Auditoria 2027-01-01: um token só de leitura (Reader) fazia cada
+        // evento ser "recusado para sempre" e posto de lado, perdendo-os.
+        // PermissionDenied é da credencial, como Unauthenticated: pára e
+        // tenta outra vez (o token é relido em cada ligação), sem rejeitar.
+        assert_eq!(
+            veredicto(&Status::permission_denied("reader")),
+            Veredicto::Parado
+        );
+        assert_eq!(
+            veredicto(&Status::invalid_argument("mau")),
+            Veredicto::Recusado
+        );
     }
 }

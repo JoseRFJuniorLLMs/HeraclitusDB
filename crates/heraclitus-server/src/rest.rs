@@ -107,6 +107,35 @@ pub fn router_with_sentinel(
     autenticador: Option<Arc<Authenticator>>,
     bancos: std::sync::Weak<crate::bancos::Bancos>,
 ) -> Router {
+    // Embutido sem bind conhecido: assume loopback (o default do servidor)
+    // e exige Host loopback. Quem liga fora de loopback usa a variante
+    // abaixo e declara-o.
+    router_com_bind(
+        engine,
+        sentinel,
+        basic_auth,
+        cors_origins,
+        allow_erasure,
+        autenticador,
+        true,
+        bancos,
+    )
+}
+
+/// Como [`router_with_sentinel`], com o bind declarado: `host_local = false`
+/// quando o operador ligou explicitamente fora de loopback (aí o Host pode
+/// ser o nome da maquina na rede; a proteccao CSRF por Origin mantem-se).
+#[allow(clippy::too_many_arguments)]
+pub fn router_com_bind(
+    engine: Arc<Engine>,
+    sentinel: Option<Arc<SentinelRuntime>>,
+    basic_auth: Option<String>,
+    cors_origins: Vec<String>,
+    allow_erasure: bool,
+    autenticador: Option<Arc<Authenticator>>,
+    host_local: bool,
+    bancos: std::sync::Weak<crate::bancos::Bancos>,
+) -> Router {
     let routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/stats", get(stats))
@@ -171,10 +200,113 @@ pub fn router_with_sentinel(
         PoliticaRest::nova(basic_auth, autenticador),
         engine,
     );
+    // Host/Origin (auditoria 2027-01-01 #4) fora da auth: um pedido
+    // cross-site/rebinding e recusado antes de qualquer credencial contar.
+    let protegido = proteger_host_origin(protegido, host_local, &cors_origins);
     // O CORS fica por FORA da autenticação: o browser envia o preflight
     // `OPTIONS` sem credenciais nenhumas, portanto se a auth o apanhasse
     // primeiro devolveria 401 e o pedido real nem chegava a ser feito.
     aplicar_cors(protegido, cors_origins)
+}
+
+fn host_sem_porta(addr: &str) -> &str {
+    let addr = addr.trim();
+    if let Some(resto) = addr.strip_prefix('[') {
+        return resto.split(']').next().unwrap_or(resto);
+    }
+    match addr.rsplit_once(':') {
+        Some((h, porta)) if !porta.is_empty() && porta.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => addr,
+    }
+}
+
+fn host_e_loopback(host: &str) -> bool {
+    let h = host_sem_porta(host).to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.")
+}
+
+/// CSRF/DNS-rebinding (auditoria 2027-01-01 #4).
+///
+/// Sem credenciais, o REST loopback resolve Admin implicito; o CORS so
+/// omitia cabecalhos, nao recusava o pedido — um form cross-site disparava
+/// `POST /replay?executar=1`/approve sem corpo, e um dominio com rebinding
+/// para 127.0.0.1 lia tudo como mesma origem. Regras:
+///
+/// - bind loopback: `Host` tem de ser loopback ou o host de uma origem CORS
+///   declarada pelo operador;
+/// - mutacao com `Origin`: mesma origem (host do Origin == Host) ou origem
+///   CORS declarada; `Origin: null`/cross-site recusam;
+/// - `Sec-Fetch-Site: cross-site` em mutacao recusa.
+///
+/// Clientes nao-browser nao mandam Origin e nao sao afectados.
+pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[String]) -> Router {
+    let origens: Arc<Vec<String>> = Arc::new(cors_origins.to_vec());
+    routes.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let origens = origens.clone();
+        async move {
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                // Em HTTP/2 o endereço vem no próprio pedido.
+                .or_else(|| req.uri().authority().map(|a| a.as_str()))
+                .map(str::to_owned);
+            if host_local {
+                let permitido = host.as_deref().is_some_and(|h| {
+                    host_e_loopback(h)
+                        || origens.iter().any(|o| {
+                            o.split_once("://")
+                                .map(|(_, resto)| resto.split('/').next().unwrap_or(resto))
+                                .is_some_and(|oh| oh.eq_ignore_ascii_case(h))
+                        })
+                });
+                if !permitido {
+                    return recusado(
+                        StatusCode::FORBIDDEN,
+                        "o servidor só atende a própria máquina: por trás de um proxy, acrescente o endereço dele a \
+                         rest_cors_origins",
+                    );
+                }
+            }
+            let mutacao = matches!(
+                *req.method(),
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            );
+            if mutacao {
+                if let Some(origin) = req
+                    .headers()
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let origem_host = origin
+                        .split_once("://")
+                        .map(|(_, resto)| resto.split('/').next().unwrap_or(resto));
+                    let mesma = match (origem_host, &host) {
+                        (Some(o), Some(h)) => o.eq_ignore_ascii_case(h),
+                        _ => false,
+                    };
+                    if !mesma && !origens.iter().any(|o| o == origin) {
+                        return recusado(
+                            StatusCode::FORBIDDEN,
+                            "pedido de outro site (Origin): acrescente-o a rest_cors_origins",
+                        );
+                    }
+                }
+                if req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("cross-site")
+                {
+                    return recusado(
+                        StatusCode::FORBIDDEN,
+                        "pedido de outro site (Sec-Fetch-Site)",
+                    );
+                }
+            }
+            next.run(req).await
+        }
+    }))
 }
 
 /// O módulo a que uma rota pertence, se não é do núcleo.
@@ -252,10 +384,13 @@ fn papel_exigido(metodo: &Method, caminho: &str) -> Option<AccessRole> {
         ["fontes", ..] | ["flight", "events"] => Some(AccessRole::Auditor),
         ["telemetry", "health"] | ["security", "events", ..] => Some(AccessRole::Auditor),
         // `/cases` e `/content` seguem a forma do `/replay`: o mesmo caminho
-        // serve uma leitura e uma escrita duravel. A escrita e um `append` como
-        // outro qualquer, logo Writer — nao Admin.
+        // serve uma leitura e uma escrita duravel. Comandos de caso são
+        // `append` operacional (Writer). Content Hub não: publish, rollout,
+        // rollback e revoke decidem o que corre em produção — Admin, como
+        // approve/deny do Sentinel (auditoria 2027-01-01).
         ["cases", ..] | ["content"] if !escrita => Some(AccessRole::Auditor),
-        ["cases"] | ["content"] => Some(AccessRole::Writer),
+        ["cases"] => Some(AccessRole::Writer),
+        ["content"] => Some(AccessRole::Admin),
         // `/replay` e a unica rota com dois metodos e dois papeis: o GET e a
         // prova em seco; o POST reconstroi as views — o que o gRPC chama
         // `rebuild` e reserva a Admin.
@@ -2525,7 +2660,7 @@ mod rbac_tests {
             ""
         };
         let mut req = format!(
-            "{metodo} {caminho} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n\
+            "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n",
             corpo.len()
         );
@@ -2706,14 +2841,16 @@ mod rbac_tests {
                 "{leitura} e uma leitura"
             );
         }
-        // As escritas nos mesmos caminhos sao `append`: Writer, como no gRPC.
-        for escrita in ["/cases", "/content"] {
-            assert_eq!(
-                papel_exigido(&Method::POST, escrita),
-                Some(AccessRole::Writer),
-                "{escrita} POST escreve no log"
-            );
-        }
+        // Comandos de caso sao `append` operacional: Writer. Content Hub
+        // (publish/rollback/revoke) decide o que corre: Admin.
+        assert_eq!(
+            papel_exigido(&Method::POST, "/cases"),
+            Some(AccessRole::Writer)
+        );
+        assert_eq!(
+            papel_exigido(&Method::POST, "/content"),
+            Some(AccessRole::Admin)
+        );
     }
 
     #[test]
@@ -2779,7 +2916,7 @@ mod meta_auditoria_tests {
 
     async fn get(addr: std::net::SocketAddr, caminho: &str) -> u16 {
         let req = format!(
-            "GET {caminho} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\
+            "GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
              Authorization: Basic {}\r\n\r\n",
             b64(b"auditora:s-auditora")
         );
@@ -2818,7 +2955,7 @@ mod meta_auditoria_tests {
 
     async fn post_admin(addr: std::net::SocketAddr, caminho: &str, corpo: &str) -> u16 {
         let req = format!(
-            "POST {caminho} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\
+            "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\
              Authorization: Basic {}\r\n\r\n{corpo}",
             corpo.len(),
@@ -2886,5 +3023,43 @@ mod meta_auditoria_tests {
             assert!(codigo == 200, "{caminho}: {codigo}");
         }
         assert_eq!(engine.head(), antes, "sondas não podem escrever no log");
+    }
+
+    /// Auditoria 2027-01-01 #4: sem credenciais o REST loopback e Admin;
+    /// sem validar Host/Origin, um site cross-site disparava mutacoes sem
+    /// corpo (POST /replay?executar=1) e DNS rebinding lia tudo.
+    #[tokio::test]
+    async fn csrf_cross_site_e_dns_rebinding_sao_recusados() {
+        let (addr, _engine, _dir) = servir().await;
+        async fn pedir_cru(addr: std::net::SocketAddr, pedido: String) -> u16 {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.write_all(pedido.as_bytes()).await.unwrap();
+            let mut resposta = Vec::new();
+            sock.read_to_end(&mut resposta).await.unwrap();
+            String::from_utf8_lossy(&resposta)
+                .split_whitespace()
+                .nth(1)
+                .and_then(|c| c.parse::<u16>().ok())
+                .unwrap_or(0)
+        }
+        // CSRF: POST sem corpo, Origin do atacante.
+        let status = pedir_cru(
+            addr,
+            "POST /replay?executar=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        )
+        .await;
+        assert_eq!(status, 403, "mutacao cross-site tem de ser recusada");
+        // DNS rebinding: Host do atacante, com credencial valida.
+        let status = pedir_cru(
+            addr,
+            format!(
+                "GET /stats HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nAuthorization: Basic {}\r\n\r\n",
+                b64(b"auditora:s-auditora")
+            ),
+        )
+        .await;
+        assert_eq!(status, 403, "Host nao-loopback tem de ser recusado");
+        // Legitimo: Host loopback continua a funcionar.
+        assert_eq!(get(addr, "/stats").await, 200);
     }
 }

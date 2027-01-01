@@ -41,6 +41,11 @@ pub fn router(runtime: Arc<AgentRuntime>) -> Router {
     // recusado por um limite que o operador nunca viu, com uma mensagem que não
     // diz qual. Aqui o limite configurado é o limite efectivo.
     let limite = runtime.config.limits.max_body_bytes.max(1024);
+    let host_local = crate::auth::addr_e_loopback(&runtime.config.otlp.http_addr);
+    crate::auth::camada_host_origin(router_interno(runtime, limite), host_local)
+}
+
+fn router_interno(runtime: Arc<AgentRuntime>, limite: usize) -> Router {
     Router::new()
         .route("/v1/traces", post(traces))
         // Muitos coletores também aceitam estes dois. Respondemos de forma

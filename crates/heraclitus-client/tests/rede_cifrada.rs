@@ -1,6 +1,9 @@
 //! O servidor com TLS arranca e atende. Até à 3.0.6 entrava em pânico ao ligar
 //! o TLS e, como fora do loopback o TLS é obrigatório, não atendia a rede.
 
+#[path = "comum/portas.rs"]
+mod portas;
+
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::HeraclitusConfig;
 use p256::ecdsa::{DerSignature, SigningKey};
@@ -63,26 +66,16 @@ impl Autoridade {
     }
 }
 
-fn portos() -> [String; 3] {
-    let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-    l.map(|l| l.local_addr().unwrap().to_string())
-}
-
-/// Um servidor de cada vez: dois testes a escolher portos livres ao mesmo tempo podiam
-/// ficar com o mesmo, e um falava com o servidor do outro.
-static UM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 async fn com_servidor<F: std::future::Future>(
     ca_de_clientes: Option<&Autoridade>,
     ca: &Autoridade,
     corpo: impl FnOnce(String) -> F,
 ) {
-    let _vez = UM.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let (cert, chave) = ca.emitir("localhost");
     std::fs::write(dir.path().join("s.crt"), cert).unwrap();
     std::fs::write(dir.path().join("s.key"), chave).unwrap();
-    let [grpc, rest, _] = portos();
+    let [grpc, rest] = portas::livres();
     let mut config = HeraclitusConfig {
         data_dir: dir.path().join("data"),
         grpc_addr: grpc.clone(),

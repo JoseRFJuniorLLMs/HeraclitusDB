@@ -3,7 +3,7 @@
 -- Leia antes de correr. Isto cria, no esquema `heraclitus`, uma tabela de saída e
 -- uma função de trigger. Cada linha alterada nas tabelas escolhidas entra na tabela
 -- de saída dentro da mesma transação: se ela for desfeita, não sai nada. O
--- heraclitus-intake lê essa tabela, grava no HeraclitusDB e só então apaga a linha.
+-- heraclitus-carontes lê essa tabela, grava no HeraclitusDB e só então apaga a linha.
 
 create schema if not exists heraclitus;
 

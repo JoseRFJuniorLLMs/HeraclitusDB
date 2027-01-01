@@ -51,6 +51,7 @@ use heraclitus_log::v6::{
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
 
@@ -304,6 +305,10 @@ impl EscritorParquet {
             // todas em memória até ao `close()`, o que anulava qualquer ganho
             // de ler por lotes.
             .set_max_row_group_row_count(Some(lote_linhas))
+            // Sem isto o default é UNCOMPRESSED: a projecção da base de 20M
+            // ocupava 16 GB. ZSTD nível default do parquet-rs é
+            // determinístico para os mesmos bytes de entrada.
+            .set_compression(Compression::ZSTD(Default::default()))
             .build();
         Ok(Self {
             writer: ArrowWriter::try_new(Vec::new(), export_schema(), Some(props))

@@ -839,8 +839,21 @@ async fn security_event_counts(
 /// forma de garantir isso é não haver por onde.
 async fn case_command(
     State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
     Json(envelope): Json<heraclitus_case::CaseEnvelope>,
 ) -> Response {
+    // Auditoria 2027-01-01: o `principal` do envelope era texto livre —
+    // qualquer Writer registava comandos em nome de outro. Como no approve
+    // do Sentinel, o nome tem de ser o da identidade autenticada.
+    if let Err(erro) =
+        crate::auth::vincular_aprovador(Some(envelope.principal.as_str()), &principal.name)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": erro })),
+        )
+            .into_response();
+    }
     match tokio::task::spawn_blocking(move || engine.case_command(&envelope)).await {
         Ok(Ok((lsn, aplicado))) => Json(serde_json::json!({
             "lsn": lsn,
@@ -927,8 +940,19 @@ async fn case_list(
 /// SPEC-0071 §7 — Content Hub. POST acrescenta um comando; GET reconstrói.
 async fn content_command(
     State(engine): State<Arc<Engine>>,
+    Extension(principal): Extension<Principal>,
     Json(envelope): Json<heraclitus_content::ContentEnvelope>,
 ) -> Response {
+    // Idem case_command: publish/rollback/revoke em nome de outro, nunca.
+    if let Err(erro) =
+        crate::auth::vincular_aprovador(Some(envelope.principal.as_str()), &principal.name)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": erro })),
+        )
+            .into_response();
+    }
     match tokio::task::spawn_blocking(move || engine.content_command(&envelope)).await {
         Ok(Ok(lsn)) => Json(serde_json::json!({ "lsn": lsn })).into_response(),
         Ok(Err(erro)) => (
@@ -1013,7 +1037,7 @@ mod aprovacao_tests {
         auth: Option<&str>,
     ) -> (u16, String) {
         let mut cabecalhos = format!(
-            "POST {caminho} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n\
+            "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n",
             corpo.len()
         );
@@ -1184,7 +1208,12 @@ mod dashboard_tests {
             state: IncidentState::New,
             severity: 8,
             risk_score: 1.0,
-            subjects: vec![EntityRef::new("User", "alice")],
+            subjects: vec![
+                EntityRef::new("User", "alice"),
+                EntityRef::new("Host", "host-0"),
+                EntityRef::new("Host", "host-1"),
+                EntityRef::new("Host", "host-2"),
+            ],
             signals: vec!["s1".into(), "s2".into()],
             evidence: evidence.clone(),
             first_seen_lsn: 0,

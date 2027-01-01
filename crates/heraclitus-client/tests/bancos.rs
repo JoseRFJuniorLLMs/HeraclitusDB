@@ -58,7 +58,7 @@ fn http(addr: &str, caminho: &str, token: &str, banco: Option<&str>) -> (u16, St
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     write!(
         s,
-        "GET {caminho} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+        "GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
          Authorization: Bearer {token}\r\n{banco}\r\n"
     )
     .unwrap();

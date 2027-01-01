@@ -265,7 +265,7 @@ fn main() {
     let mut n6 = 0usize;
     let mut bytes6 = 0usize;
     {
-        let seg = MappedSegment::open(&path).expect("mmap");
+        let seg = unsafe { MappedSegment::open(&path) }.expect("mmap");
         for rec in seg.records() {
             let (_lsn, _hlc, p) = rec.expect("registro integro");
             bytes6 += p.len();

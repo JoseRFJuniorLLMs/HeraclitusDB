@@ -35,6 +35,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub fn router(runtime: Arc<AgentRuntime>) -> Router {
+    let host_local = crate::auth::addr_e_loopback(&runtime.config.console.addr);
+    crate::auth::camada_host_origin(router_interno(runtime), host_local)
+}
+
+fn router_interno(runtime: Arc<AgentRuntime>) -> Router {
     Router::new()
         // ── Platform Console (SPEC-0077 §30) ────────────────────────────────
         //

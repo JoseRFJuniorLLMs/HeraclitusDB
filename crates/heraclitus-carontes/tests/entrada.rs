@@ -24,7 +24,7 @@ fn config() -> HeraclitusConfig {
 }
 
 fn intake(args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_heraclitus-intake"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_heraclitus-carontes"));
     c.args(args)
         .env("HERACLITUS_TOKEN", token("entrada"))
         .stdout(Stdio::null())

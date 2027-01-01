@@ -169,16 +169,29 @@ pub fn export(
     ate: Option<u64>,
     tenant: &str,
 ) -> Result<String, String> {
-    let log = open_log(data_dir).map_err(|e| e.to_string())?;
-    let store = AnyLogEvidenceStore::new(log);
+    // Uma selecção parcial nunca cai para "tudo" em silêncio: quem pede
+    // --from sem --until (ou --run com janela) levava a base inteira.
     let selection = match (run_id, from, ate) {
-        (Some(run_id), _, _) => BundleSelectionV1::Run { run_id },
+        (Some(run_id), None, None) => BundleSelectionV1::Run { run_id },
+        (Some(_), _, _) => {
+            return Err(
+                "--run não se combina com --from/--until: escolha um run ou uma janela".into(),
+            )
+        }
         (None, Some(f), Some(t)) => BundleSelectionV1::TimeWindow {
             from_unix_nanos: f,
             to_unix_nanos: t,
         },
-        _ => BundleSelectionV1::Everything,
+        (None, Some(_), None) => {
+            return Err("--from sem --until: indique os dois limites da janela".into())
+        }
+        (None, None, Some(_)) => {
+            return Err("--until sem --from: indique os dois limites da janela".into())
+        }
+        (None, None, None) => BundleSelectionV1::Everything,
     };
+    let log = open_log(data_dir).map_err(|e| e.to_string())?;
+    let store = AnyLogEvidenceStore::new(log);
     let outcome = bundle::build_bundle(
         &store,
         to,
@@ -486,6 +499,48 @@ mod tests {
         let inspecao = inspect(&zip_path).unwrap();
         assert!(inspecao.contains("timeline.ndjson"), "{inspecao}");
         assert!(inspecao.contains("bundle id:"), "{inspecao}");
+    }
+
+    #[test]
+    fn janela_parcial_nao_exporta_tudo_em_silencio() {
+        // Auditoria 2027-01-01: `--from` sem `--until` (ou o contrário)
+        // caía para BundleSelectionV1::Everything sem aviso — quem pedia
+        // uma janela levava a base inteira.
+        let dir = tempfile::tempdir().unwrap();
+        run_demo(dir.path(), "http://localhost:8080").unwrap();
+        let zip_path = dir.path().join("evidence.zip");
+        let e = export(
+            dir.path(),
+            &zip_path,
+            None,
+            Some(1),
+            None,
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--until"), "{e}");
+        assert!(!zip_path.exists(), "exportou na mesma");
+        let e = export(
+            dir.path(),
+            &zip_path,
+            None,
+            None,
+            Some(1),
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--from"), "{e}");
+        // --run com janela também era ignorado em silêncio.
+        let e = export(
+            dir.path(),
+            &zip_path,
+            Some("run-x".into()),
+            Some(1),
+            Some(2),
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--run"), "{e}");
     }
 
     #[test]

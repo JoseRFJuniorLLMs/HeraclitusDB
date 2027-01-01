@@ -1,4 +1,4 @@
-//! `heraclitus-intake`: leva eventos de outros sistemas para o HeraclitusDB.
+//! `heraclitus-carontes`: leva eventos de outros sistemas para o HeraclitusDB.
 
 mod envio;
 mod fila;
@@ -17,7 +17,7 @@ use std::time::Duration;
 /// Corre ao lado do sistema de origem. Com a base parada, os eventos esperam numa
 /// fila; quando ela volta, entram por ordem.
 #[derive(Parser)]
-#[command(name = "heraclitus-intake", version)]
+#[command(name = "heraclitus-carontes", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -86,7 +86,7 @@ async fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("heraclitus-intake: {e}");
+            eprintln!("heraclitus-carontes: {e}");
             ExitCode::FAILURE
         }
     }

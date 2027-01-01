@@ -106,7 +106,7 @@ fn varrer_read(path: &Path) -> (u64, u64) {
 /// Caminho MMAP, **mapeando a cada varredura**. É o custo de quem abre o
 /// segmento, lê e fecha.
 fn varrer_mmap(path: &Path) -> (u64, u64) {
-    let seg = MappedSegment::open(path).unwrap();
+    let seg = unsafe { MappedSegment::open(path) }.unwrap();
     varrer_mapeado(&seg)
 }
 
@@ -151,7 +151,7 @@ fn medir(rotulo: &str, n: u64, tamanho: usize) {
     let t_mmap = t0.elapsed() / REPS;
 
     // Mapa reutilizado: o caso realista de um segmento selado.
-    let seg = MappedSegment::open(&path).unwrap();
+    let seg = unsafe { MappedSegment::open(&path) }.unwrap();
     let _ = varrer_mapeado(&seg);
     let t0 = Instant::now();
     let mut chk_q = 0u64;

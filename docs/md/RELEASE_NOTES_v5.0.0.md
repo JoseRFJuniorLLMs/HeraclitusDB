@@ -1,10 +1,9 @@
 # HeraclitusDB v5.0.0
 
-Data: 2026-12-31. A base da versão 3 e a da 4 abrem sem conversão. Quem vem da 3 deve ler antes o
-[guia de migração](MIGRACAO_v4.md).
+Data: 2027-01-01. Traz tudo o que saiu na [4.1.0](RELEASE_NOTES_v4.1.0.md). A base da versão 3 e a da 4
+abrem sem conversão. Quem vem da 3 deve ler antes o [guia de migração](MIGRACAO_v4.md).
 
-**Plataforma:** esta versão é testada e entregue em Linux de 64 bits. O código e os scripts para Windows
-continuam no repositório, sem teste nem pacote.
+**Plataforma:** Linux de 64 bits.
 
 ## O que há de novo
 
@@ -51,10 +50,21 @@ O simulador achou 24 defeitos raros. A maior parte já saiu corrigida na 4.0.0, 
 nesta versão: em cluster, um registro grande podia não chegar a um nó por uma rede lenta, porque o envio era
 cortado a meio e recomeçava sem fim.
 
+Nos índices em disco da 4.1.0, que só existem em bases com muitos atributos diferentes:
+
+- Uma queda logo depois de um arquivo do índice ser fechado podia deixar registros fora das buscas por
+  atributo, e uma chave de idempotência repetida ser aceita. O arranque agora refaz o que o último checkpoint
+  não cobre.
+- Um arquivo do índice que falta ou que já não se lê deixa de contar como "não há". O servidor recusa a
+  resposta e refaz o índice no arranque seguinte.
+- O prazo de guarda retira os valores também desses arquivos.
+
 ## O que muda ao atualizar
 
 - As recusas do HTTP em `/v1` têm sempre `error` com um código fixo e `message` com o texto. Um programa que
   lia o texto em `error` deve passar a ler `message`.
+- Em `127.0.0.1`, o HTTP só atende pedidos feitos à própria máquina, desde a 4.1.0. Por trás de um proxy que
+  repasse o `Host` original, ponha o endereço do site em `rest_cors_origins`.
 - As medidas de `/metrics` levam `database="..."` quando a credencial vê vários bancos.
 - Em cluster, atualize todos os nós antes de criar bancos, usuários ou regras de prazo.
 - Para criar bancos e usuários numa instalação que vem da 4, a credencial de administração precisa de
@@ -66,7 +76,6 @@ cortado a meio e recomeçava sem fim.
 
 ## O que não foi testado
 
-- Windows, por decisão desta versão.
 - Kubernetes: o chart é validado e desenhado, mas não foi instalado em um cluster.
 - O painel do Grafana foi conferido consulta a consulta, com o interpretador do Prometheus, e não aberto em um
   Grafana. As páginas `/painel` e `/docs` foram testadas por programa, e não em navegadores diferentes.

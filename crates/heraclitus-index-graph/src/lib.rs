@@ -1,15 +1,40 @@
-//! heraclitus-index-graph — derived adjacency / property indexes (§3.6).
+//! heraclitus-index-graph — derived adjacency index (§3.6).
 //!
-//! Adjacency comes from `Episode.parents` (causal provenance edges).
-//! Property index maps `(attr_key, attr_value) -> bitmap of internal ids`
-//! for ANN filter push-down.
+//! Adjacency comes from `Episode.parents` (causal provenance edges). É só
+//! isso: este índice responde "quem são os pais/filhos/ancestrais deste
+//! evento" e "em que LSN ele entrou".
+//!
+//! # O que saiu daqui (issue #49)
+//!
+//! Havia um índice de propriedades `(campo, valor) -> bitmap de ids densos`
+//! (`attr_idx`, com chave `String` `"campo=valor"` por valor distinto). Ele
+//! duplicava o `AttrIndex` de `heraclitus-index-attr`, que já responde
+//! `(campo, valor) -> LSNs`, e ninguém chamava o `filter_eq` daqui fora
+//! deste crate. Na carga de 20M registos (VM de 7,8 GB) os índices em RAM
+//! custavam ~880 B/registo — ~623 do `AttrIndex` e ~255 deste grafo — e a
+//! carga parou nos 7,34M por OOM: com valores únicos por evento (chaves de
+//! idempotência, hashes, ids de sensor), cada registo criava chaves novas no
+//! `attr_idx`, com `String` e bitmap próprios. Consulta por atributo é do
+//! `AttrIndex`; aqui os atributos nem são olhados no `apply`.
+//!
+//! As outras duas estruturas por registo também encolheram:
+//! - `lsn_of: HashMap<EventId, Lsn>` (~29 B/registo em buckets, com a chave
+//!   de 16 B repetida) virou `lsn_por_denso: Vec<Lsn>` indexado pelo id
+//!   denso: 8 B/registo, sem chave nenhuma.
+//! - O forward do [`dense_map::DenseEntityMap`] deixou de ser
+//!   `HashMap<EventId, u32>` e passou a slots `u32` de endereçamento aberto
+//!   (ver o módulo): ~5,7 B/registo em vez de ~29.
+//!
+//! Contas por registo, sem pais (o caso da carga medida): `backward` 16 B +
+//! slots ~5,7–11 B + LSN 8 B, mais a folga de capacidade dos vetores
+//! (crescimento a 1,5×) — ~35 B/registo, contra os ~255 medidos antes.
+//! A adjacência ficou como estava; a razão está no comentário dos campos
+//! `out`/`inn`.
 
 use dashmap::DashMap;
 use heraclitus_core::retencao::Intervalos;
 use heraclitus_core::{Episode, EventId, Lsn};
 use heraclitus_views::View;
-use roaring::RoaringBitmap;
-use std::collections::HashMap;
 
 pub mod adaptive; // M17: regras aprendidas de feedback (threshold tuning)
 pub mod decision; // M15: regras que agem (Action events no log)
@@ -18,29 +43,46 @@ pub mod entity; // M11: entity resolution determinística e temporal
 pub mod provenance; // SPEC-014: provenance engine (WHY / minimal causal chain)
 pub mod temporal; // M8: grafo temporal + probabilístico (RFC-004/005/006/007)
 
-/// Atributos do envelope que o motor grava no próprio episódio
-/// (`__heraclitus_idempotency_key`, `__heraclitus_idempotency_hash`,
-/// `__heraclitus_shredded`, ...). São únicos por evento ou internos, e ninguém
-/// filtra por eles no grafo: indexá-los custava ~0,5 KiB por evento ao
-/// `attr_idx` (medido em `tests/memoria_por_indice.rs` do servidor) só para
-/// entrar no checkpoint e no `state_hash`.
-fn atributo_interno(campo: &str) -> bool {
-    campo.starts_with("__heraclitus_")
-}
+/// LSN desconhecido em `lsn_por_denso`: posição densa sem par
+/// `(EventId, LSN)` no checkpoint restaurado. Um LSN real nunca chega a
+/// `u64::MAX` (são contadores do log), e o sentinela mantém o vetor em
+/// 8 B/registo — um `Vec<Option<Lsn>>` custaria 16.
+const LSN_DESCONHECIDO: Lsn = u64::MAX;
 
 #[derive(Default)]
 pub struct GraphIndex {
+    // Adjacência: pai -> filhos e filho -> pais, por `EventId`.
+    //
+    // Fica assim de propósito (issue #49, item da adjacência). Trocar para
+    // `HashMap<u32, Vec<u32>>` de ids densos exigia um id denso para o pai,
+    // mas o pai pode ser DESCONHECIDO quando o filho é aplicado (ainda não
+    // chegou, ou nunca chega: episódio órfão). Alocar id denso para esse pai
+    // fantasma partia três coisas ao mesmo tempo:
+    // - a idempotência do `apply`, que decide "já vi este evento" pela
+    //   presença no mapa denso — quando o pai a sério chegasse, era
+    //   descartado como repetido e nunca ganhava LSN nem os pais dele;
+    // - `len()` e os ids internos, que passavam a contar fantasmas e a
+    //   depender da ordem das menções, não da ordem de aplicação;
+    // - o `state_hash`, que passava a incluir nós que o log não tem.
+    // Corrigir isso pede um bitmap de "aplicado" separado do mapa denso e
+    // uma decisão sobre o que `len()`/`internal_id()` significam para um
+    // fantasma — mudança de semântica, não de representação. E o ganho era
+    // nulo na carga que estourou: sem pais, estes mapas estão vazios e o
+    // custo estava no `attr_idx`/`lsn_of`/forward, já tratados. Onde há
+    // pais, o custo dominante é o `Vec` por nó (cabeçalho + alocação), que
+    // só um CSR resolve. Fica para um passo próprio, com testes de
+    // semântica; aqui, menor risco.
     /// parent -> children
     out: DashMap<EventId, Vec<EventId>>,
     /// child -> parents
     inn: DashMap<EventId, Vec<EventId>>,
-    /// (key=value) -> internal id bitmap
-    attr_idx: DashMap<String, RoaringBitmap>,
     /// SPEC-009 wired: event ↔ dense internal id (assigned in LSN order,
     /// deterministic) via the DenseEntityMap instead of an ad-hoc map pair.
     dense: dense_map::DenseEntityMap,
-    /// event -> lsn (snapshot reads)
-    lsn_of: HashMap<EventId, Lsn>,
+    /// LSN por id denso: `lsn_por_denso[id_denso]`, sempre com o mesmo
+    /// comprimento que o mapa denso (crescem juntos no `apply` e no
+    /// restore). Posições sem LSN conhecido guardam [`LSN_DESCONHECIDO`].
+    lsn_por_denso: Vec<Lsn>,
     watermark: Lsn,
 }
 
@@ -82,16 +124,17 @@ impl GraphIndex {
         seen
     }
 
-    /// Bitmap of internal ids where `attrs[key] == value` (Eq filter).
-    pub fn filter_eq(&self, key: &str, value: &str) -> RoaringBitmap {
-        self.attr_idx
-            .get(&format!("{key}={value}"))
-            .map(|b| b.clone())
-            .unwrap_or_default()
-    }
+    // Não há `filter_eq` aqui: consulta por atributo é do `AttrIndex`
+    // (`heraclitus-index-attr`), que já mapeia (campo, valor) -> LSNs.
+    // O método existia sobre um `attr_idx` duplicado, sem chamadores fora
+    // deste crate, e foi removido com ele (issue #49) em vez de ficar a
+    // devolver bitmaps vazios em silêncio.
 
     /// Bytes residentes, estimados pelas capacidades (ver
     /// `heraclitus_core::memoria`). O(entradas): para amostragem periódica.
+    /// Sem pais, resume-se a `dense` (slots + backward) e ao vetor de LSNs;
+    /// é essa a conta que o teste `memoria_por_indice` do servidor confere
+    /// contra o alocador com desvio ≤ 20% em 5.000 episódios.
     pub fn resident_bytes(&self) -> u64 {
         use heraclitus_core::memoria::{de_hashmap, de_vec};
         let adjacencia = |mapa: &DashMap<EventId, Vec<EventId>>| {
@@ -103,14 +146,8 @@ impl GraphIndex {
         };
         adjacencia(&self.out)
             + adjacencia(&self.inn)
-            + de_hashmap::<String, RoaringBitmap>(self.attr_idx.capacity())
-            + self
-                .attr_idx
-                .iter()
-                .map(|e| e.key().capacity() as u64 + e.value().serialized_size() as u64)
-                .sum::<u64>()
             + self.dense.resident_bytes()
-            + de_hashmap::<EventId, Lsn>(self.lsn_of.capacity())
+            + de_vec::<Lsn>(self.lsn_por_denso.capacity())
     }
 
     pub fn internal_id(&self, id: &EventId) -> Option<u32> {
@@ -121,8 +158,15 @@ impl GraphIndex {
         self.dense.lookup_event(internal)
     }
 
+    /// LSN em que o evento foi aplicado, se este índice o conhece. Evento
+    /// nunca aplicado — ou restaurado de um checkpoint sem o par dele —
+    /// devolve `None`, como o `HashMap` anterior devolvia.
     pub fn lsn_of(&self, id: &EventId) -> Option<Lsn> {
-        self.lsn_of.get(id).copied()
+        let denso = self.dense.lookup_id(id)?;
+        self.lsn_por_denso
+            .get(denso as usize)
+            .copied()
+            .filter(|&lsn| lsn != LSN_DESCONHECIDO)
     }
 
     pub fn len(&self) -> usize {
@@ -143,9 +187,15 @@ impl GraphIndex {
     ///   iteration order can never leak into the hash;
     /// - all integers are big-endian, so the digest is identical on `x86_64`
     ///   and `AArch64` (no host-endianness dependence).
+    ///
+    /// A v3 tirou as propriedades do digest (issue #49): atributos são
+    /// estado do `AttrIndex`, não do grafo, e dois grafos que só diferem em
+    /// atributos têm agora o mesmo hash — é essa a semântica pretendida. Um
+    /// checkpoint antigo, com o `attr` populado, restaura descartando-o e
+    /// produz o mesmo hash que um rebuild do log.
     pub fn state_hash(&self) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"HGRAPH-STATE-v2");
+        h.update(b"HGRAPH-STATE-v3");
         h.update(&(self.dense.len() as u64).to_be_bytes());
         for (i, ev) in self.dense.events().iter().enumerate() {
             h.update(&(i as u32).to_be_bytes());
@@ -162,32 +212,190 @@ impl GraphIndex {
                 h.update(&t.to_be_bytes());
             }
         }
-        let mut properties: Vec<_> = self.attr_idx.iter().collect();
-        properties.sort_unstable_by(|a, b| a.key().cmp(b.key()));
-        h.update(&(properties.len() as u64).to_be_bytes());
-        for property in properties {
-            h.update(&(property.key().len() as u64).to_be_bytes());
-            h.update(property.key().as_bytes());
-            h.update(&property.value().len().to_be_bytes());
-            for id in property.value().iter() {
-                h.update(&id.to_be_bytes());
-            }
-        }
         *h.finalize().as_bytes()
     }
 }
 
-/// Snapshot serializável (fast boot). DashMaps viram Vec de pares; bitmaps
-/// roaring vão no formato nativo (portável); `internal` reconstrói-se de
-/// `by_internal` no restore.
-#[derive(serde::Serialize, serde::Deserialize)]
+// ---------------------------------------------------------------------------
+// Checkpoint: o formato de fio NÃO muda.
+//
+// O corpo é bincode posicional (sem nomes de campos), nesta ordem:
+//   out: Vec<(EventId, Vec<EventId>)>
+//   inn: Vec<(EventId, Vec<EventId>)>
+//   attr: Vec<(String, Vec<u8>)>          <- escrito vazio; lido e descartado
+//   by_internal: Vec<EventId>
+//   lsn_of: Vec<(EventId, Lsn)>           <- gerado do vetor denso à escrita,
+//                                            espalhado para ele à leitura
+//   watermark: Lsn
+//
+// Manter a forma antiga custa zero em RAM residente e compra compatibilidade
+// nos dois sentidos: um checkpoint escrito antes desta correcção (com o
+// `attr` populado, possivelmente enorme) restaura sem erro, descartando o
+// `attr` entrada a entrada sem o materializar; e um checkpoint novo continua
+// legível pelo código antigo (vê o `attr` vazio e os mesmos pares de LSN).
+// Mudar a forma — por exemplo `Vec<Lsn>` denso no lugar dos pares — poupava
+// bytes no ficheiro, mas exigia um discriminador de formato e punha em risco
+// o arranque sobre checkpoints existentes; o problema da issue #49 é RAM,
+// não disco.
+// ---------------------------------------------------------------------------
+
+/// Snapshot já convertido para as estruturas residentes, montado pelo
+/// `Deserialize` manual abaixo.
 struct GraphSnapshot {
     out: Vec<(EventId, Vec<EventId>)>,
     inn: Vec<(EventId, Vec<EventId>)>,
-    attr: Vec<(String, Vec<u8>)>,
-    by_internal: Vec<EventId>,
-    lsn_of: Vec<(EventId, Lsn)>,
+    dense: dense_map::DenseEntityMap,
+    lsn_por_denso: Vec<Lsn>,
     watermark: Lsn,
+}
+
+impl<'de> serde::Deserialize<'de> for GraphSnapshot {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitante;
+
+        impl<'de> serde::de::Visitor<'de> for Visitante {
+            type Value = GraphSnapshot;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("snapshot do GraphIndex (6 campos posicionais)")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<GraphSnapshot, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                use serde::de::Error as _;
+                let out: Vec<(EventId, Vec<EventId>)> = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(0, &"out"))?;
+                let inn: Vec<(EventId, Vec<EventId>)> = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(1, &"inn"))?;
+                // O `attr` antigo lê-se só para o consumir do fluxo: cada
+                // entrada é descartada mal é descodificada, sem validar os
+                // bytes do bitmap roaring (já ninguém os usa) e sem guardar
+                // o vetor inteiro — num checkpoint da carga que estourou,
+                // esse vetor era ele próprio um problema de RAM no arranque.
+                let _attr: AttrDescartado = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(2, &"attr"))?;
+                let by_internal: Vec<EventId> = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(3, &"by_internal"))?;
+                // O mapa denso constrói-se antes de ler os pares de LSN
+                // (vem antes deles no fio), para os espalhar directamente
+                // para o vetor denso sem materializar `Vec<(EventId, Lsn)>`.
+                let dense = dense_map::DenseEntityMap::from_events(by_internal);
+                let mut lsn_por_denso = vec![LSN_DESCONHECIDO; dense.len()];
+                seq.next_element_seed(EspalharLsn {
+                    dense: &dense,
+                    lsn_por_denso: &mut lsn_por_denso,
+                })?
+                .ok_or_else(|| A::Error::invalid_length(4, &"lsn_of"))?;
+                let watermark: Lsn = seq
+                    .next_element()?
+                    .ok_or_else(|| A::Error::invalid_length(5, &"watermark"))?;
+                Ok(GraphSnapshot {
+                    out,
+                    inn,
+                    dense,
+                    lsn_por_denso,
+                    watermark,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "GraphSnapshot",
+            &["out", "inn", "attr", "by_internal", "lsn_of", "watermark"],
+            Visitante,
+        )
+    }
+}
+
+/// O campo `attr` do formato antigo, descodificado para o lixo: consome a
+/// sequência de pares `(String, Vec<u8>)` um a um. O pico de memória é o da
+/// maior entrada isolada, não o do índice inteiro.
+struct AttrDescartado;
+
+impl<'de> serde::Deserialize<'de> for AttrDescartado {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitante;
+
+        impl<'de> serde::de::Visitor<'de> for Visitante {
+            type Value = AttrDescartado;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("attr antigo do GraphIndex (descartado)")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<AttrDescartado, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<(String, Vec<u8>)>()?.is_some() {}
+                Ok(AttrDescartado)
+            }
+        }
+
+        deserializer.deserialize_seq(Visitante)
+    }
+}
+
+/// Os pares `(EventId, LSN)` do formato antigo, espalhados para o vetor
+/// denso à medida que são descodificados. Pares de eventos que não estão no
+/// `by_internal` são ignorados (o `HashMap` anterior guardava-os e o
+/// `lsn_of` respondia por eventos que o grafo não tinha; só um checkpoint
+/// inconsistente produzia isso). Eventos sem par ficam com
+/// [`LSN_DESCONHECIDO`] e o `lsn_of` devolve `None` por eles.
+struct EspalharLsn<'a> {
+    dense: &'a dense_map::DenseEntityMap,
+    lsn_por_denso: &'a mut Vec<Lsn>,
+}
+
+impl<'a, 'de> serde::de::DeserializeSeed<'de> for EspalharLsn<'a> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitante<'a> {
+            dense: &'a dense_map::DenseEntityMap,
+            lsn_por_denso: &'a mut Vec<Lsn>,
+        }
+
+        impl<'a, 'de> serde::de::Visitor<'de> for Visitante<'a> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("pares (EventId, LSN) do checkpoint do GraphIndex")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while let Some((id, lsn)) = seq.next_element::<(EventId, Lsn)>()? {
+                    if let Some(denso) = self.dense.lookup_id(&id) {
+                        self.lsn_por_denso[denso as usize] = lsn;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_seq(Visitante {
+            dense: self.dense,
+            lsn_por_denso: self.lsn_por_denso,
+        })
+    }
 }
 
 struct DashPairs<'a, K, V>(&'a DashMap<K, V>);
@@ -203,40 +411,53 @@ impl<K: serde::Serialize + Eq + std::hash::Hash, V: serde::Serialize> serde::Ser
         seq.end()
     }
 }
-struct HashPairs<'a>(&'a HashMap<EventId, Lsn>);
-impl serde::Serialize for HashPairs<'_> {
+
+/// O campo `attr` à escrita: sequência vazia, sempre. É o que mantém o
+/// formato de fio idêntico ao antigo sem guardar atributo nenhum.
+struct AttrVazio;
+impl serde::Serialize for AttrVazio {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for entry in self.0 {
-            seq.serialize_element(&entry)?;
+        let seq = serializer.serialize_seq(Some(0))?;
+        seq.end()
+    }
+}
+
+/// Os pares `(EventId, LSN)` à escrita, gerados por zip do `backward` com o
+/// vetor denso — sem materializar mapa nem vetor de pares. Posições com
+/// [`LSN_DESCONHECIDO`] não geram par, para o ficheiro nunca afirmar um LSN
+/// que não conhecemos (e para o código antigo, que lê estes pares para um
+/// `HashMap`, também responder `None` por elas).
+struct LsnPairs<'a> {
+    events: &'a [EventId],
+    lsn_por_denso: &'a [Lsn],
+}
+impl<'a> serde::Serialize for LsnPairs<'a> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let conhecidos = self
+            .events
+            .iter()
+            .zip(self.lsn_por_denso)
+            .filter(|(_, lsn)| **lsn != LSN_DESCONHECIDO)
+            .count();
+        let mut seq = serializer.serialize_seq(Some(conhecidos))?;
+        for (id, lsn) in self.events.iter().zip(self.lsn_por_denso) {
+            if *lsn != LSN_DESCONHECIDO {
+                seq.serialize_element(&(id, *lsn))?;
+            }
         }
         seq.end()
     }
 }
-struct BitmapPairs<'a>(&'a DashMap<String, RoaringBitmap>);
-impl serde::Serialize for BitmapPairs<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for entry in self.0.iter() {
-            let mut bytes = Vec::with_capacity(entry.value().serialized_size());
-            entry
-                .value()
-                .serialize_into(&mut bytes)
-                .map_err(serde::ser::Error::custom)?;
-            seq.serialize_element(&(entry.key(), bytes))?;
-        }
-        seq.end()
-    }
-}
+
 #[derive(serde::Serialize)]
 struct GraphSnapshotRef<'a> {
     out: DashPairs<'a, EventId, Vec<EventId>>,
     inn: DashPairs<'a, EventId, Vec<EventId>>,
-    attr: BitmapPairs<'a>,
+    attr: AttrVazio,
     by_internal: &'a [EventId],
-    lsn_of: HashPairs<'a>,
+    lsn_of: LsnPairs<'a>,
     watermark: Lsn,
 }
 
@@ -252,9 +473,12 @@ impl View for GraphIndex {
             &GraphSnapshotRef {
                 out: DashPairs(&self.out),
                 inn: DashPairs(&self.inn),
-                attr: BitmapPairs(&self.attr_idx),
+                attr: AttrVazio,
                 by_internal: self.dense.events(),
-                lsn_of: HashPairs(&self.lsn_of),
+                lsn_of: LsnPairs {
+                    events: self.dense.events(),
+                    lsn_por_denso: &self.lsn_por_denso,
+                },
                 watermark: self.watermark,
             },
         )
@@ -264,37 +488,15 @@ impl View for GraphIndex {
         let Some(snap) = heraclitus_views::ckpt::load::<GraphSnapshot>(dir, "graph")? else {
             return Ok(false);
         };
-        // Um bitmap roaring que não desserializa é um checkpoint INUTILIZÁVEL,
-        // não um erro fatal. O contrato do `ckpt::load` — e o que TODAS as
-        // outras views fazem — é degradar para rebuild a partir do LSN 0, porque
-        // o log é a verdade. Propagar o `Err` matava o arranque do servidor com
-        // base num checkpoint corrompido, quando reconstruir era possível e
-        // correcto.
-        //
-        // Tudo é montado em locais PRIMEIRO: se um bitmap falha, `self` fica
-        // intacto e devolve-se `Ok(false)` (rebuild), sem estado meio-restaurado.
-        let mut attr_idx = std::collections::HashMap::new();
-        for (k, bytes) in snap.attr {
-            // Checkpoints anteriores indexavam os atributos internos; o
-            // `apply` deixou de o fazer. Descartá-los aqui deixa o estado
-            // restaurado (e o `state_hash`) igual ao de um rebuild do log.
-            if k.split_once('=')
-                .is_some_and(|(campo, _)| atributo_interno(campo))
-            {
-                continue;
-            }
-            match RoaringBitmap::deserialize_from(&bytes[..]) {
-                Ok(b) => {
-                    attr_idx.insert(k, b);
-                }
-                Err(_) => return Ok(false),
-            }
-        }
+        // Tudo vem já convertido do `Deserialize` (attr descartado, LSNs no
+        // vetor denso); um corpo que não descodifica nem chega aqui — o
+        // `ckpt::load` devolve `None` e o registry reconstrói do LSN 0,
+        // porque o log é a verdade e um checkpoint ilegível nunca pode
+        // impedir o arranque.
         self.out = snap.out.into_iter().collect();
         self.inn = snap.inn.into_iter().collect();
-        self.attr_idx = attr_idx.into_iter().collect();
-        self.dense = dense_map::DenseEntityMap::from_events(snap.by_internal);
-        self.lsn_of = snap.lsn_of.into_iter().collect();
+        self.dense = snap.dense;
+        self.lsn_por_denso = snap.lsn_por_denso;
         self.watermark = snap.watermark;
         Ok(true)
     }
@@ -302,38 +504,24 @@ impl View for GraphIndex {
     fn apply(&mut self, lsn: Lsn, event: &Episode) {
         // Audit #9: idempotent replay must bail out entirely — continuing
         // would duplicate adjacency rows and index a wrong internal id.
+        // O primeiro LSN ganha: reaplicar não sobrescreve `lsn_por_denso`
+        // nem duplica arestas, mesmo que a entrega venha fora de ordem.
         if self.dense.lookup_id(&event.id).is_some() {
             self.watermark = self.watermark.max(lsn); // avanço-só (entrega fora de ordem)
             return;
         }
         let internal = self.dense.get_or_alloc(event.id);
-        self.lsn_of.insert(event.id, lsn);
+        debug_assert_eq!(internal as usize, self.lsn_por_denso.len());
+        dense_map::crescer_vec(&mut self.lsn_por_denso);
+        self.lsn_por_denso.push(lsn);
         for parent in &event.parents {
             self.out.entry(*parent).or_default().push(event.id);
             self.inn.entry(event.id).or_default().push(*parent);
         }
-        // otimizacao-20m §3.4/§3.7 (conferido em 2026-10-02): um `format!`
-        // por atributo por evento, mesmo quando a chave já existia. A chave é
-        // montada num buffer reutilizado e só é alocada como `String` própria
-        // na primeira vez que o par campo=valor aparece.
-        let mut chave = String::new();
-        for (k, v) in &event.attrs {
-            if atributo_interno(k) {
-                continue;
-            }
-            chave.clear();
-            chave.push_str(k);
-            chave.push('=');
-            chave.push_str(v);
-            if let Some(mut bitmap) = self.attr_idx.get_mut(chave.as_str()) {
-                bitmap.insert(internal);
-            } else {
-                self.attr_idx
-                    .entry(chave.clone())
-                    .or_default()
-                    .insert(internal);
-            }
-        }
+        // Os atributos do episódio NÃO são indexados aqui (issue #49): quem
+        // responde (campo, valor) é o AttrIndex. Indexá-los outra vez, com
+        // chave String por valor distinto, era a maior fatia dos ~255
+        // B/registo que este grafo custava na carga de 20M.
         self.watermark = self.watermark.max(lsn); // avanço-só (entrega fora de ordem)
     }
 
@@ -348,14 +536,17 @@ impl View for GraphIndex {
     /// Os filhos de um registo que saiu continuam a apontar para ele: é a mesma
     /// resposta que dá um pai que nunca se gravou.
     fn esquecer(&mut self, saem: &Intervalos) -> bool {
+        // Os números internos são a ordem de chegada, sem buracos.
+        let (mut ficam, mut lsns) = (Vec::new(), Vec::new());
         let mut fora = std::collections::HashSet::new();
-        self.lsn_of.retain(|id, lsn| {
-            let sai = saem.contem(*lsn);
-            if sai {
+        for (id, lsn) in self.dense.events().iter().zip(&self.lsn_por_denso) {
+            if *lsn != LSN_DESCONHECIDO && saem.contem(*lsn) {
                 fora.insert(*id);
+            } else {
+                ficam.push(*id);
+                lsns.push(*lsn);
             }
-            !sai
-        });
+        }
         if fora.is_empty() {
             return true;
         }
@@ -370,37 +561,8 @@ impl View for GraphIndex {
                 self.out.remove_if(&pai, |_, filhos| filhos.is_empty());
             }
         }
-        // Os números internos são a ordem de chegada, sem buracos.
-        let mut novos = Vec::with_capacity(self.dense.len());
-        let ficam: Vec<EventId> = self
-            .dense
-            .events()
-            .iter()
-            .filter(|id| {
-                let fica = !fora.contains(*id);
-                novos.push(fica.then_some(()));
-                fica
-            })
-            .copied()
-            .collect();
-        let mut n = 0u32;
-        let novos: Vec<Option<u32>> = novos
-            .into_iter()
-            .map(|fica| {
-                fica.map(|()| {
-                    n += 1;
-                    n - 1
-                })
-            })
-            .collect();
-        self.attr_idx.retain(|_, b| {
-            *b = b
-                .iter()
-                .filter_map(|i| novos.get(i as usize).copied().flatten())
-                .collect();
-            !b.is_empty()
-        });
         self.dense = dense_map::DenseEntityMap::from_events(ficam);
+        self.lsn_por_denso = lsns;
         true
     }
 
@@ -449,55 +611,31 @@ mod tests {
         }
     }
 
+    /// Atributos já não são estado do grafo (issue #49): diferir só em
+    /// atributos — incluindo os internos do envelope — dá o mesmo
+    /// `state_hash`; diferir em arestas continua a dar hash diferente.
     #[test]
-    fn state_hash_detects_property_index_changes() {
+    fn state_hash_ignora_atributos_e_detecta_arestas() {
         let mut event = Episode::new("x", EventKind::Observation, vec![]);
         let mut a = GraphIndex::new();
         a.apply(0, &event);
         event.attrs.insert("role".into(), "admin".into());
-        let mut b = GraphIndex::new();
-        b.apply(0, &event);
-        assert_ne!(a.state_hash(), b.state_hash());
-    }
-
-    /// Atributos internos do envelope ficam fora do `attr_idx`; um checkpoint
-    /// antigo que os tenha volta com o mesmo estado (e `state_hash`) que um
-    /// rebuild a partir do log faria hoje.
-    #[test]
-    fn atributos_internos_ficam_fora_do_indice_de_propriedades() {
-        let mut event = Episode::new("x", EventKind::Observation, vec![]);
-        event.attrs.insert("role".into(), "admin".into());
         event
             .attrs
             .insert("__heraclitus_idempotency_key".into(), "pedido-1".into());
-        event
-            .attrs
-            .insert("__heraclitus_idempotency_hash".into(), "ab".repeat(32));
-        let mut g = GraphIndex::new();
-        g.apply(0, &event);
-        assert_eq!(g.attr_idx.len(), 1);
-        assert_eq!(g.filter_eq("role", "admin").len(), 1);
-        assert!(g
-            .filter_eq("__heraclitus_idempotency_key", "pedido-1")
-            .is_empty());
+        let mut b = GraphIndex::new();
+        b.apply(0, &event);
+        assert_eq!(a.state_hash(), b.state_hash());
+        assert_eq!(a.len(), b.len());
 
-        // Checkpoint "antigo": o mesmo grafo com os pares internos indexados.
-        let dir = tempfile::tempdir().unwrap();
-        let mut antigo = GraphIndex::new();
-        antigo.apply(0, &event);
-        antigo
-            .attr_idx
-            .entry("__heraclitus_idempotency_key=pedido-1".into())
-            .or_default()
-            .insert(0);
-        antigo.checkpoint(dir.path()).unwrap();
-        let mut restaurado = GraphIndex::new();
-        assert!(restaurado.restore(dir.path()).unwrap());
-        assert_eq!(restaurado.state_hash(), g.state_hash());
+        let mut filho = Episode::new("x", EventKind::Observation, b"f".to_vec());
+        filho.parents.push(event.id);
+        b.apply(1, &filho);
+        assert_ne!(a.state_hash(), b.state_hash());
     }
 
     #[test]
-    fn adjacency_and_attrs() {
+    fn adjacency_e_lsn() {
         let mut g = GraphIndex::new();
         let mut a = Episode::new("x", EventKind::Observation, b"a".to_vec());
         a.attrs.insert("topic".into(), "rivers".into());
@@ -509,9 +647,40 @@ mod tests {
         assert_eq!(g.children(&a.id), vec![b.id]);
         assert_eq!(g.parents(&b.id), vec![a.id]);
         assert_eq!(g.ancestors(&b.id, 3), vec![a.id]);
-        assert!(g
-            .filter_eq("topic", "rivers")
-            .contains(g.internal_id(&a.id).unwrap()));
+        assert_eq!(g.internal_id(&a.id), Some(0));
+        assert_eq!(g.internal_id(&b.id), Some(1));
+        assert_eq!(g.event_of_internal(1), Some(b.id));
+        assert_eq!(g.lsn_of(&a.id), Some(0));
+        assert_eq!(g.lsn_of(&b.id), Some(1));
+        assert_eq!(g.lsn_of(&EventId::new()), None);
+    }
+
+    /// Entrega fora de ordem e reaplicação: o id denso segue a ordem de
+    /// chegada, o primeiro LSN ganha, arestas não duplicam e o watermark só
+    /// avança.
+    #[test]
+    fn apply_fora_de_ordem_e_idempotente() {
+        let a = Episode::new("x", EventKind::Observation, b"a".to_vec());
+        let mut b = Episode::new("x", EventKind::Observation, b"b".to_vec());
+        b.parents.push(a.id);
+
+        let mut g = GraphIndex::new();
+        g.apply(10, &a);
+        g.apply(5, &b);
+        assert_eq!(g.internal_id(&a.id), Some(0));
+        assert_eq!(g.internal_id(&b.id), Some(1));
+        assert_eq!(g.lsn_of(&a.id), Some(10));
+        assert_eq!(g.lsn_of(&b.id), Some(5));
+        assert_eq!(g.watermark(), 10);
+
+        g.apply(11, &b);
+        g.apply(12, &a);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g.children(&a.id), vec![b.id], "aresta não duplica");
+        assert_eq!(g.parents(&b.id), vec![a.id]);
+        assert_eq!(g.lsn_of(&a.id), Some(10), "primeiro LSN ganha");
+        assert_eq!(g.lsn_of(&b.id), Some(5));
+        assert_eq!(g.watermark(), 12);
     }
 
     /// Build a small causal DAG once (stable ids reused across replays).
@@ -572,5 +741,105 @@ mod tests {
         // must hash equal regardless of internal DashMap bucket layout.
         let eps = dag();
         assert_eq!(hydrate(&eps).state_hash(), hydrate(&eps).state_hash());
+    }
+
+    /// Round-trip do checkpoint novo: restore reproduz hash, adjacência,
+    /// ids densos, LSNs e watermark do original — e o mesmo hash que um
+    /// rebuild do log.
+    #[test]
+    fn checkpoint_roundtrip_reproduz_estado() {
+        let eps = dag();
+        let g = hydrate(&eps);
+        let dir = tempfile::tempdir().unwrap();
+        g.checkpoint(dir.path()).unwrap();
+
+        let mut restaurado = GraphIndex::new();
+        assert!(restaurado.restore(dir.path()).unwrap());
+        assert_eq!(restaurado.state_hash(), g.state_hash());
+        assert_eq!(restaurado.len(), g.len());
+        assert_eq!(restaurado.watermark(), g.watermark());
+        for (i, e) in eps.iter().enumerate() {
+            assert_eq!(restaurado.internal_id(&e.id), Some(i as u32));
+            assert_eq!(restaurado.lsn_of(&e.id), Some(i as u64));
+            assert_eq!(restaurado.parents(&e.id), g.parents(&e.id));
+            assert_eq!(restaurado.children(&e.id), g.children(&e.id));
+        }
+    }
+
+    /// O formato antigo, tal como o código anterior o escrevia: `attr`
+    /// populado (aqui com bytes que nem bitmap roaring válido são — já
+    /// ninguém os lê) e `lsn_of` como pares. Restaurar descarta o `attr`,
+    /// espalha os pares para o vetor denso e chega ao mesmo estado (e
+    /// `state_hash`) que um rebuild. Pares fora de ordem, um evento sem
+    /// par e um par de evento desconhecido incluídos de propósito.
+    #[test]
+    fn checkpoint_antigo_com_attr_populado_restaura_descartando() {
+        #[derive(serde::Serialize)]
+        struct SnapshotAntigo {
+            out: Vec<(EventId, Vec<EventId>)>,
+            inn: Vec<(EventId, Vec<EventId>)>,
+            attr: Vec<(String, Vec<u8>)>,
+            by_internal: Vec<EventId>,
+            lsn_of: Vec<(EventId, Lsn)>,
+            watermark: Lsn,
+        }
+
+        let mut eps = dag();
+        eps[0].attrs.insert("topic".into(), "rivers".into());
+        eps[0]
+            .attrs
+            .insert("__heraclitus_idempotency_key".into(), "pedido-1".into());
+        let g = hydrate(&eps);
+        let pares = |mapa: &DashMap<EventId, Vec<EventId>>| {
+            mapa.iter()
+                .map(|e| (*e.key(), e.value().clone()))
+                .collect::<Vec<_>>()
+        };
+        let antigo = SnapshotAntigo {
+            out: pares(&g.out),
+            inn: pares(&g.inn),
+            attr: vec![
+                ("topic=rivers".into(), vec![0xff, 0x00, 0x13]),
+                (
+                    "__heraclitus_idempotency_key=pedido-1".into(),
+                    vec![1, 2, 3],
+                ),
+                ("sensor=sensor-511".into(), Vec::new()),
+            ],
+            by_internal: g.dense.events().to_vec(),
+            // Fora de ordem, sem o par de eps[3], e com um desconhecido.
+            lsn_of: vec![
+                (eps[2].id, 2),
+                (eps[0].id, 0),
+                (EventId::new(), 99),
+                (eps[1].id, 1),
+            ],
+            watermark: 3,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        heraclitus_views::ckpt::save(dir.path(), "graph", &antigo).unwrap();
+
+        let mut restaurado = GraphIndex::new();
+        assert!(restaurado.restore(dir.path()).unwrap());
+        assert_eq!(restaurado.state_hash(), g.state_hash());
+        assert_eq!(restaurado.len(), 4);
+        assert_eq!(restaurado.watermark(), 3);
+        assert_eq!(restaurado.lsn_of(&eps[0].id), Some(0));
+        assert_eq!(restaurado.lsn_of(&eps[1].id), Some(1));
+        assert_eq!(restaurado.lsn_of(&eps[2].id), Some(2));
+        assert_eq!(restaurado.lsn_of(&eps[3].id), None, "sem par, sem LSN");
+        assert_eq!(restaurado.children(&eps[0].id), g.children(&eps[0].id));
+        assert_eq!(restaurado.parents(&eps[2].id), g.parents(&eps[2].id));
+
+        // E o checkpoint seguinte, já no formato novo (attr vazio, pares
+        // gerados do vetor denso), preserva inclusive a ausência do LSN de
+        // eps[3]: o sentinela não vira par no ficheiro.
+        let dir2 = tempfile::tempdir().unwrap();
+        restaurado.checkpoint(dir2.path()).unwrap();
+        let mut outra_vez = GraphIndex::new();
+        assert!(outra_vez.restore(dir2.path()).unwrap());
+        assert_eq!(outra_vez.state_hash(), g.state_hash());
+        assert_eq!(outra_vez.lsn_of(&eps[2].id), Some(2));
+        assert_eq!(outra_vez.lsn_of(&eps[3].id), None);
     }
 }

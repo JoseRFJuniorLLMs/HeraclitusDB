@@ -44,9 +44,9 @@
 
 use std::path::{Path, PathBuf};
 
-use heraclitus_core::runtime::is_object_store_location;
+use heraclitus_core::runtime::{is_object_store_location, DatabaseManifest};
 use heraclitus_core::HeraclitusError;
-use heraclitus_log::v6::gc::{classify_compaction, CompactionClass};
+use heraclitus_log::v6::gc::{classify_compaction, CompactionClass, PinRegistry};
 use heraclitus_log::v6::packed::PackOptions;
 use heraclitus_log::v6::packer::repack_segment;
 use heraclitus_log::v6::{persisted_record_hash, physical_digest, PackReceipt};
@@ -267,6 +267,45 @@ impl ColdTierV6 {
     /// Remove também o `.hrki` da mesma geração, quando existe: o sidecar
     /// indexa offsets dentro de bytes que deixaram de existir e não serve mais
     /// ninguém. O Parquet **não** é tocado — §176 dá-o às regras do lakehouse.
+    /// Como [`Self::collect_cold_locations`], mas revalida cada localização
+    /// contra o manifesto ACTUAL e os pins antes de apagar.
+    ///
+    /// Auditoria 2027-01-01: a recolha física confiava totalmente na lista
+    /// do chamador. Uma lista velha (gerada antes de um legal hold, de uma
+    /// geração voltar a ser referenciada, ou com um leitor pinado) apagava
+    /// na mesma. Aqui, uma localização que o manifesto ainda referencia,
+    /// cujo segmento está sob legal hold, ou com pin activo, recusa a
+    /// passagem inteira antes de qualquer DELETE.
+    pub async fn collect_cold_locations_checked(
+        &self,
+        locations: &[String],
+        manifest: &DatabaseManifest,
+        pins: &PinRegistry,
+    ) -> Result<ColdCollectReport, HeraclitusError> {
+        for location in locations {
+            let key = GenerationKey::parse(location)?;
+            if pins.count(key.segment_id, key.generation) > 0 {
+                return Err(corrupt(format!(
+                    "`{location}` tem leitor pinado; recolha recusada"
+                )));
+            }
+            for segmento in &manifest.segments_v2 {
+                if segmento.segment_id == key.segment_id && segmento.retention.legal_hold {
+                    return Err(corrupt(format!(
+                        "`{location}`: segmento {} sob legal hold; recolha recusada",
+                        key.segment_id
+                    )));
+                }
+                if segmento.generations.iter().any(|g| g.location == *location) {
+                    return Err(corrupt(format!(
+                        "`{location}` ainda é referenciada pelo manifesto; recolha recusada"
+                    )));
+                }
+            }
+        }
+        self.collect_cold_locations(locations).await
+    }
+
     pub async fn collect_cold_locations(
         &self,
         locations: &[String],
@@ -362,6 +401,96 @@ mod tests {
             .collect_cold_locations(&["cold/00000000000000000007.hrkl".into()])
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn recolha_revalidada_recusa_legal_hold_pin_e_referencia() {
+        // Auditoria 2027-01-01: GC físico confiava na lista do chamador.
+        use heraclitus_core::runtime::CompressionCodec;
+        use heraclitus_core::runtime::{
+            GenerationState, PhysicalGeneration, PhysicalLayout, RetentionPolicy,
+            SegmentDescriptorV2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let tier = ColdTierV6::open_local(dir.path()).unwrap();
+        let key = GenerationKey::new([0xAB; 16], 3, [0xCD; 32], 2);
+        let location = key.segment_path().to_string();
+        tier.store
+            .put(&key.segment_path(), vec![1, 2, 3].into())
+            .await
+            .unwrap();
+        let segmento = |legal_hold: bool, referenciada: bool| SegmentDescriptorV2 {
+            segment_id: 3,
+            first_lsn: 0,
+            last_lsn: 9,
+            record_count: 10,
+            canonical_codec: 1,
+            logical_root: [0xCD; 32],
+            min_hlc: 0,
+            max_hlc: 0,
+            active_generation: 2,
+            generations: if referenciada {
+                vec![PhysicalGeneration {
+                    generation: 2,
+                    layout: PhysicalLayout::Packed,
+                    compression: CompressionCodec::Zstd,
+                    location: location.clone(),
+                    physical_size: 3,
+                    physical_digest: [0; 32],
+                    state: GenerationState::Active,
+                    created_hlc: 0,
+                    verified_hlc: 0,
+                    superseded_hlc: 0,
+                    verified_copies: 1,
+                }]
+            } else {
+                Vec::new()
+            },
+            hrki: None,
+            parquet: None,
+            retention: RetentionPolicy {
+                legal_hold,
+                ..Default::default()
+            },
+        };
+        let pins = PinRegistry::new();
+        for manifest in [
+            DatabaseManifest {
+                segments_v2: vec![segmento(true, false)],
+                ..Default::default()
+            },
+            DatabaseManifest {
+                segments_v2: vec![segmento(false, true)],
+                ..Default::default()
+            },
+        ] {
+            assert!(tier
+                .collect_cold_locations_checked(std::slice::from_ref(&location), &manifest, &pins)
+                .await
+                .is_err());
+        }
+        // Pin activo também recusa, mesmo sem manifesto a referenciar.
+        let _guard = pins.pin(3, 2);
+        assert!(tier
+            .collect_cold_locations_checked(
+                std::slice::from_ref(&location),
+                &DatabaseManifest::default(),
+                &pins
+            )
+            .await
+            .is_err());
+        drop(_guard);
+        // Nada foi apagado nas recusas; sem bloqueios, recolhe.
+        assert!(tier.store.head(&key.segment_path()).await.is_ok());
+        let r = tier
+            .collect_cold_locations_checked(
+                std::slice::from_ref(&location),
+                &DatabaseManifest::default(),
+                &pins,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.removed, vec![location]);
     }
 
     #[tokio::test]

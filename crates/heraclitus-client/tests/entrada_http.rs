@@ -22,7 +22,7 @@ impl Http {
             format!("Authorization: Bearer {}\r\n", token(self.quem))
         };
         let pedido = format!(
-            "{linha} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
+            "{linha} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
             corpo.len()
         );
         s.write_all(pedido.as_bytes()).await.unwrap();
@@ -207,7 +207,7 @@ async fn administra_e_segue_o_log() {
     }
     let mut l = tokio::net::TcpStream::connect(&s.rest).await.unwrap();
     let pedido = format!(
-        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n",
+        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
         token("leitor")
     );
     l.write_all(pedido.as_bytes()).await.unwrap();

@@ -235,6 +235,20 @@ struct SmMeta {
 /// views derivadas de forma SÍNCRONA com o apply, preservando read-your-writes.
 pub type ApplyHook = Arc<dyn Fn(heraclitus_core::Lsn, &Episode) + Send + Sync>;
 
+/// Barreira do host executada à volta de (avaliar condições + gravar no
+/// log + hook de indexação), como um todo.
+///
+/// Auditoria recursiva 2027-01-01 (#8): o hook de indexação corria sem a
+/// barreira que o append local segura (`index_gate` do Engine). Um
+/// rebuild/shred/checkpoint concorrente podia cair entre o episódio
+/// entrar no log e ser indexado: o rebuild aplicava-o a partir do log e
+/// o hook aplicava-o outra vez (activation duplicada, attr a perder
+/// episódios no shred). Só pôr a barreira no hook não fecha a janela —
+/// tem de cobrir o append também, e é a máquina de estados quem sabe
+/// onde ele começa. O callback recebe o trabalho e corre-o sob a
+/// barreira que o host escolher.
+pub type ApplyGate = Arc<dyn Fn(&mut dyn FnMut()) + Send + Sync>;
+
 /// Quem responde "a condição verifica-se agora?" no apply. Todos os nós têm de
 /// dar a mesma resposta sobre o mesmo log.
 pub type ConditionHook = Arc<
@@ -252,6 +266,22 @@ pub type Aplicado = tokio::sync::watch::Receiver<Option<Option<LogId<NodeId>>>>;
 /// condição dela já não se verificava.
 const RECUSADA: u64 = u64::MAX - 1;
 
+/// A condição tem forma que o índice de atributos sabe avaliar? Espelha
+/// `valor_indexavel` do index-attr (valores saltados pelo ingest e o
+/// limite de comprimento) e a validação de entrada do servidor — sem
+/// depender do crate do índice. O campo da chave de idempotência é a
+/// exceção: o índice guarda-o sempre, mesmo com valor "true"/"0".
+fn condicao_avaliavel(c: &heraclitus_core::condicao::Condicao) -> bool {
+    const SALTADOS: &[&str] = &["", "0", "-1", "nao", "sim", "true", "false", "null", "none"];
+    if c.atributo.is_empty() || c.valor.is_empty() || c.valor != c.valor.trim() {
+        return false;
+    }
+    if c.atributo == "__heraclitus_idempotency_key" {
+        return c.valor.len() <= 80;
+    }
+    c.valor.len() <= 80 && !SALTADOS.iter().any(|v| v.eq_ignore_ascii_case(&c.valor))
+}
+
 #[derive(Clone)]
 pub struct EpisodeStateMachine {
     log: Arc<AnyLog>,
@@ -259,6 +289,7 @@ pub struct EpisodeStateMachine {
     sm_dir: Option<std::path::PathBuf>,
     on_apply: Option<ApplyHook>,
     on_condition: Option<ConditionHook>,
+    on_gate: Option<ApplyGate>,
     /// Directório temporário dos snapshots da máquina em memória (sem
     /// `sm_dir`), criado no primeiro uso e apagado quando a máquina morre.
     snapshots_tmp: Arc<Mutex<Option<tempfile::TempDir>>>,
@@ -274,6 +305,7 @@ impl EpisodeStateMachine {
             sm_dir: None,
             on_apply: None,
             on_condition: None,
+            on_gate: None,
             snapshots_tmp: Arc::default(),
             aplicado: Arc::new(tokio::sync::watch::Sender::new(Some(None))),
         }
@@ -294,6 +326,29 @@ impl EpisodeStateMachine {
     pub fn with_apply_hook(mut self, hook: ApplyHook) -> Self {
         self.on_apply = Some(hook);
         self
+    }
+
+    /// Regista a barreira do host (ver [`ApplyGate`]).
+    pub fn with_apply_gate(mut self, gate: ApplyGate) -> Self {
+        self.on_gate = Some(gate);
+        self
+    }
+
+    /// Corre `trabalho` sob a barreira do host, se houver.
+    fn sob_gate<T>(&self, trabalho: impl FnOnce() -> T) -> T {
+        match &self.on_gate {
+            None => trabalho(),
+            Some(gate) => {
+                let mut trabalho = Some(trabalho);
+                let mut resultado = None;
+                gate(&mut || {
+                    if let Some(t) = trabalho.take() {
+                        resultado = Some(t());
+                    }
+                });
+                resultado.expect("a barreira tem de correr o trabalho uma vez")
+            }
+        }
     }
 
     /// Máquina DURÁVEL: recupera `(applied, membership, normals)` do sidecar em
@@ -365,6 +420,7 @@ impl EpisodeStateMachine {
             log,
             on_apply: None,
             on_condition: None,
+            on_gate: None,
             state: Arc::new(Mutex::new(SmState {
                 applied: meta.applied,
                 membership: meta.membership,
@@ -485,8 +541,15 @@ impl EpisodeStateMachine {
         Ok(())
     }
 
-    /// Aplica um lote: todos os episódios, seguidos, ou nenhum.
+    /// Aplica um lote: todos os episódios, seguidos, ou nenhum. Condições,
+    /// gravação e indexação correm sob a barreira do host (ver
+    /// [`ApplyGate`]): sem ela, um rebuild/shred entre avaliar a condição
+    /// e indexar decidia sobre um índice e gravava sobre outro.
     fn aplicar_lote(&self, st: &mut SmState, bytes: &[u8]) -> Result<u64, String> {
+        self.sob_gate(|| self.aplicar_lote_sem_gate(st, bytes))
+    }
+
+    fn aplicar_lote_sem_gate(&self, st: &mut SmState, bytes: &[u8]) -> Result<u64, String> {
         let (mut episodios, condicoes, relogio) = decode_lote(bytes)?;
         let (Some(primeiro), n) = (episodios.first().map(|e| e.id), episodios.len() as u64) else {
             return Ok(RECUSADA);
@@ -506,6 +569,18 @@ impl EpisodeStateMachine {
             return Ok(inicio);
         }
         for c in &condicoes {
+            // Auditoria recursiva 2027-01-01 (#8): condição que o índice
+            // não sabe avaliar só era recusada à entrada do pedido. Já
+            // comitada no raft-log (líder antigo, AppendEntries injetado),
+            // o hook lia "não existe" em todos os nós e gravava por cima
+            // da condição — ou, a errar, parava todos os nós para sempre.
+            // A forma é função determinística da entrada, logo recusar
+            // aqui decide igual em todos os nós e não envenena a fila.
+            // Um erro do hook por causa local/transitória continua fatal
+            // de propósito: recusar nesse caso divergiria os nós.
+            if !condicao_avaliavel(c) {
+                return Ok(RECUSADA);
+            }
             let avaliar = self
                 .on_condition
                 .as_ref()
@@ -525,7 +600,9 @@ impl EpisodeStateMachine {
         }
         match <[Episode; 1]>::try_from(episodios) {
             // Um só não precisa de nada que os formatos antigos não tenham.
-            Ok(so) => self.gravar(lsn, Vec::from(so))?,
+            // Já sob a barreira (aplicar_lote): sem gate outra vez, que um
+            // RwLock de leitura recursivo pode encravar com um escritor à espera.
+            Ok(so) => self.gravar_sem_gate(lsn, Vec::from(so))?,
             Err(episodios) => {
                 let gravados = self
                     .log
@@ -544,7 +621,16 @@ impl EpisodeStateMachine {
 
     /// Grava episódios seguidos, já carimbados, e avisa o hook. Quem confirma que
     /// estão no disco é o `persist_sm_meta`, no fim: até lá o raft-log tem-nos.
+    /// Append + hook sob a barreira do host (ver [`ApplyGate`]).
     fn gravar(&self, lsn: heraclitus_core::Lsn, episodios: Vec<Episode>) -> Result<(), String> {
+        self.sob_gate(|| self.gravar_sem_gate(lsn, episodios))
+    }
+
+    fn gravar_sem_gate(
+        &self,
+        lsn: heraclitus_core::Lsn,
+        episodios: Vec<Episode>,
+    ) -> Result<(), String> {
         match self.log.so_v6() {
             Ok(l) => {
                 let gravados = l
@@ -2391,5 +2477,36 @@ mod tests {
         assert_eq!(*ts_de(&src_log).last().unwrap(), ms(104) + 1);
         assert_eq!(ts_de(&dst_log), ts_de(&src_log));
         assert!(logs_equivalent(&src_log, &dst_log).unwrap());
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): uma condição que o índice não
+    /// sabe avaliar (`valor = "true"`, saltado pelo ingest) só era recusada
+    /// à entrada do pedido. Uma entrada assim já comitada no raft-log (líder
+    /// antigo, ou AppendEntries injetado) era avaliada pelo hook como
+    /// "não existe" em todos os nós e gravava — ou, com o hook a errar,
+    /// parava todos os nós para sempre (entrada venenosa). A forma inválida
+    /// é função determinística da entrada: recusa-se no apply, igual em
+    /// todos os nós, e a entrada seguinte aplica.
+    #[tokio::test]
+    async fn condicao_inavaliavel_e_recusada_no_apply_sem_envenenar() {
+        let (_dir, log) = log_temporario();
+        let mut sm =
+            EpisodeStateMachine::new(log.clone()).with_condition_hook(Arc::new(|_| Ok(true)));
+        let condicao = heraclitus_core::condicao::Condicao {
+            atributo: "doc_id".into(),
+            valor: "true".into(),
+            ultimo: None,
+            alcance: Vec::new(),
+        };
+        let lote = lote_bytes(&[ep(1)], &[condicao]).unwrap();
+        let resp = sm.apply(vec![normal(1, lote)]).await.unwrap();
+        assert_eq!(resp, vec![RECUSADA], "lote com condição inavaliável gravou");
+        assert_eq!(log.head(), 0);
+        // Não envenena: a entrada seguinte aplica normalmente.
+        let resp = sm
+            .apply(vec![normal(2, episode_bytes(&ep(2)))])
+            .await
+            .unwrap();
+        assert_eq!(resp, vec![0]);
+        assert_eq!(log.head(), 1);
     }
 }

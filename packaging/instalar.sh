@@ -17,7 +17,7 @@ set -eu
 umask 022
 
 REPO=https://github.com/JoseRFJuniorLLMs/HeraclitusDB
-PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake"
+PROGRAMAS="heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake"
 edicao="" painel=false versao="" arquivo="" pasta="" remover=false
 
 diga() { printf '%s\n' "$*"; }
