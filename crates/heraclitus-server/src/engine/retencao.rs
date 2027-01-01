@@ -494,9 +494,14 @@ mod tests {
     use heraclitus_query::execute;
 
     fn abrir(dir: &std::path::Path) -> Engine {
+        abrir_cifrada(dir, false)
+    }
+
+    fn abrir_cifrada(dir: &std::path::Path, cifrada: bool) -> Engine {
         Engine::open(&HeraclitusConfig {
             data_dir: dir.into(),
             audit_admin: true,
+            encryption_at_rest: cifrada,
             ..Default::default()
         })
         .unwrap()
@@ -635,22 +640,41 @@ mod tests {
     }
 
     /// Com muitos registos o índice de atributos passa para ficheiros próprios, que o
-    /// checkpoint não reescreve.
+    /// checkpoint não reescreve. Numa base que cifra vão cifrados, com uma chave que
+    /// continua viva: o que sai tem de sair deles também.
     #[test]
     fn os_indices_em_disco_tambem_perdem_o_que_sai() {
+        perdem_o_que_sai(false);
+        perdem_o_que_sai(true);
+    }
+
+    fn perdem_o_que_sai(cifrada: bool) {
         let dir = tempfile::tempdir().unwrap();
         let views = dir.path().join("views");
         let no_disco = |texto: &str| {
+            use heraclitus_views::ckpt::{chave_de, SealedReader};
+            use std::io::Read;
+            let tem = |b: &[u8]| b.windows(texto.len()).any(|w| w == texto.as_bytes());
             std::fs::read_dir(&views)
                 .unwrap()
                 .map(|f| f.unwrap().path())
                 .filter(|p| p.is_file())
                 .any(|p| {
-                    let bytes = std::fs::read(p).unwrap();
-                    bytes.windows(texto.len()).any(|w| w == texto.as_bytes())
+                    let bytes = std::fs::read(&p).unwrap();
+                    let nome = p.file_name().unwrap().to_string_lossy();
+                    if !cifrada || !nome.starts_with("attr_") {
+                        return tem(&bytes);
+                    }
+                    assert!(!tem(&bytes), "{texto} em claro em {nome}");
+                    let chave = chave_de(&views).unwrap();
+                    let mut claro = Vec::new();
+                    SealedReader::new(&bytes[..], &chave, &nome)
+                        .and_then(|mut r| r.read_to_end(&mut claro))
+                        .unwrap();
+                    tem(&claro)
                 })
         };
-        let e = abrir(dir.path());
+        let e = abrir_cifrada(dir.path(), cifrada);
         for n in 0..30 {
             e.append(registo(if n % 2 == 0 { "Sessao" } else { "Processo" }, n))
                 .unwrap();
@@ -671,14 +695,14 @@ mod tests {
         drop(e);
 
         // O arranque antes de o disco estar limpo, e depois de estar.
-        let e = abrir(dir.path());
+        let e = abrir_cifrada(dir.path(), cifrada);
         assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
         assert!(no_disco("p-24"));
         assert_eq!(e.apagar_descartados().unwrap().unwrap().registos, 16);
         assert!(!no_disco("p-24") && !no_disco("chave-da-sessao"));
         assert!(no_disco("p-25"));
         drop(e);
-        let e = abrir(dir.path());
+        let e = abrir_cifrada(dir.path(), cifrada);
         assert_eq!((quantos(&e, "Sessao"), quantos(&e, "Processo")), (0, 15));
         let v = execute("MATCH (n) WHERE n.processo = \"p-25\" RETURN n", &e).unwrap();
         assert_eq!(v.as_array().map_or(0, Vec::len), 1);

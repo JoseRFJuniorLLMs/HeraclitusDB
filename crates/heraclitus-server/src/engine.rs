@@ -751,10 +751,13 @@ impl Engine {
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;
-            heraclitus_views::ckpt::definir_chave(
-                &config.data_dir.join("views"),
-                Some(ks.derived_state_key()?),
-            );
+            // Um apagamento que uma queda deixou a meio acaba aqui, chave incluída: o
+            // que ainda houver do índice e das views anteriores deixa de se abrir.
+            let chave = match privacy_rebuild {
+                true => ks.rotate_derived_state_key()?,
+                false => ks.derived_state_key()?,
+            };
+            heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), Some(chave));
         } else {
             heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), None);
         }
@@ -797,7 +800,7 @@ impl Engine {
         let (mut attr_indice, attr_estado) = if privacy_rebuild {
             // Rebuild forçado não chega a ler ficheiro nenhum: nada a
             // reportar (e nada a avisar — a lentidão foi pedida).
-            (AttrIndex::new(), AberturaCheckpoint::Ausente)
+            (AttrIndex::vazio_em(&attr_dir), AberturaCheckpoint::Ausente)
         } else {
             AttrIndex::open_reportando(&attr_dir)
         };
@@ -2968,7 +2971,7 @@ impl Engine {
             views.checkpoint()?;
         }
 
-        let mut rebuilt = AttrIndex::new();
+        let mut rebuilt = AttrIndex::vazio_em(&self.attr_dir);
         let head = self.log.head();
         let mut cur = 0u64;
         while cur <= head {
@@ -2983,9 +2986,11 @@ impl Engine {
             }
             cur = last.saturating_add(1);
         }
-        rebuilt.save(&self.attr_dir)?;
         rebuilt.selar_por_fora();
         *self.attr.write().unwrap() = rebuilt;
+        // Só depois de o antigo deixar de responder: gravar apaga os segmentos
+        // dele, que ainda têm o que se acabou de apagar.
+        self.attr.read().unwrap().save(&self.attr_dir)?;
         // Este é o único caminho que reconstrói AMBOS os lados do estado
         // derivado a partir do LSN 0 (views logo acima, índice de atributos
         // aqui): depois dele nada está incompleto e os checkpoints voltam a ser

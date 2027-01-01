@@ -4,7 +4,8 @@
 //! pode ter gigabytes. Aqui o texto vai em pedaços de 64 KiB, cada um com a sua
 //! tag, no esquema STREAM: o contador entra no nonce, portanto trocar, repetir
 //! ou retirar pedaços falha, e o último leva uma marca, portanto truncar
-//! também. O leitor só entrega bytes já autenticados.
+//! também. O leitor só entrega bytes já autenticados. [`SealedFile`] lê o mesmo
+//! ficheiro por posição e decifra só os pedaços em que toca.
 //!
 //! ```text
 //! "HRKLSTR1" | sal (32) | pedaço (64 KiB + 16) ... | último (0..=64 KiB + 16)
@@ -15,11 +16,14 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::FileExt;
 
 pub const STREAM_MAGIC: &[u8; 8] = b"HRKLSTR1";
 const PEDACO: usize = 64 << 10;
 const TAG: usize = 16;
+const CABECALHO: usize = STREAM_MAGIC.len() + 32;
 
 struct Cifra {
     aead: ChaCha20Poly1305,
@@ -40,16 +44,43 @@ impl Cifra {
         }
     }
 
+    fn do_cabecalho(
+        cabecalho: &[u8; CABECALHO],
+        chave: &[u8; 32],
+        contexto: &str,
+    ) -> io::Result<Self> {
+        let (magic, sal) = cabecalho.split_at(STREAM_MAGIC.len());
+        match sal.try_into() {
+            Ok(sal) if magic == STREAM_MAGIC => Ok(Self::nova(chave, sal, contexto)),
+            _ => Err(invalido("não é um ficheiro selado")),
+        }
+    }
+
     fn nonce(&mut self, ultimo: bool) -> io::Result<[u8; 12]> {
-        let mut n = [0u8; 12];
-        n[..8].copy_from_slice(&self.contador.to_le_bytes());
-        n[11] = u8::from(ultimo);
+        let n = nonce_de(self.contador, ultimo);
         self.contador = self
             .contador
             .checked_add(1)
             .ok_or_else(|| io::Error::other("ficheiro selado demasiado longo"))?;
         Ok(n)
     }
+
+    fn decifrar(&self, nonce: &[u8; 12], selado: &[u8]) -> io::Result<Vec<u8>> {
+        let msg = Payload {
+            msg: selado,
+            aad: &self.aad,
+        };
+        self.aead
+            .decrypt(Nonce::from_slice(nonce), msg)
+            .map_err(|_| invalido("chave errada, ou ficheiro truncado ou alterado"))
+    }
+}
+
+fn nonce_de(pedaco: u64, ultimo: bool) -> [u8; 12] {
+    let mut n = [0u8; 12];
+    n[..8].copy_from_slice(&pedaco.to_le_bytes());
+    n[11] = u8::from(ultimo);
+    n
 }
 
 /// Escritor selado. [`Self::terminar`] é obrigatório: sem ele o ficheiro fica
@@ -129,17 +160,13 @@ pub struct SealedReader<R: Read> {
 impl<R: Read> SealedReader<R> {
     /// Lê o cabeçalho. Falha com `InvalidData` se não for um ficheiro selado.
     pub fn new(mut inner: R, chave: &[u8; 32], contexto: &str) -> io::Result<Self> {
-        let mut magic = [0u8; 8];
-        let mut sal = [0u8; 32];
-        inner.read_exact(&mut magic)?;
-        if &magic != STREAM_MAGIC {
-            return Err(invalido("não é um ficheiro selado"));
-        }
-        inner.read_exact(&mut sal)?;
+        let mut cabecalho = [0u8; CABECALHO];
+        inner.read_exact(&mut cabecalho)?;
+        let cifra = Cifra::do_cabecalho(&cabecalho, chave, contexto)?;
         let adiante = ler_pedaco(&mut inner)?;
         Ok(Self {
             inner,
-            cifra: Cifra::nova(chave, &sal, contexto),
+            cifra,
             adiante,
             claro: Vec::new(),
             pos: 0,
@@ -155,17 +182,7 @@ impl<R: Read> SealedReader<R> {
         };
         let ultimo = seguinte.is_empty();
         let nonce = self.cifra.nonce(ultimo)?;
-        self.claro = self
-            .cifra
-            .aead
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &self.adiante,
-                    aad: &self.cifra.aad,
-                },
-            )
-            .map_err(|_| invalido("chave errada, ou ficheiro truncado ou alterado"))?;
+        self.claro = self.cifra.decifrar(&nonce, &self.adiante)?;
         self.pos = 0;
         self.adiante = seguinte;
         self.fim = ultimo;
@@ -184,6 +201,63 @@ impl<R: Read> Read for SealedReader<R> {
         let n = out.len().min(self.claro.len() - self.pos);
         out[..n].copy_from_slice(&self.claro[self.pos..self.pos + n]);
         self.pos += n;
+        Ok(n)
+    }
+}
+
+/// O mesmo ficheiro, lido por posição, por quantos fios forem. Cada leitura
+/// confere e decifra o pedaço em que cai. Que o ficheiro foi truncado só se sabe ao
+/// ler o último: quem precisa dessa certeza lê-o uma vez até ao fim.
+pub struct SealedFile {
+    ficheiro: File,
+    cifra: Cifra,
+    pedacos: u64,
+    len: u64,
+}
+
+impl SealedFile {
+    pub fn new(ficheiro: File, chave: &[u8; 32], contexto: &str) -> io::Result<Self> {
+        let mut cabecalho = [0u8; CABECALHO];
+        ficheiro.read_exact_at(&mut cabecalho, 0)?;
+        let cifra = Cifra::do_cabecalho(&cabecalho, chave, contexto)?;
+        let selado = ficheiro.metadata()?.len() - CABECALHO as u64;
+        let pedacos = selado.div_ceil((PEDACO + TAG) as u64);
+        let len = selado
+            .checked_sub(pedacos * TAG as u64)
+            .filter(|_| pedacos > 0)
+            .ok_or_else(|| invalido("ficheiro selado truncado"))?;
+        Ok(Self {
+            ficheiro,
+            cifra,
+            pedacos,
+            len,
+        })
+    }
+
+    /// Bytes em claro.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Como `FileExt::read_at`, sobre o conteúdo em claro. Pára no fim do pedaço.
+    pub fn read_at(&self, out: &mut [u8], pos: u64) -> io::Result<usize> {
+        if pos >= self.len || out.is_empty() {
+            return Ok(0);
+        }
+        let (i, de) = (pos / PEDACO as u64, (pos % PEDACO as u64) as usize);
+        let ultimo = i + 1 == self.pedacos;
+        let onde = i * PEDACO as u64;
+        let tamanho = (self.len - onde).min(PEDACO as u64) as usize;
+        let mut selado = vec![0u8; tamanho + TAG];
+        self.ficheiro
+            .read_exact_at(&mut selado, CABECALHO as u64 + onde + i * TAG as u64)?;
+        let claro = self.cifra.decifrar(&nonce_de(i, ultimo), &selado)?;
+        let n = out.len().min(claro.len() - de);
+        out[..n].copy_from_slice(&claro[de..de + n]);
         Ok(n)
     }
 }
@@ -252,5 +326,56 @@ mod tests {
         assert!(abrir(&s, &[8; 32], "teste").is_err());
         assert!(abrir(&s, &K, "outro").is_err());
         assert!(!s.windows(16).any(|w| w == [42u8; 16]));
+    }
+
+    #[test]
+    fn por_posicao_le_o_mesmo() {
+        let abrir = |bytes: &[u8], chave: &[u8; 32], nome: &str| {
+            let mut f = tempfile::tempfile().unwrap();
+            f.write_all(bytes).unwrap();
+            SealedFile::new(f, chave, nome)
+        };
+        let desde = |r: &SealedFile, pos: u64| {
+            let (mut lido, mut buf) = (Vec::new(), vec![0u8; 50_000]);
+            loop {
+                match r.read_at(&mut buf, pos + lido.len() as u64)? {
+                    0 => return io::Result::Ok(lido),
+                    n => lido.extend_from_slice(&buf[..n]),
+                }
+            }
+        };
+        for n in [0, 1, PEDACO - 1, PEDACO, PEDACO + 1, 3 * PEDACO + 5] {
+            let dados: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+            let selado = selar(&dados);
+            let r = abrir(&selado, &K, "teste").unwrap();
+            assert_eq!(r.len(), n as u64);
+            for de in [0, 7.min(n), n / 2, PEDACO.min(n), n] {
+                let lido = desde(&r, de as u64).unwrap();
+                assert!(lido == dados[de..], "{n} bytes, a partir de {de}");
+            }
+            if n == 0 {
+                continue;
+            }
+            // Sem o último pedaço, o anterior não tem a marca de fim.
+            let inteiros = (n - 1) / PEDACO;
+            if inteiros > 0 {
+                let corte = CABECALHO + inteiros * (PEDACO + TAG);
+                let r = abrir(&selado[..corte], &K, "teste").unwrap();
+                assert!(desde(&r, 0).is_err());
+            }
+            let mut alterado = selado.clone();
+            alterado[CABECALHO + n / 2] ^= 1;
+            assert!(desde(&abrir(&alterado, &K, "teste").unwrap(), 0).is_err());
+        }
+        let selado = selar(b"abc");
+        assert!(desde(&abrir(&selado, &[8; 32], "teste").unwrap(), 0).is_err());
+        assert!(desde(&abrir(&selado, &K, "outro").unwrap(), 0).is_err());
+        assert!(abrir(&selado[..CABECALHO], &K, "teste").is_err());
+        assert!(abrir(
+            b"HATTRSG1 em claro, e com mais de quarenta bytes",
+            &K,
+            "teste"
+        )
+        .is_err());
     }
 }

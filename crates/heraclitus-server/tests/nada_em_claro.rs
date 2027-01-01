@@ -190,3 +190,121 @@ fn o_reenvio_por_outra_credencial_e_o_mesmo_envio() {
         Err(HeraclitusError::IdempotencyConflict { .. })
     ));
 }
+/// O índice que passou do teto vai para o disco também numa base que cifra:
+/// cifrado, e sem o que depois se apaga.
+#[test]
+fn os_segmentos_do_indice_vao_cifrados_e_o_apagamento_leva_os() {
+    // Sela de quatro em quatro mil registos.
+    std::env::set_var("HERACLITUS_ATTR_RAM_MB", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let views = dir.path().join("views");
+    let segmentos = || {
+        let mut v: Vec<_> = std::fs::read_dir(&views)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("attr_seg_"))
+            .collect();
+        v.sort();
+        v
+    };
+    let conf = || HeraclitusConfig {
+        fsync: FsyncPolicy::GroupCommit { interval_ms: 50 },
+        ..config(dir.path())
+    };
+    let mais_velho = |e: &Engine, cpf: &str| {
+        let q = format!("MATCH (n) WHERE n.cpf = \"{cpf}\" RETURN n LIMIT 1");
+        let r = heraclitus_query::execute(&q, e).unwrap();
+        r.as_array().unwrap().len()
+    };
+    {
+        let e = Engine::open(&conf()).unwrap();
+        e.append(envio(0)).unwrap();
+        for i in 1..9_000 {
+            let mut outro = Episode::new("agente-2", EventKind::Custom("Envio".into()), vec![]);
+            outro.attrs.insert("cpf".into(), format!("outro-{i}"));
+            e.append_idempotent(outro, &format!("chave-000111-{i}"))
+                .unwrap();
+        }
+        e.checkpoint_attr().unwrap();
+        assert!(!segmentos().is_empty(), "pressuposto: selou");
+        assert_eq!(legiveis(dir.path()), Vec::<String>::new());
+    }
+    let e = Engine::open(&conf()).unwrap();
+    for cpf in ["000.111.222-33", "outro-1", "outro-8999"] {
+        assert_eq!(mais_velho(&e, cpf), 1, "{cpf}");
+    }
+    let (_, repetido, _) = {
+        let mut outro = Episode::new("agente-2", EventKind::Custom("Envio".into()), vec![]);
+        outro.attrs.insert("cpf".into(), "outro-5".into());
+        e.append_idempotent(outro, "chave-000111-5").unwrap()
+    };
+    assert!(repetido);
+
+    let antes = segmentos();
+    assert!(e.shred("agente-1").unwrap());
+    let depois = segmentos();
+    assert!(!depois.is_empty(), "refaz-se sem caber todo na memória");
+    assert!(depois.iter().all(|s| !antes.contains(s)));
+    assert_eq!(mais_velho(&e, "000.111.222-33"), 0);
+    assert_eq!(mais_velho(&e, "outro-1"), 1);
+    drop(e);
+    let e = Engine::open(&conf()).unwrap();
+    assert_eq!(mais_velho(&e, "000.111.222-33"), 0);
+    assert_eq!(mais_velho(&e, "outro-8999"), 1);
+}
+
+/// Uma queda a meio do apagamento, já sem a chave do titular: o arranque acaba-o. O
+/// que o índice tinha em disco sai, e a chave com que estava cifrado também.
+#[test]
+fn o_arranque_acaba_um_apagamento_e_leva_os_segmentos() {
+    std::env::set_var("HERACLITUS_ATTR_RAM_MB", "1");
+    let dir = tempfile::tempdir().unwrap();
+    let views = dir.path().join("views");
+    let conf = HeraclitusConfig {
+        fsync: FsyncPolicy::GroupCommit { interval_ms: 50 },
+        ..config(dir.path())
+    };
+    {
+        let e = Engine::open(&conf).unwrap();
+        for i in 0..9_000 {
+            let mut ep = Episode::new("agente-2", EventKind::Custom("Envio".into()), vec![]);
+            ep.attrs.insert("cpf".into(), format!("outro-{i}"));
+            e.append(if i % 100 == 0 { envio(i) } else { ep }).unwrap();
+        }
+        e.checkpoint_views().unwrap();
+        e.checkpoint_attr().unwrap();
+    }
+    let segmentos = || -> Vec<_> {
+        std::fs::read_dir(&views)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().starts_with("attr_seg_"))
+            .collect()
+    };
+    let (antes, chave) = (
+        segmentos(),
+        std::fs::read(dir.path().join("keys/derived-state.k1")).unwrap(),
+    );
+    assert!(!antes.is_empty(), "pressuposto: selou");
+    std::fs::write(views.join("privacy-rebuild-required"), "").unwrap();
+    heraclitus_crypto::KeyStore::open(dir.path().join("keys"))
+        .unwrap()
+        .shred("agente-1")
+        .unwrap();
+
+    let e = Engine::open(&conf).unwrap();
+    assert!(segmentos().iter().all(|s| !antes.contains(s)));
+    assert!(!views.join("privacy-rebuild-required").exists());
+    assert_ne!(
+        std::fs::read(dir.path().join("keys/derived-state.k1")).unwrap(),
+        chave
+    );
+    let quantos = |cpf: &str| {
+        let q = format!("MATCH (n) WHERE n.cpf = \"{cpf}\" RETURN n LIMIT 5");
+        let r = heraclitus_query::execute(&q, &e).unwrap();
+        r.as_array().unwrap().len()
+    };
+    assert_eq!((quantos("000.111.222-33"), quantos("outro-7")), (0, 1));
+}

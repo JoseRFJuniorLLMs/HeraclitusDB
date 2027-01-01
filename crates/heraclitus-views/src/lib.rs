@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 pub mod ckpt {
     use super::HeraclitusError;
     use heraclitus_crypto::stream::STREAM_MAGIC;
-    pub use heraclitus_crypto::stream::{SealedReader, SealedWriter};
+    pub use heraclitus_crypto::stream::{SealedFile, SealedReader, SealedWriter};
     use std::collections::HashMap;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};

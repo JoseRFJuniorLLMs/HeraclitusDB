@@ -823,8 +823,8 @@ flowchart TB
 - **Não divide a máquina entre os bancos.** Eles não se leem, mas partilham memória e disco. Os limites
   por cliente ajudam; para garantir recursos, rode um servidor por órgão.
 - **Não mantém todos os índices em disco.** Os de atributos ficam em arquivos, com uma parte recente na
-  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Com a
-  cifra em disco ligada, e nos módulos de busca e de grafo, os índices ficam na memória.
+  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Nos
+  módulos de busca e de grafo, os índices ficam na memória.
 - **Não substitui o seu banco relacional.** Ele fica ao lado, guardando o que aconteceu.
 
 ---
