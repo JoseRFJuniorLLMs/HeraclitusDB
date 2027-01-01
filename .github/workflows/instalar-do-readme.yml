@@ -1,0 +1,39 @@
+# Instala a versão publicada com o comando do README, em máquinas virtuais novas.
+name: Instalar pelo README
+on:
+  push:
+    branches: [teste/instalar-do-readme]
+permissions:
+  contents: read
+jobs:
+  servico:
+    strategy:
+      fail-fast: false
+      matrix:
+        maquina: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.maquina }}
+    timeout-minutes: 10
+    steps:
+      - name: O comando do README
+        run: curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
+      - name: O serviço responde, é a 6.0.0, grava, prova e aguenta um reinício
+        run: |
+          set -euxo pipefail
+          systemctl is-active heraclitusdb
+          heraclitus-server --version | grep -F "heraclitus-server 6.0.0 "
+          for p in heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private; do "$p" --version | grep -F 6.0.0; done
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
+          sudo ls -l /etc/heraclitusdb/credentials
+          set +x
+          T="$(sudo cat /etc/heraclitusdb/credentials/writer.token)"
+          test -n "$T"
+          echo "::add-mask::$T"
+          curl -fsS -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"agent_id":"teste","kind":"Ato","content":"instalado pelo README"}' http://127.0.0.1:7475/v1/events
+          echo
+          sudo systemctl restart heraclitusdb
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
+          curl -fsS -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"gql":"MATCH (n:Ato) RETURN n.content"}' http://127.0.0.1:7475/v1/query | grep -F "instalado pelo README"
+      - name: Rodar de novo só atualiza
+        run: |
+          curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
+          systemctl is-active heraclitusdb
