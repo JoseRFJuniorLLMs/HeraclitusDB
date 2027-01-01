@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package heraclitusdb é o cliente do HeraclitusDB por HTTP, sem dependências.
 package heraclitusdb
 
@@ -32,7 +34,9 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
-	causa   error
+	// RetryAfter é quanto o servidor manda esperar, se o disse.
+	RetryAfter time.Duration
+	causa      error
 }
 
 func (e *Error) Error() string { return "heraclitusdb: " + e.Message }
@@ -45,6 +49,10 @@ func (e *Error) ConditionFailed() bool { return e.Code == "condition_failed" }
 func (e *Error) Retryable() bool {
 	return e.Status == 0 || e.Status == http.StatusTooManyRequests || e.Status == http.StatusServiceUnavailable
 }
+
+// RateLimited diz se o pedido passou do limite. O servidor recusou-o sem o correr:
+// nada foi gravado.
+func (e *Error) RateLimited() bool { return e.Code == "too_many_requests" }
 
 // Expect: "o último registo cujo atributo Attr vale Value ainda é o LastLSN". Com
 // LastLSN a nil, "ainda não existe nenhum". Attr vazio é doc_id.
@@ -240,15 +248,30 @@ func (c *Client) tentar(ctx context.Context, p pedido) (*http.Response, error) {
 	}
 	defer r.Body.Close()
 	texto, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	var e struct{ Error, Message string }
+	var e struct {
+		Error, Message string
+		RetryAfterMs   int64 `json:"retry_after_ms"`
+	}
 	if json.Unmarshal(texto, &e) != nil || e.Message == "" {
 		e.Error, e.Message = "internal", r.Status+" "+string(texto)
 	}
-	return nil, &Error{Status: r.StatusCode, Code: e.Error, Message: e.Message}
+	return nil, &Error{
+		Status: r.StatusCode, Code: e.Error, Message: e.Message,
+		RetryAfter: time.Duration(e.RetryAfterMs) * time.Millisecond,
+	}
 }
 
 func dormir(ctx context.Context, tentativa int) error {
-	t := time.NewTimer(time.Duration(float64(200*time.Millisecond<<min(tentativa, 6)) * (1 + mrand.Float64())))
+	return esperar(ctx, acaso(200*time.Millisecond<<min(tentativa, 6)))
+}
+
+// acaso dá entre d e o dobro, para os clientes não voltarem todos ao mesmo tempo.
+func acaso(d time.Duration) time.Duration {
+	return time.Duration(float64(d) * (1 + mrand.Float64()))
+}
+
+func esperar(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
@@ -259,15 +282,35 @@ func dormir(ctx context.Context, tentativa int) error {
 }
 
 func (c *Client) pedir(ctx context.Context, p pedido) (*http.Response, error) {
-	for i := 0; ; i++ {
+	inicio, prazo := time.Now(), p.prazo
+	if prazo == 0 {
+		prazo = c.o.Timeout
+	}
+	for i, limitado := 0, 0; ; {
 		r, err := c.tentar(ctx, p)
 		var e *Error
-		if err == nil || p.umaVez || i >= c.o.Retries || ctx.Err() != nil || !errors.As(err, &e) || !e.Retryable() {
+		if err == nil || ctx.Err() != nil || !errors.As(err, &e) {
 			return r, err
+		}
+		// O que passou do limite não correu: repete-se sempre, até ao prazo.
+		if e.RateLimited() && c.o.Retries > 0 {
+			d := acaso(max(e.RetryAfter, 50*time.Millisecond<<min(limitado, 4)))
+			if prazo >= 0 && time.Since(inicio)+d > prazo {
+				return nil, err
+			}
+			limitado++
+			if err := esperar(ctx, d); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if p.umaVez || i >= c.o.Retries || !e.Retryable() {
+			return nil, err
 		}
 		if err := dormir(ctx, i); err != nil {
 			return nil, err
 		}
+		i++
 	}
 }
 

@@ -53,10 +53,13 @@ impl Client {
         opcoes: FileOptions,
     ) -> Result<AppendResult, tonic::Status> {
         let upload_id = opcoes.upload_id;
-        let pedido = self.req(pb::ListPartsRequest {
+        let pedido = pb::ListPartsRequest {
             upload_id: upload_id.clone(),
-        });
-        let gravadas = self.inner.list_parts(pedido).await?.into_inner().numbers;
+        };
+        let gravadas = self
+            .pedir(pedido, |mut c, p| async move { c.list_parts(p).await })
+            .await?
+            .numbers;
         let (mut resumo, mut size, mut number) = (Sha256::new(), 0u64, 0u32);
         let mut parte = Vec::with_capacity(PART_SIZE);
         loop {
@@ -70,20 +73,21 @@ impl Client {
             if gravadas.binary_search(&number).is_ok() {
                 continue;
             }
-            let pedido = self.req(pb::PutPartRequest {
+            let pedido = pb::PutPartRequest {
                 upload_id: upload_id.clone(),
                 agent_id: agent_id.into(),
                 number,
                 data: parte.clone(),
-            });
-            self.inner.put_part(pedido).await?;
+            };
+            self.pedir(pedido, |mut c, p| async move { c.put_part(p).await })
+                .await?;
         }
         let sha256 = resumo
             .finalize()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let mut pedido = self.req(pb::CompleteFileRequest {
+        let pedido = pb::CompleteFileRequest {
             upload_id,
             record: Some(opcoes.record.pedido(agent_id, &[])),
             parts: number,
@@ -91,13 +95,14 @@ impl Client {
             sha256,
             name: opcoes.name,
             media_type: opcoes.media_type,
-        });
+        };
         // Concluir relê o ficheiro inteiro no servidor: mais um minuto por GB.
         let prazo = self.request_timeout + std::time::Duration::from_secs(60 * (size >> 30));
-        pedido.set_timeout(prazo);
-        Ok(resultado(
-            self.inner.complete_file(pedido).await?.into_inner(),
-        ))
+        let mut c = self.clone().with_request_timeout(prazo);
+        let r = c
+            .pedir(pedido, |mut c, p| async move { c.complete_file(p).await })
+            .await?;
+        Ok(resultado(r))
     }
 
     /// Lê o ficheiro do registo `lsn`, a partir de `offset`. `length` 0 é até ao fim.

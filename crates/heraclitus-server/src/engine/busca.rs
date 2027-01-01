@@ -18,6 +18,29 @@ pub struct Busca {
     metric: ProductMetric,
 }
 
+/// Os `quantos` melhores de um índice que não saíram. `pedir(n)` dá os `n` melhores com
+/// o LSN de cada um, ou nenhum se a base já não o conhece; pede-se mais enquanto os que
+/// saíram ocuparem o lugar dos outros.
+fn os_que_ficam<T>(
+    quantos: usize,
+    saiu: &dyn Fn(Lsn) -> bool,
+    pedir: impl Fn(usize) -> Vec<(Option<Lsn>, T)>,
+) -> Vec<T> {
+    let mut n = quantos;
+    loop {
+        let hits = pedir(n);
+        let esgotado = hits.len() < n;
+        let ficam = hits
+            .into_iter()
+            .filter(|(lsn, _)| lsn.is_some_and(|lsn| !saiu(lsn)));
+        let ficam: Vec<T> = ficam.map(|(_, h)| h).take(quantos).collect();
+        if ficam.len() >= quantos || esgotado {
+            return ficam;
+        }
+        n = n.saturating_mul(4);
+    }
+}
+
 impl Busca {
     pub fn abrir(config: &heraclitus_core::HeraclitusConfig, boot: &Boot) -> Option<Self> {
         // The geometry announces itself: the learned product manifold signature.
@@ -146,11 +169,15 @@ impl Busca {
     /// `content` inteiro) e relia cada LSN do log — dois preads + CRC + decifra
     /// a mais por linha, num caminho de latência interactiva (auditoria
     /// 2026-09-05, A56).
+    ///
+    /// `saiu` diz o que a retenção já mandou sair: estes índices só o esquecem quando
+    /// o disco é reescrito, e até lá ainda o apontam.
     #[allow(clippy::type_complexity)]
     pub fn recall_hidratado(
         &self,
         log: &AnyLog,
         graph: &RwLock<GraphIndex>,
+        saiu: &dyn Fn(Lsn) -> bool,
         text: &str,
         k: usize,
     ) -> Result<Vec<(heraclitus_core::EventId, Lsn, Option<Episode>, f32)>, HeraclitusError> {
@@ -173,26 +200,20 @@ impl Busca {
         // acompanha o k pedido (quem chama já o capa: MAX_TOP_K, ou
         // 4×MAX_TOP_K no over-fetch).
         let fetch = heraclitus_retrieval::RECALL_N.max(k);
-        let txt_hits: Vec<_> = {
-            let idx = self.text.read().unwrap();
-            idx.search(text, fetch)
-                .into_iter()
-                .map(|h| (h.id, h.lsn, h.score))
-                .collect()
-        };
-        let act_hits: Vec<_> = {
-            let act = self.activation.read().unwrap();
-            act.top_k(now, fetch)
-                .into_iter()
-                .map(|h| (h.id, h.score))
-                .collect()
-        };
-        let mem_hits: Vec<_> = self
-            .memtable
-            .text_search(text, fetch)
-            .into_iter()
-            .map(|h| (h.id, h.lsn, h.score))
-            .collect();
+        let txt_hits = os_que_ficam(fetch, saiu, |n| {
+            let hits = self.text.read().unwrap().search(text, n);
+            hits.into_iter().map(|h| (Some(h.lsn), h)).collect()
+        });
+        let act_hits = os_que_ficam(fetch, saiu, |n| {
+            let hits = self.activation.read().unwrap().top_k(now, n);
+            let grafo = graph.read().unwrap();
+            // Este índice não guarda o LSN, e o grafo esquece logo o que saiu.
+            hits.into_iter().map(|h| (grafo.lsn_of(&h.id), h)).collect()
+        });
+        let mem_hits = os_que_ficam(fetch, saiu, |n| {
+            let hits = self.memtable.text_search(text, n);
+            hits.into_iter().map(|h| (Some(h.lsn), h)).collect()
+        });
 
         let reranker = LinearReranker {
             head_lsn: log.head(),
@@ -220,9 +241,15 @@ impl Busca {
             text,
             RecallInputs {
                 vector: Vec::new(), // no query embedding for raw text (no LLM in the engine)
-                text: txt_hits,
-                memtable_text: mem_hits,
-                activation: act_hits,
+                text: txt_hits
+                    .into_iter()
+                    .map(|h| (h.id, h.lsn, h.score))
+                    .collect(),
+                memtable_text: mem_hits
+                    .into_iter()
+                    .map(|h| (h.id, h.lsn, h.score))
+                    .collect(),
+                activation: act_hits.into_iter().map(|h| (h.id, h.score)).collect(),
             },
             &reranker,
             k,
@@ -240,7 +267,8 @@ impl Busca {
             } else {
                 cand.lsn
             };
-            match log.read(lsn)?.filter(|(_, e)| e.id == cand.id) {
+            // Uma ordem da retenção pode ter chegado entretanto.
+            match log.read(lsn)?.filter(|(l, e)| e.id == cand.id && !saiu(*l)) {
                 Some((lsn, ep)) => hidratados.push((cand.id, lsn, Some(ep), score)),
                 // Ramo de fallback: publica-se `cand.lsn` (NÃO o resolvido) —
                 // é o que a resposta pública sempre disse, e mudá-lo alteraria
@@ -255,6 +283,7 @@ impl Busca {
     pub fn nearest(
         &self,
         log: &AnyLog,
+        saiu: &dyn Fn(Lsn) -> bool,
         vector: &[f32],
         k: usize,
         as_of: Option<Lsn>,
@@ -286,7 +315,7 @@ impl Busca {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let in_snapshot = |lsn: Lsn| as_of.map(|b| lsn < b).unwrap_or(true);
+        let in_snapshot = |lsn: Lsn| as_of.is_none_or(|b| lsn < b) && !saiu(lsn);
         let indexados = self.vector.read().unwrap().len();
         let mut fetch = if as_of.is_some() {
             k.saturating_mul(4)
@@ -307,7 +336,7 @@ impl Busca {
                 .map(|h| (h.lsn, h.dist))
                 .collect();
             let esgotado = devolvidos < fetch || fetch >= indexados;
-            if as_of.is_none() || candidatos.len() >= k || esgotado {
+            if candidatos.len() >= k || esgotado {
                 break;
             }
             fetch = fetch.saturating_mul(4).min(indexados.max(k));
@@ -316,13 +345,17 @@ impl Busca {
         // Dedup por conjunto: a varredura linear por candidato era
         // O(fetch × memtable) — quadrática no over-fetch do AS OF
         // (auditoria recursiva 2027-01-01, extra NEAREST).
-        let mem = self.memtable.knn(&self.metric, &dims, fetch);
+        let mem = os_que_ficam(fetch, saiu, |n| {
+            let hits = self.memtable.knn(&self.metric, &dims, n);
+            hits.into_iter().map(|m| (Some(m.lsn), m)).collect()
+        });
         let visibility = self.vector.read().unwrap();
         let mut vistos: std::collections::HashSet<Lsn> =
             candidatos.iter().map(|(lsn, _)| *lsn).collect();
+        let antes = |lsn: Lsn| as_of.is_none_or(|b| lsn < b);
         for m in mem
             .into_iter()
-            .filter(|m| in_snapshot(m.lsn) && visibility.event_visible_at(&m.id, as_of))
+            .filter(|m| antes(m.lsn) && visibility.event_visible_at(&m.id, as_of))
         {
             if vistos.insert(m.lsn) {
                 candidatos.push((m.lsn, m.score));
@@ -335,7 +368,7 @@ impl Busca {
             if out.len() == k {
                 break;
             }
-            if let Some((l, e)) = log.read(lsn)? {
+            if let Some((l, e)) = log.read(lsn)?.filter(|(l, _)| !saiu(*l)) {
                 out.push((l, e, dist));
             }
         }

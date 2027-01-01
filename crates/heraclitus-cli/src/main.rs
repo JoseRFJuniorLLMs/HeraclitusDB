@@ -21,7 +21,9 @@ enum Cmd {
     /// Inspect one HRKL v6 segment without opening a database directory.
     Inspect { segment: PathBuf },
     /// Verify a data directory, a log directory (HRKL v6 or legacy) or one
-    /// HRKL v6 segment. Read-only for v6; exits 1 when there is nothing to verify.
+    /// HRKL v6 segment. Read-only for v6. Exits 1 on damage or when there is nothing
+    /// to verify, and 3 when everything reads but a log had no usable CURRENT: a
+    /// crash does not leave that, someone touched the folder or the disk failed.
     Verify {
         target: PathBuf,
         /// Recompute the canonical root for one HRKL v6 segment.
@@ -582,6 +584,9 @@ fn main() {
         }
         outro => outro,
     };
+    // Um aviso não é uma falha nem um sucesso. Não é 2 porque esse já diz que a linha
+    // de comando está mal escrita.
+    let mut codigo = 0;
     let cli = Cli { cmd };
     // Uma falha de integridade (verify/verify-receipts) ou qualquer erro TEM de
     // devolver código de saída 1 — scripts forenses gateiam com `&&`/`||`.
@@ -589,7 +594,11 @@ fn main() {
         Cmd::LogInspect { dir } => heraclitus_cli::log_inspect(&dir).map_err(|e| e.to_string()),
         Cmd::Inspect { segment } => heraclitus_cli::inspect_v6(&segment).map_err(|e| e.to_string()),
         Cmd::Verify { target, logical } => {
-            heraclitus_cli::verify_target_with_level(&target, logical).map_err(|e| e.to_string())
+            let c = heraclitus_cli::conferir(&target, logical);
+            if c.as_ref().is_ok_and(|c| c.sem_current) {
+                codigo = 3;
+            }
+            c.map(|c| c.texto).map_err(|e| e.to_string())
         }
         Cmd::Prove { segment, lsn } => {
             heraclitus_cli::prove_v6_lsn(&segment, lsn).map_err(|e| e.to_string())
@@ -792,4 +801,5 @@ fn main() {
             std::process::exit(1);
         }
     }
+    std::process::exit(codigo);
 }

@@ -1100,6 +1100,25 @@ impl AttrIndex {
         Self::default()
     }
 
+    /// Um índice por encher que pode selar em `dir`. Não lê nem apaga o que lá
+    /// está: os segmentos anteriores ainda podem estar a servir consultas, e
+    /// saem no primeiro checkpoint deste.
+    pub fn vazio_em(dir: impl AsRef<Path>) -> Self {
+        let mut idx = Self::default();
+        idx.usar(dir.as_ref());
+        idx
+    }
+
+    fn usar(&mut self, dir: &Path) {
+        *self.dir.get_mut().unwrap() = Some(dir.to_path_buf());
+        // Um segmento novo nunca toma o nome de um que já lá esteja.
+        self.seq_segmento = segmentos_em_disco(dir)
+            .iter()
+            .filter_map(|p| p.file_stem()?.to_str()?.rsplit('_').next()?.parse().ok())
+            .max()
+            .unwrap_or(0);
+    }
+
     /// O que está em memória, do mais antigo para o mais novo: o que está a
     /// ser gravado, o que entrou entretanto e o ativo. Fora das gravações é só
     /// o ativo.
@@ -1194,22 +1213,13 @@ impl AttrIndex {
     }
 
     /// Passou do teto de RAM e pode ser selado?
-    ///
-    /// Base cifrada em repouso: segmentos em claro quebrariam a garantia do
-    /// checkpoint selado. Sem selagem, o índice fica residente até haver
-    /// formato selado com acesso aleatório.
     fn cheio(&self) -> bool {
         self.teto > 0
             && self.congelado.is_none()
             && self.por_juntar.is_none()
             && !self.inner.exact.is_empty()
             && self.inner.resident_bytes() > self.teto
-            && self
-                .dir
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|dir| heraclitus_views::ckpt::chave_de(dir).is_none())
+            && self.dir.lock().unwrap().is_some()
     }
 
     /// Daqui em diante o `apply` nunca sela: quem tem o índice pergunta
@@ -1391,8 +1401,7 @@ impl AttrIndex {
                 dirty: dirty.into(),
                 ..AttrIndex::default()
             };
-            *idx.dir.lock().unwrap() = Some(dir.as_ref().to_path_buf());
-            idx.seq_segmento = segmentos.len() as u64;
+            idx.usar(dir.as_ref());
             idx.segmentos = segmentos;
             idx
         };
@@ -1434,7 +1443,7 @@ impl AttrIndex {
         };
         let mut segmentos = Vec::with_capacity(caminhos.len());
         for caminho in caminhos {
-            match Segmento::abrir(caminho) {
+            match Segmento::abrir(caminho, chave.as_ref()) {
                 Some(s) if citados || s.watermark <= inner.watermark => segmentos.push(Arc::new(s)),
                 Some(_) => {}
                 None => return do_zero(AberturaCheckpoint::Ilegivel),
@@ -1941,17 +1950,7 @@ impl AttrIndex {
         };
         let mut resto = Vec::new();
         r.read_to_end(&mut resto)?;
-        let segmentos = match resto.is_empty() {
-            true => None, // da 4.1.0, que não os citava
-            false => match bincode::serde::decode_from_slice::<Vec<String>, _>(&resto, BINCODE_CFG)
-            {
-                Ok((nomes, n)) if n == resto.len() && nomes.iter().all(|n| e_segmento(n)) => {
-                    Some(nomes)
-                }
-                _ => return Ok(Some(None)),
-            },
-        };
-        Ok(Some(snapshot.expand().map(|dados| (dados, segmentos))))
+        Ok(Some(snapshot.expand().zip(lista_de_segmentos(&resto))))
     }
 
     /// O mesmo snapshot, selado (ver [`heraclitus_views::ckpt`]). A tag faz as
@@ -1970,13 +1969,11 @@ impl AttrIndex {
             bincode::serde::decode_from_std_read::<CompressedSnapshot, _, _>(&mut r, BINCODE_CFG)
                 .ok();
         // Ler até ao fim confere a marca do último pedaço.
-        let inteiro = std::io::copy(&mut r, &mut std::io::sink()).is_ok_and(|n| n == 0);
-        Ok(Some(
-            snapshot
-                .filter(|_| inteiro)
-                .and_then(|snapshot| snapshot.expand())
-                .map(|dados| (dados, None)),
-        ))
+        let mut resto = Vec::new();
+        let inteiro = r.read_to_end(&mut resto).is_ok();
+        Ok(Some(snapshot.filter(|_| inteiro).and_then(|snapshot| {
+            Some((snapshot.expand()?, lista_de_segmentos(&resto)?))
+        })))
     }
 
     /// `true` se houve `apply`/`reset` desde o último `save` bem-sucedido.
@@ -2111,6 +2108,17 @@ impl Limpeza {
     }
 }
 
+/// O que vem depois do corpo do checkpoint: os segmentos que ele cita. Nada, se é
+/// da 4.1.0, que não os citava. `None` se não se percebe.
+fn lista_de_segmentos(resto: &[u8]) -> Option<Option<Vec<String>>> {
+    if resto.is_empty() {
+        return Some(None);
+    }
+    let (nomes, n): (Vec<String>, _) =
+        bincode::serde::decode_from_slice(resto, BINCODE_CFG).ok()?;
+    (n == resto.len() && nomes.iter().all(|n| e_segmento(n))).then_some(Some(nomes))
+}
+
 fn e_segmento(nome: &str) -> bool {
     nome.starts_with("attr_seg_") && nome.ends_with(".bin")
 }
@@ -2149,6 +2157,7 @@ fn gravar_checkpoint(
             let mut w = heraclitus_views::ckpt::SealedWriter::new(f, &chave, SNAPSHOT_FILE)?;
             w.write_all(&cabeca)?;
             bincode::serde::encode_into_std_write(&comprimido, &mut w, BINCODE_CFG)
+                .and_then(|_| bincode::serde::encode_into_std_write(segmentos, &mut w, BINCODE_CFG))
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
             w.terminar()?
                 .into_inner()
@@ -3616,6 +3625,8 @@ mod medicao_attr {
                 (x >> 33) % n
             };
             let dir = tempfile::tempdir().unwrap();
+            let cifrada = semente == 5; // decifrar em debug é lento
+            heraclitus_views::ckpt::definir_chave(dir.path(), cifrada.then_some([9; 32]));
             let abrir = || {
                 let mut idx = AttrIndex::open(dir.path());
                 idx.teto = 60 << 10;
@@ -3669,8 +3680,56 @@ mod medicao_attr {
                 }
             }
             iguais(&idx, &certo);
+            assert!(!cifrada || nada_legivel(dir.path()));
         }
         assert!(selados > 10 && voltas > 50 && quedas > 50);
+    }
+
+    fn nada_legivel(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().all(|e| {
+            let b = std::fs::read(e.path()).unwrap();
+            !b.windows(6).any(|w| w == b"unico-")
+        })
+    }
+
+    /// Uma base que passou a cifrar não aproveita os segmentos em claro: refaz
+    /// o índice, e o primeiro checkpoint apaga-os.
+    #[test]
+    fn segmentos_em_claro_nao_sobrevivem_a_cifra() {
+        let dir = tempfile::tempdir().unwrap();
+        let encher = |mut idx: AttrIndex| {
+            idx.teto = 1;
+            (0..9_000).for_each(|i| idx.apply(i, &variado(i)));
+            assert_eq!(idx.segmentos.len(), 2);
+            idx.save(dir.path()).unwrap();
+        };
+        encher(AttrIndex::open(dir.path()));
+        assert!(!nada_legivel(dir.path()), "pressuposto do teste");
+        heraclitus_views::ckpt::definir_chave(dir.path(), Some([9; 32]));
+        let (idx, estado) = AttrIndex::open_reportando(dir.path());
+        assert_eq!(estado, AberturaCheckpoint::Ilegivel);
+        encher(idx);
+        assert!(nada_legivel(dir.path()));
+        let (re, estado) = AttrIndex::open_reportando(dir.path());
+        assert_eq!(estado, AberturaCheckpoint::Carregado);
+        assert_eq!(re.segmentos.len(), 2);
+        iguais(&re, &de_raiz(9_000));
+
+        // Um pedaço estragado, ou um segmento com o nome de outro, não passam.
+        let (um, outro) = (re.segmentos[0].path.clone(), re.segmentos[1].path.clone());
+        let bytes = std::fs::read(&um).unwrap();
+        for mau in [&bytes[..bytes.len() - 1], &std::fs::read(&outro).unwrap()] {
+            std::fs::write(&um, mau).unwrap();
+            let estado = AttrIndex::open_reportando(dir.path()).1;
+            assert_eq!(estado, AberturaCheckpoint::Ilegivel);
+        }
+        std::fs::write(&um, bytes).unwrap();
+        let estado = AttrIndex::open_reportando(dir.path()).1;
+        assert_eq!(estado, AberturaCheckpoint::Carregado);
+        // Outra chave, a de depois de um apagamento: nada se aproveita.
+        heraclitus_views::ckpt::definir_chave(dir.path(), Some([8; 32]));
+        let estado = AttrIndex::open_reportando(dir.path()).1;
+        assert_eq!(estado, AberturaCheckpoint::Ilegivel);
     }
 
     /// Um checkpoint como a 4.1.0 os escrevia: sem a lista dos segmentos.
@@ -3787,16 +3846,41 @@ mod retencao_e_quedas {
         limpeza.correr(|v, n| idx.trocar(v, n)).unwrap();
     }
 
+    /// O texto está nalgum ficheiro? Numa base que cifra, procura-se no que se
+    /// decifra com a chave dela, e em claro não pode estar nunca.
     fn no_disco(dir: &Path, texto: &str) -> bool {
-        std::fs::read_dir(dir).unwrap().any(|f| {
-            let bytes = std::fs::read(f.unwrap().path()).unwrap();
-            bytes.windows(texto.len()).any(|w| w == texto.as_bytes())
+        let tem = |b: &[u8]| b.windows(texto.len()).any(|w| w == texto.as_bytes());
+        let chave = heraclitus_views::ckpt::chave_de(dir);
+        std::fs::read_dir(dir).unwrap().flatten().any(|f| {
+            let bytes = std::fs::read(f.path()).unwrap();
+            let Some(chave) = chave else {
+                return tem(&bytes);
+            };
+            assert!(!tem(&bytes), "{texto} em claro em {:?}", f.file_name());
+            let nome = f.file_name().into_string().unwrap();
+            let mut claro = Vec::new();
+            heraclitus_views::ckpt::SealedReader::new(&bytes[..], &chave, &nome)
+                .and_then(|mut r| std::io::Read::read_to_end(&mut r, &mut claro))
+                .unwrap();
+            tem(&claro)
+        })
+    }
+
+    /// Uma pasta em claro e uma cifrada.
+    fn pastas() -> impl Iterator<Item = tempfile::TempDir> {
+        [None, Some([5; 32])].into_iter().map(|chave| {
+            let d = tempfile::tempdir().unwrap();
+            heraclitus_views::ckpt::definir_chave(d.path(), chave);
+            d
         })
     }
 
     #[test]
     fn o_que_a_retencao_leva_sai_tambem_dos_segmentos() {
-        let d = tempfile::tempdir().unwrap();
+        pastas().for_each(|d| a_retencao_leva(&d));
+    }
+
+    fn a_retencao_leva(d: &tempfile::TempDir) {
         let mut a = com_segmentos(d.path(), 330);
         assert_eq!(a.segmentos.len(), 3);
         a.save(d.path()).unwrap();
@@ -3855,8 +3939,10 @@ mod retencao_e_quedas {
     /// A ordem chega com uma gravação a meio, e entretanto também se escreve.
     #[test]
     fn uma_ordem_a_meio_da_gravacao_vale_ja_e_limpa_se_na_seguinte() {
-        for selar in [false, true] {
-            let d = tempfile::tempdir().unwrap();
+        for (selar, d) in [false, true]
+            .into_iter()
+            .flat_map(|s| pastas().map(move |d| (s, d)))
+        {
             let mut a = com_segmentos(d.path(), 250);
             a.selar_por_fora();
             a.teto = u64::from(selar);

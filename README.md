@@ -7,7 +7,7 @@
 <p align="center"><strong>O banco de dados que guarda o que aconteceu, e prova.</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-6.0.0-1351B4" alt="versão 6.0.0" />
+  <img src="https://img.shields.io/badge/vers%C3%A3o-6.0.1-1351B4" alt="versão 6.0.1" />
   <img src="https://img.shields.io/badge/n%C3%BAcleo-Rust-071D41" alt="Rust" />
   <img src="https://img.shields.io/badge/licen%C3%A7a-GPL--2.0--only-168821" alt="GPL-2.0-only" />
   <img src="https://img.shields.io/badge/provas-RFC%209162%20%2B%20Ed25519-0C326F" alt="RFC 9162 e Ed25519" />
@@ -86,7 +86,7 @@ As opções vão no fim do comando, depois de `sudo sh -s --`:
 |---|---|
 | `--painel` | liga o [painel](#o-painel) |
 | `--completa` | a edição com os [módulos opcionais](#edição-completa) |
-| `--versao v6.0.0` | uma versão específica |
+| `--versao v6.0.1` | uma versão específica |
 | `--arquivo pacote.tar.gz` | instala sem internet, de um pacote já baixado |
 | `--pasta DIR` | instala tudo em uma pasta, sem root e sem serviço |
 | `--remover` | tira os programas; os dados ficam |
@@ -583,7 +583,11 @@ Fora de `127.0.0.1` o gRPC só atende com TLS e credenciais; sem eles, o servido
 fica em `127.0.0.1`, com um proxy na frente quando precisar sair.
 
 `[client_limits]` limita conexões, pedidos simultâneos e pedidos por segundo de cada cliente, para
-um sistema com defeito não derrubar os outros.
+um sistema com defeito não derrubar os outros. Sem configurar nada são 256 conexões por endereço e 500
+pedidos por segundo por credencial. Quem passa pouco do ritmo espera a vez; quem passa muito recebe
+`429` (`RESOURCE_EXHAUSTED` no gRPC) e quanto esperar, e o pedido não chega a ser executado. Os
+clientes de Java, .NET, Node, Go, Python e Rust esperam e repetem sozinhos. Para gravar mais do que
+isso, envie em lotes: um lote conta como um pedido.
 
 ### No disco
 
@@ -625,7 +629,8 @@ E para apagar, com a credencial de administração:
 db.shred(heraclitusdb.pseudonym(segredo, "123.456.789-01"))
 ```
 
-Destrói a chave daquele titular. O conteúdo dele deixa de ser legível para sempre, o histórico não é
+Quem grava não espera pelo apagamento, mas quem o pede sim: cerca de meio minuto com um milhão de
+registros. Destrói a chave daquele titular. O conteúdo dele deixa de ser legível para sempre, o histórico não é
 reescrito, e todas as provas continuam conferindo. Uma cópia de segurança restaurada não traz a
 pessoa de volta, e o servidor avisa se alguém repuser uma chave antiga. O apagamento fica registrado
 e tem a sua própria prova.
@@ -692,7 +697,7 @@ confirmado, ele não inicia sozinho: `heraclitus recover-tail` mostra o que se p
 | `GET /stats` | resumo em JSON |
 | `GET /docs` | a API HTTP, com exemplos para experimentar |
 | `heraclitus top` | tela ao vivo no terminal |
-| `heraclitus verify <dados>` | relê tudo e confere |
+| `heraclitus verify <dados>` | relê tudo e confere; sai com 1 se algo não confere e com 3 se tudo se lê mas alguém mexeu na pasta |
 | `heraclitus storage doctor <dados>` | diagnóstico dos arquivos |
 
 Em [deploy/monitoramento](deploy/monitoramento) há um painel pronto para o Grafana e os alertas para o
@@ -823,8 +828,8 @@ flowchart TB
 - **Não divide a máquina entre os bancos.** Eles não se leem, mas partilham memória e disco. Os limites
   por cliente ajudam; para garantir recursos, rode um servidor por órgão.
 - **Não mantém todos os índices em disco.** Os de atributos ficam em arquivos, com uma parte recente na
-  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Com a
-  cifra em disco ligada, e nos módulos de busca e de grafo, os índices ficam na memória.
+  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Nos
+  módulos de busca e de grafo, os índices ficam na memória.
 - **Não substitui o seu banco relacional.** Ele fica ao lado, guardando o que aconteceu.
 
 ---
@@ -887,6 +892,7 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 | [Glossário](docs/md/GLOSSARIO.md) | os termos técnicos, explicados para quem não é da área |
 | [Especificações](docs/md/SPEC-new/STATUS.md) | o estado de cada uma |
 | [O que falta para produção regulada](docs/BLOQUEIOS-PRODUCAO.md) | e de quem depende |
+| [Notas da versão 6.0.1](docs/md/RELEASE_NOTES_v6.0.1.md) | |
 | [Notas da versão 6.0.0](docs/md/RELEASE_NOTES_v6.0.0.md) | |
 | [Notas da versão 5.0.0](docs/md/RELEASE_NOTES_v5.0.0.md) | |
 | [Notas da versão 4.1.1](docs/md/RELEASE_NOTES_v4.1.1.md) | |
@@ -902,6 +908,9 @@ Encontrou uma falha? Não abra uma issue pública: siga a [política de seguran�
 [GPL-2.0-only](LICENSE), com uma [exceção](GPL-EXCEPTION.md) que permite ligar e distribuir o
 programa junto com bibliotecas sob a Apache 2.0. Pode usar, estudar, modificar e redistribuir, nos
 termos delas.
+
+Os clientes para Java, .NET, Node, Go e Python, em [`sdk`](sdk), são a parte que entra no seu programa
+e estão sob a Apache 2.0: pode usá-los num programa de código aberto ou fechado.
 
 ## Autoria
 

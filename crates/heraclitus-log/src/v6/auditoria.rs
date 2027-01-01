@@ -35,6 +35,9 @@ pub struct AuditoriaDaRaiz {
     /// Registos do segmento ainda aberto: têm CRC mas não têm raiz Merkle, e
     /// portanto nenhuma prova nem selo os cobre.
     pub registos_por_selar: u64,
+    /// O `CURRENT` faltava ou não servia, e a conferência usou o catálogo válido mais
+    /// recente. Uma queda não deixa isto: alguém mexeu na pasta, ou o disco falhou.
+    pub sem_current: bool,
     pub notas: Vec<String>,
 }
 
@@ -89,7 +92,8 @@ fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRa
     }
     let carregado = store.load()?;
     let mut notas = Vec::new();
-    if carregado.as_ref().is_some_and(|m| m.recovered_by_scan) {
+    let sem_current = carregado.as_ref().is_some_and(|m| m.recovered_by_scan);
+    if sem_current {
         notas.push(
             "CURRENT ausente ou inválido; usado o catálogo válido mais recente encontrado".into(),
         );
@@ -234,6 +238,7 @@ fn auditar_uma_vez(raiz: &Path, store: &ManifestStore) -> V6Result<AuditoriaDaRa
         geracoes,
         registos_selados,
         registos_por_selar,
+        sem_current,
         notas,
     })
 }

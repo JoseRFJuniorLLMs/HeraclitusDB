@@ -1281,6 +1281,10 @@ impl heraclitus_views::View for TemporalGraph {
     fn reset(&mut self) {
         *self = TemporalGraph::new();
     }
+
+    fn vazia(&self) -> Option<Self> {
+        Some(TemporalGraph::new())
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Regenera os stubs Python a partir do contrato protobuf canônico."""
 
 from pathlib import Path

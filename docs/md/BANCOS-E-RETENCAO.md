@@ -68,7 +68,12 @@ tem de dar a mesma, senão a troca é recusada. A geração antiga é apagada do
   casca está coberta por uma passagem gravada no log, e o log é assinado.
 * **Ler um registro descartado** devolve um registro do tipo `Discarded` com o hash,
   nunca "não existe". As consultas normais não o mostram.
-* **Os índices** são refeitos sem o que saiu. As **cópias de segurança** antigas
+* **Da ordem em diante não se lê**: as consultas, as buscas, o SQL, a exportação e a
+  leitura da camada fria deixam logo de mostrar o que saiu, mesmo com o conteúdo ainda
+  no disco. As relações do grafo temporal e as entidades tiradas desses registros saem
+  quando os seus índices acabam de se refazer.
+* **Os índices** são refeitos sem o que saiu, antes do log. Num cluster com um nó
+  parado, o log espera por ele e os índices não. As **cópias de segurança** antigas
   continuam a ter o conteúdo: a retenção delas é de quem as guarda.
 
 O que isto não promete: que os bytes não se recuperam do disco com ferramentas

@@ -53,6 +53,10 @@ fsync = { mode = "group_commit", interval_ms = 5 }
 
 modules = ["soc"]
 
+# A carga vem de um cliente só, e o ritmo dela é o que se mede.
+[client_limits]
+requests_per_second = 0
+
 [sentinel]
 enabled = true
 mode = "observe"

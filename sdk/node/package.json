@@ -1,6 +1,6 @@
 {
   "name": "heraclitusdb",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Cliente do HeraclitusDB, o banco de auditoria que só cresce e se prova",
   "type": "module",
   "exports": {
@@ -9,7 +9,7 @@
   "files": ["index.js", "index.d.ts", "README.md"],
   "engines": { "node": ">=22" },
   "scripts": { "test": "node --test" },
-  "license": "GPL-2.0-only",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/JoseRFJuniorLLMs/HeraclitusDB.git",

@@ -782,7 +782,10 @@ fn aplicar_auth(routes: Router, politica: PoliticaRest, engine: Arc<Engine>) -> 
                 let mut r = recusa_rest(&req, quem);
                 let conta = crate::recusas::cliente(&r.principal, &r.origem);
                 match engine.limites().entrar(&conta) {
-                    Ok(v) => Some(v),
+                    Ok(v) => {
+                        v.vez().await;
+                        Some(v)
+                    }
                     Err(e) => {
                         r.limite = true;
                         crate::recusas::registar(&engine, r).await;
@@ -1332,10 +1335,11 @@ async fn flight_events(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let as_of = q.get("as_of").and_then(|v| v.parse::<u64>().ok());
-    let log = engine.log.clone();
     // Materialização em spawn_blocking: nunca no executor async.
     let body = tokio::task::spawn_blocking(move || {
-        heraclitus_analytics::flight::events_as_single_ipc(&log, as_of)
+        heraclitus_analytics::flight::events_as_single_ipc(&engine.log, as_of, &|lsn, e| {
+            engine.a_vista(lsn, e)
+        })
     })
     .await;
     match body {
@@ -1431,22 +1435,35 @@ const SQL_MAX_BYTES: usize = heraclitus_analytics::DEFAULT_MAX_BYTES;
 #[cfg(feature = "analytics")]
 const SQL_MAX_CONCURRENT: usize = 2;
 
+/// Orçamento de tempo de UM `POST /sql`, em segundos. `HERACLITUS_SQL_TIMEOUT_SECS`
+/// sobrepõe-se ao default (`heraclitus_analytics::DEFAULT_QUERY_TIMEOUT_SECS`),
+/// preso a [1, 300]: um valor absurdo (0 ou enorme) não desliga a protecção.
+#[cfg(feature = "analytics")]
+fn sql_timeout_secs() -> u64 {
+    std::env::var("HERACLITUS_SQL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 300))
+        .unwrap_or(heraclitus_analytics::DEFAULT_QUERY_TIMEOUT_SECS)
+}
+
 /// Núcleo testável de `POST /sql`: materializa o log em `spawn_blocking` (nunca
 /// no executor async) e corre o SQL no DataFusion. Erro de SQL do utilizador =
 /// 400; falha interna (scan/join) = 500; orçamento excedido = 413.
 #[cfg(feature = "analytics")]
 async fn run_sql(
-    engine: &Engine,
+    engine: &Arc<Engine>,
     query: String,
     as_of: Option<u64>,
 ) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
-    let log = engine.log.clone();
+    let engine = engine.clone();
     let analytics = tokio::task::spawn_blocking(move || {
-        heraclitus_analytics::LogAnalytics::from_log_capped(
-            &log,
+        heraclitus_analytics::LogAnalytics::from_log_visible(
+            &engine.log,
             as_of,
             SQL_MAX_ROWS,
             SQL_MAX_BYTES,
+            &|lsn, e| engine.a_vista(lsn, e),
         )
     })
     .await
@@ -1462,17 +1479,33 @@ async fn run_sql(
         ),
     })?;
 
-    // Aqui o timeout é eficaz: `analytics.sql` é um futuro async, que ao ser
-    // largado é mesmo cancelado (ao contrário do `spawn_blocking` acima).
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(30), analytics.sql(&query))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::REQUEST_TIMEOUT,
-                "timeout executando SQL".to_string(),
-            )
-        })?
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("sql: {e}")))?;
+    // Orçamento de TEMPO por consulta, configurável e COM cancelamento real: o
+    // `sql_within` corre o `collect()` dentro de um timeout, e ao estourar o
+    // futuro é largado e o DataFusion para (medido: o núcleo volta a 0). Uma
+    // table function cara (p.ex. `generate_series(1, 10^12)`) é CPU-bound e não
+    // lê o log, logo os tetos de linhas/bytes não a travam — só o tempo trava.
+    // O `timeout` externo aqui é só uma rede de segurança (budget + folga).
+    let budget = std::time::Duration::from_secs(sql_timeout_secs());
+    let rows = tokio::time::timeout(
+        budget + std::time::Duration::from_secs(5),
+        analytics.sql_within(&query, budget),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout executando SQL".to_string(),
+        )
+    })?
+    .map_err(|e| match e {
+        heraclitus_analytics::AnalyticsError::Timeout { .. } => {
+            (StatusCode::REQUEST_TIMEOUT, e.to_string())
+        }
+        heraclitus_analytics::AnalyticsError::Budget { .. } => {
+            (StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
+        }
+        other => (StatusCode::BAD_REQUEST, format!("sql: {other}")),
+    })?;
 
     if rows.len() > 10_000 {
         return Err((
@@ -2086,13 +2119,13 @@ mod sql_tests {
     use super::*;
     use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
 
-    fn engine_in(dir: &std::path::Path) -> Engine {
+    fn engine_in(dir: &std::path::Path) -> Arc<Engine> {
         let cfg = HeraclitusConfig {
             data_dir: dir.to_path_buf(),
             fsync: FsyncPolicy::Always,
             ..crate::modulos::configuracao_com_tudo()
         };
-        Engine::open(&cfg).unwrap()
+        Arc::new(Engine::open(&cfg).unwrap())
     }
 
     /// Gate: a via ligada (`run_sql`) devolve o mesmo que chamar o `LogAnalytics`

@@ -172,13 +172,17 @@ compliance_crl_exigir_next_update = true
 
 # ── Limites por cliente; 0 é sem limite ──────────────────────────────────────
 
-# Um cliente é uma credencial, ou um endereço quando não apresenta nenhuma.
+# Um cliente é uma credencial, ou um endereço quando não apresenta nenhuma. Quem
+# passa pouco do ritmo espera a vez; quem passa muito recebe 429, e o pedido não
+# chegou a correr: os clientes do projecto esperam e repetem. As ligações desta
+# máquina contam só no total, e não por endereço. Um proxy noutra máquina junta
+# muitos clientes no mesmo endereço: se for o caso, suba max_connections_per_ip.
 [client_limits]
 max_connections = 4096                              # HERACLITUS_MAX_CONNECTIONS
-max_connections_per_ip = 0                   # HERACLITUS_MAX_CONNECTIONS_PER_IP
+max_connections_per_ip = 256                 # HERACLITUS_MAX_CONNECTIONS_PER_IP
 max_in_flight = 1024                                  # HERACLITUS_MAX_IN_FLIGHT
-requests_per_second = 0                         # HERACLITUS_REQUESTS_PER_SECOND
-burst = 0                                             # HERACLITUS_REQUEST_BURST
+requests_per_second = 500                       # HERACLITUS_REQUESTS_PER_SECOND
+burst = 1000                                          # HERACLITUS_REQUEST_BURST
 
 # ── Vários servidores com o mesmo log (edição completa) ──────────────────────
 

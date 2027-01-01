@@ -711,6 +711,10 @@ impl View for GraphIndex {
         };
     }
 
+    fn so_o_que_fica(&self) -> bool {
+        true
+    }
+
     /// Os filhos de um registo que saiu continuam a apontar para ele: é a mesma
     /// resposta que dá um pai que nunca se gravou.
     fn esquecer(&mut self, saem: &Intervalos) -> bool {

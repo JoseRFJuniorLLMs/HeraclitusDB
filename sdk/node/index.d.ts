@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 export const PART_SIZE: number;
 
 /** Um LSN, ou uma data (`Date` ou texto ISO 8601). */
@@ -78,8 +79,10 @@ export interface Options {
 export class HeraclitusError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterMs?: number;
   get conditionFailed(): boolean;
   get retryable(): boolean;
+  get rateLimited(): boolean;
 }
 
 export class Heraclitus {

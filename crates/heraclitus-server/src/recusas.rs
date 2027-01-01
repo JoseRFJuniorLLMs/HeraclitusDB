@@ -147,7 +147,7 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for ComRecusas<
 
 impl<S, B> Service<http::Request<Body>> for ComRecusas<S>
 where
-    S: Service<http::Request<Body>, Response = http::Response<B>>,
+    S: Service<http::Request<Body>, Response = http::Response<B>> + Clone + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
     B: tonic::codegen::Body<Data = tonic::codegen::Bytes, Error = tonic::Status>
@@ -204,9 +204,12 @@ where
                 })
             }
         };
-        let resposta = self.inner.call(req);
+        // O serviço só corre depois da vez, e é o que ficou pronto no `poll_ready`.
+        let inner = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, inner);
         Box::pin(async move {
-            let resposta = resposta.await?;
+            vaga.vez().await;
+            let resposta = inner.call(req).await?;
             if recusada(resposta.headers()) {
                 registar(
                     &engine,

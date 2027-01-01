@@ -1053,6 +1053,20 @@ mod tests {
     use heraclitus_core::{Episode, EventKind};
     use openraft::{CommittedLeaderId, EntryPayload};
 
+    /// O maior pedido que se aceita cabe num registo, com os maiores números possíveis
+    /// à volta: se não coubesse, o nó parava depois de o aceitar.
+    #[test]
+    fn a_maior_entrada_cabe_num_registo() {
+        let registo = |bytes: usize| {
+            LogRecord::Insert(Entry {
+                log_id: LogId::new(CommittedLeaderId::new(u64::MAX, u64::MAX), u64::MAX),
+                payload: EntryPayload::Normal(vec![0xff; bytes]),
+            })
+        };
+        Inner::encode_record(&registo(MAX_ENTRADA_BYTES)).unwrap();
+        assert!(Inner::encode_record(&registo(MAX_WAL_RECORD_BYTES)).is_err());
+    }
+
     #[test]
     fn decodable_payload_bitflip_and_length_corruption_preserve_wal() {
         for at in [FRAME_HEADER + 1, 4, 8] {

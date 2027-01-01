@@ -11,6 +11,7 @@ use std::process::Command;
 
 struct Saida {
     ok: bool,
+    codigo: Option<i32>,
     texto: String,
 }
 
@@ -21,6 +22,7 @@ fn cli(args: &[&Path]) -> Saida {
         .unwrap();
     Saida {
         ok: o.status.success(),
+        codigo: o.status.code(),
         texto: format!(
             "{}{}",
             String::from_utf8_lossy(&o.stdout),
@@ -131,6 +133,28 @@ fn um_banco_acabado_de_criar_nao_reprova_os_outros() {
         "{}",
         s.texto
     );
+}
+
+/// Nem aprovar em silêncio nem reprovar: lê-se tudo, mas alguém mexeu na pasta.
+#[test]
+fn sem_current_sai_com_3_tambem_noutro_banco() {
+    let temp = tempfile::tempdir().unwrap();
+    let outro = temp.path().join("bancos/outro");
+    for d in [temp.path(), &outro] {
+        escrever(d, 5, "x").seal_active().unwrap();
+    }
+    let codigo = || cli(&[p("verify"), temp.path()]);
+    assert_eq!(codigo().codigo, Some(0));
+    for d in [temp.path(), &outro] {
+        let current = d.join("log/manifests/CURRENT");
+        let original = std::fs::read(&current).unwrap();
+        std::fs::write(&current, b"mexido").unwrap();
+        let s = codigo();
+        assert_eq!(s.codigo, Some(3), "{}", s.texto);
+        assert!(s.texto.contains("CURRENT"), "{}", s.texto);
+        std::fs::write(&current, original).unwrap();
+        assert_eq!(codigo().codigo, Some(0));
+    }
 }
 
 #[test]

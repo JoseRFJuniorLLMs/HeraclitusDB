@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // O roteiro comum aos clientes, contra um servidor de verdade: ver sdk/conformidade.py.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
@@ -19,6 +20,14 @@ test('roteiro comum', { skip: !url && 'sem HERACLITUS_URL' }, async (t) => {
   const db = new Heraclitus(url, { token });
   const doc = `of-${randomUUID().slice(0, 8)}`;
   const falha = (code) => (e) => e instanceof HeraclitusError && e.code === code;
+
+  await t.test('acima do limite de pedidos não se perde nem se repete nada', async () => {
+    const attrs = { rajada: doc };
+    const envios = Array.from({ length: 300 }, (_, i) => db.append({ agentId: 'a', content: `n${i}`, attrs }));
+    const lsns = new Set((await Promise.all(envios)).map((r) => r.lsn));
+    const gravados = await db.query(`MATCH (n) WHERE n.rajada = "${doc}" RETURN n LIMIT 1000`);
+    assert.deepEqual([lsns.size, gravados.length, new Set(gravados.map((n) => n.content)).size], [300, 300, 300]);
+  });
 
   await t.test('gravar, repetir e condições', async () => {
     const antes = JSON.parse(await db.signedState());

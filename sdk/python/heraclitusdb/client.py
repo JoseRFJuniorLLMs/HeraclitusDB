@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
 
@@ -19,9 +20,12 @@ Exemplo:
 import datetime
 import hashlib
 import hmac
+import itertools
 import json
 import os
+import random
 import re
+import time
 import uuid
 
 import grpc
@@ -59,6 +63,45 @@ def _erro(operacao, e):
     detalhe = e.details() if callable(getattr(e, "details", None)) else str(e)
     prefixo = f" [{nome}]" if nome else ""
     return HeraclitusError(f"{operacao} falhou{prefixo}: {detalhe}", code=nome)
+
+
+def _quanto_esperar(e, tentativa):
+    """Segundos até repetir, se foi o limite de pedidos a recusar; senão None.
+
+    Um pedido recusado assim não chegou a correr: repeti-lo é seguro, mesmo sem
+    `idempotency_key`. Só esse limite manda `retry-after-ms`.
+    """
+    metadados = e.trailing_metadata() if callable(getattr(e, "trailing_metadata", None)) else ()
+    ms = next((v for k, v in metadados or () if k == "retry-after-ms"), None)
+    if ms is None:
+        return None
+    return max(int(ms), 50 << min(tentativa, 4)) / 1000 * (1 + random.random())
+
+
+class _ComEspera:
+    """O stub gRPC, que espera e repete o que passou do limite de pedidos, até ao prazo."""
+
+    def __init__(self, stub):
+        self._stub = stub
+
+    def __getattr__(self, nome):
+        chamar = getattr(self._stub, nome)
+        if nome in ("Subscribe", "ReadFile"):
+            return chamar  # um stream só falha ao ler-se: trata-o quem o lê
+
+        def repetir(pedido, *, timeout=None, **resto):
+            inicio = time.monotonic()
+            for tentativa in itertools.count():
+                try:
+                    return chamar(pedido, timeout=timeout, **resto)
+                except grpc.RpcError as e:
+                    espera = _quanto_esperar(e, tentativa)
+                    passou = time.monotonic() - inicio
+                    if espera is None or (timeout is not None and passou + espera > timeout):
+                        raise
+                time.sleep(espera)
+
+        return repetir
 
 
 def _loads(text):
@@ -231,7 +274,7 @@ class Client:
             self._channel = grpc.secure_channel(addr, creds, options=options)
         else:
             self._channel = grpc.insecure_channel(addr, options=options)
-        self._stub = rpc.HeraclitusStub(self._channel)
+        self._stub = _ComEspera(rpc.HeraclitusStub(self._channel))
 
     # ── escrita ──────────────────────────────────────────────────────────
     def append(
@@ -377,13 +420,18 @@ class Client:
 
     def subscribe(self, from_lsn=0, *, timeout=None):
         """Itera o rio a partir de `from_lsn` (stream). `for ev in db.subscribe(): ...`"""
-        try:
-            for ev in self._stub.Subscribe(
-                pb.SubscribeRequest(from_lsn=int(from_lsn)), metadata=self._md, timeout=timeout
-            ):
-                yield {"lsn": ev.lsn, "episode": _loads(ev.episode_json)}
-        except grpc.RpcError as e:
-            raise _erro("Subscribe", e) from e
+        for tentativa in itertools.count():
+            try:
+                for ev in self._stub.Subscribe(
+                    pb.SubscribeRequest(from_lsn=int(from_lsn)), metadata=self._md, timeout=timeout
+                ):
+                    yield {"lsn": ev.lsn, "episode": _loads(ev.episode_json)}
+                return
+            except grpc.RpcError as e:
+                espera = _quanto_esperar(e, tentativa)  # só à entrada, antes do primeiro
+                if espera is None or tentativa >= 10:
+                    raise _erro("Subscribe", e) from e
+            time.sleep(espera)
 
     def head(self):
         """LSN da cabeça do log (último evento)."""
@@ -492,10 +540,19 @@ class Client:
     def read_file(self, lsn, *, offset=0, length=0):
         """Os dados do ficheiro (`name`, `media_type`, `size`, `sha256`) e um iterador
         com os bytes, do registo `lsn`. `length=0` é até ao fim."""
-        chamada = self._stub.ReadFile(
-            pb.ReadFileRequest(lsn=int(lsn), offset=int(offset), length=int(length)),
-            metadata=self._md,
-        )
+        for tentativa in itertools.count():
+            chamada = self._stub.ReadFile(
+                pb.ReadFileRequest(lsn=int(lsn), offset=int(offset), length=int(length)),
+                metadata=self._md,
+            )
+            try:
+                i = next(chamada).info
+                break
+            except grpc.RpcError as e:
+                espera = _quanto_esperar(e, tentativa)
+                if espera is None or tentativa >= 10:
+                    raise _erro("ReadFile", e) from e
+            time.sleep(espera)
 
         def bytes_():
             try:
@@ -504,10 +561,6 @@ class Client:
             except grpc.RpcError as e:
                 raise _erro("ReadFile", e) from e
 
-        try:
-            i = next(chamada).info
-        except grpc.RpcError as e:
-            raise _erro("ReadFile", e) from e
         info = {"name": i.name, "media_type": i.media_type, "size": i.size, "sha256": i.sha256}
         return info, bytes_()
 
@@ -531,10 +584,13 @@ class Client:
                 os.remove(provisorio)
         return info
 
-    def admin(self, op, arg=""):
+    def admin(self, op, arg="", *, demora=False):
+        """Uma operação de administração. Com `demora`, espera-se sem prazo: as que
+        leem a base inteira passam dos segundos de `timeout` numa base grande."""
+        prazo = None if demora else self.timeout
         try:
             resp = self._stub.Admin(
-                pb.AdminRequest(op=op, arg=arg), metadata=self._md, timeout=self.timeout
+                pb.AdminRequest(op=op, arg=arg), metadata=self._md, timeout=prazo
             )
             return {"ok": resp.ok, "message": resp.message}
         except grpc.RpcError as e:
@@ -544,7 +600,7 @@ class Client:
         """Crypto-shredding (§3.10): destrói a chave do agente -> o conteúdo
         cifrado desse agente fica permanentemente ilegível. O log não é mutado.
         Requer encryption_at_rest ativo no servidor."""
-        return self.admin(f"shred:{agent_id}")
+        return self.admin(f"shred:{agent_id}", demora=True)
 
     def seal(self):
         """Fecha o segmento atual do log (papel admin). A partir daí cada registro
@@ -556,7 +612,7 @@ class Client:
 
     def verify(self):
         """Verificação criptográfica de integridade (Árvore de Merkle). {ok, message}."""
-        return self.admin("verify")
+        return self.admin("verify", demora=True)
 
     def stats(self):
         """Estatísticas do servidor. {ok, message}."""

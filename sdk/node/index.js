@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Cliente do HeraclitusDB por HTTP, sem dependências.
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
@@ -8,11 +9,12 @@ export const PART_SIZE = 4 << 20;
 
 export class HeraclitusError extends Error {
   /** @param {number} status 0 se o servidor nem respondeu */
-  constructor(message, { status = 0, code = 'unavailable', cause } = {}) {
+  constructor(message, { status = 0, code = 'unavailable', retryAfterMs, cause } = {}) {
     super(message, { cause });
     this.name = 'HeraclitusError';
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
   /** A condição de `expect` já não era verdade: nada foi gravado. */
   get conditionFailed() {
@@ -21,6 +23,10 @@ export class HeraclitusError extends Error {
   /** Vale a pena tentar outra vez. */
   get retryable() {
     return this.status === 0 || this.status === 429 || this.status === 503;
+  }
+  /** Passou do limite de pedidos. O servidor recusou-o sem o correr: nada foi gravado. */
+  get rateLimited() {
+    return this.code === 'too_many_requests';
   }
 }
 
@@ -131,7 +137,9 @@ export class Heraclitus {
     if (corpo !== undefined) headers['content-type'] = 'application/json';
     const body = corpo === undefined ? bytes : stringify(corpo);
     const prazo = timeoutMs ?? this.#opcoes.timeoutMs;
-    for (let tentativa = 0; ; tentativa++) {
+    const inicio = Date.now();
+    let limitado = 0;
+    for (let tentativa = 0; ; ) {
       let falha;
       try {
         const sinais = [signal, prazo > 0 ? AbortSignal.timeout(prazo) : undefined].filter(Boolean);
@@ -150,13 +158,21 @@ export class Heraclitus {
         falha = new HeraclitusError(e.message ?? (texto || r.statusText), {
           status: r.status,
           code: e.error ?? 'internal',
+          retryAfterMs: e.retry_after_ms,
         });
       } catch (e) {
         if (signal?.aborted) throw e;
         falha = new HeraclitusError(`${metodo} ${rota}: ${e.cause?.message ?? e.message}`, { cause: e });
       }
+      // O que passou do limite não correu: repete-se sempre, até ao prazo.
+      if (falha.rateLimited && retries > 0) {
+        const ms = Math.max(falha.retryAfterMs ?? 0, 50 * 2 ** Math.min(limitado++, 4)) * (1 + Math.random());
+        if (prazo > 0 && Date.now() - inicio + ms > prazo) throw falha;
+        await esperar(ms, undefined, { signal });
+        continue;
+      }
       if (!repetir || !falha.retryable || tentativa >= retries) throw falha;
-      await esperar(200 * 2 ** tentativa * (1 + Math.random()));
+      await esperar(200 * 2 ** tentativa++ * (1 + Math.random()));
     }
   }
 

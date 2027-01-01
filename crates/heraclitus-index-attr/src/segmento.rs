@@ -24,6 +24,11 @@
 //! campos: lista de campos presentes (para `conhece_campo` sem ler o disco)
 //! ```
 //!
+//! Numa base que cifra em repouso, este mesmo conteúdo vai dentro do ficheiro
+//! selado dos checkpoints (`heraclitus_crypto::stream`), com a mesma chave. As
+//! posições são as do conteúdo em claro; uma leitura decifra só os pedaços de
+//! 64 KiB em que toca.
+//!
 //! Em RAM por segmento ficam só: cabeçalho, índices esparsos, bloom e a
 //! lista de campos — dezenas de KB a poucos MB, contra centenas de MB do
 //! snapshot residente equivalente. A leitura de um bloco usa `pread`
@@ -31,8 +36,9 @@
 
 use super::{Lsn, ResidentSnapshot, TABELA_CRC32};
 use heraclitus_core::retencao::Intervalos;
+use heraclitus_views::ckpt::{self, SealedFile, SealedWriter};
 use std::collections::BTreeSet;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -234,7 +240,7 @@ pub struct Segmento {
     pub(crate) campos: Vec<String>,
     /// Aberto enquanto o segmento viver: abri-lo a cada consulta falhava quando o
     /// processo ficasse sem descritores, e uma falha dessas lia-se como "não há".
-    ficheiro: std::fs::File,
+    ficheiro: Ficheiro,
     /// Uma leitura falhou, ou o que se leu não se entende.
     avariado: AtomicBool,
     /// Quantos dos registos que já saíram foram tirados daqui.
@@ -301,12 +307,47 @@ impl Seccoes {
     }
 }
 
+/// O ficheiro de um segmento, em claro ou cifrado. As posições são as do conteúdo.
+enum Ficheiro {
+    Claro(std::fs::File),
+    Selado(Box<SealedFile>),
+}
+
+impl Ficheiro {
+    /// `nome` é aquele com que o segmento fica: um cifrado só se abre por ele. Com
+    /// chave, um em claro não serve, porque é de antes de a base cifrar.
+    fn novo(f: std::fs::File, chave: Option<&[u8; 32]>, nome: &str) -> std::io::Result<Self> {
+        Ok(match chave {
+            None => Self::Claro(f),
+            Some(chave) => Self::Selado(Box::new(SealedFile::new(f, chave, nome)?)),
+        })
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        match self {
+            Self::Claro(f) => Ok(f.metadata()?.len()),
+            Self::Selado(f) => Ok(f.len()),
+        }
+    }
+
+    fn read_at(&self, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
+        match self {
+            Self::Claro(f) => std::os::unix::fs::FileExt::read_at(f, buf, pos),
+            Self::Selado(f) => f.read_at(buf, pos),
+        }
+    }
+}
+
+fn nome_de(path: &Path) -> String {
+    let nome = path.file_name().unwrap_or_default();
+    nome.to_string_lossy().into_owned()
+}
+
 /// Lê o ficheiro a partir de uma posição, sem mexer na dele.
-struct Desde<'a>(&'a std::fs::File, u64);
+struct Desde<'a>(&'a Ficheiro, u64);
 
 impl Read for Desde<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        use std::os::unix::fs::FileExt;
         let n = self.0.read_at(buf, self.1)?;
         self.1 += n as u64;
         Ok(n)
@@ -365,11 +406,7 @@ fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
 
 impl Segmento {
     pub(crate) fn nome(&self) -> String {
-        self.path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        nome_de(&self.path)
     }
 
     /// Sela o snapshot residente num ficheiro novo em `dir` e devolve o
@@ -413,7 +450,7 @@ impl Segmento {
         std::fs::create_dir_all(dir)?;
         let nome = format!("attr_seg_{:020}_{:06}.bin", snap.watermark, seq);
         let tmp = dir.join(format!("{nome}.tmp"));
-        let mut segmento = Self::gravar(&tmp, seccoes, snap.watermark, snap.applied)?;
+        let mut segmento = Self::gravar(&tmp, &nome, seccoes, snap.watermark, snap.applied)?;
         segmento.mudar_para(dir.join(&nome))?;
         Ok(segmento)
     }
@@ -430,9 +467,11 @@ impl Segmento {
         Ok(())
     }
 
-    /// Escreve as secções em `path`, já no disco quando devolve.
+    /// Escreve em `path` as secções do segmento que se vai chamar `nome`, já no
+    /// disco quando devolve.
     fn gravar(
         path: &Path,
+        nome: &str,
         seccoes: Seccoes,
         watermark: Lsn,
         applied: bool,
@@ -516,14 +555,25 @@ impl Segmento {
                 .truncate(true)
                 .open(path)?,
         );
-        f.write_all(&cabeca)?;
-        f.write_all(&sec_exact)?;
-        f.write_all(&sec_numeric)?;
-        f.write_all(&sec_esparso)?;
-        f.write_all(&bloom.bits)?;
-        f.write_all(&sec_campos)?;
-        let ficheiro = f.into_inner().map_err(|e| e.into_error())?;
-        ficheiro.sync_all()?;
+        let escrever = |f: &mut dyn Write| {
+            f.write_all(&cabeca)?;
+            f.write_all(&sec_exact)?;
+            f.write_all(&sec_numeric)?;
+            f.write_all(&sec_esparso)?;
+            f.write_all(&bloom.bits)?;
+            f.write_all(&sec_campos)
+        };
+        let chave = path.parent().and_then(ckpt::chave_de);
+        if let Some(chave) = &chave {
+            let mut selado = SealedWriter::new(f, chave, nome)?;
+            escrever(&mut selado)?;
+            f = selado.terminar()?;
+        } else {
+            escrever(&mut f)?;
+        }
+        let f = f.into_inner().map_err(|e| e.into_error())?;
+        f.sync_all()?;
+        let ficheiro = Ficheiro::novo(f, chave.as_ref(), nome)?;
 
         Ok(Segmento {
             path: path.to_owned(),
@@ -593,7 +643,7 @@ impl Segmento {
             self.limpo.store(n, Ordering::Relaxed);
             return Ok(None);
         }
-        let novo = Self::gravar(tmp, seccoes, self.watermark, true)?;
+        let novo = Self::gravar(tmp, &self.nome(), seccoes, self.watermark, true)?;
         novo.limpo.store(n, Ordering::Relaxed);
         Ok(Some(novo))
     }
@@ -624,14 +674,15 @@ impl Segmento {
     /// Abre um segmento existente lendo só cabeçalho + esparsos + bloom +
     /// campos. `None` se o ficheiro não for um segmento válido (o chamador
     /// degrada para rebuild por replay, como nos checkpoints).
-    pub(crate) fn abrir(path: PathBuf) -> Option<Segmento> {
-        let mut f = std::fs::File::open(&path).ok()?;
-        let tamanho = f.metadata().ok()?.len();
+    pub(crate) fn abrir(path: PathBuf, chave: Option<&[u8; 32]>) -> Option<Segmento> {
+        let f = std::fs::File::open(&path).ok()?;
+        let f = Ficheiro::novo(f, chave, &nome_de(&path)).ok()?;
+        let tamanho = f.len().ok()?;
         if tamanho < CABECALHO as u64 {
             return None;
         }
         let mut cabeca = [0u8; CABECALHO];
-        f.read_exact(&mut cabeca).ok()?;
+        Desde(&f, 0).read_exact(&mut cabeca).ok()?;
         if &cabeca[..8] != MAGIC || u16::from_le_bytes(cabeca[8..10].try_into().ok()?) != VERSAO {
             return None;
         }
@@ -672,31 +723,29 @@ impl Segmento {
             let mut cabeca_zero = cabeca;
             cabeca_zero[CRC_OFF..CRC_OFF + 4].copy_from_slice(&[0; 4]);
             let mut crc = crc32_atualizar(0xFFFF_FFFF, &cabeca_zero);
-            f.seek(SeekFrom::Start(CABECALHO as u64)).ok()?;
-            let mut resto = tamanho - CABECALHO as u64;
+            let mut de = Desde(&f, CABECALHO as u64);
             let mut buf = [0u8; 64 << 10];
-            while resto > 0 {
-                let n = resto.min(buf.len() as u64) as usize;
-                f.read_exact(&mut buf[..n]).ok()?;
-                crc = crc32_atualizar(crc, &buf[..n]);
-                resto -= n as u64;
+            loop {
+                match de.read(&mut buf).ok()? {
+                    0 => break,
+                    n => crc = crc32_atualizar(crc, &buf[..n]),
+                }
             }
             if !crc != crc_gravado {
                 return None;
             }
         }
-        let ler_seccao = |f: &mut std::fs::File, off: u64, len: u64| -> Option<Vec<u8>> {
+        let ler_seccao = |off: u64, len: u64| -> Option<Vec<u8>> {
             if len > tamanho {
                 return None;
             }
             let mut buf = vec![0u8; len as usize];
-            f.seek(SeekFrom::Start(off)).ok()?;
-            f.read_exact(&mut buf).ok()?;
+            Desde(&f, off).read_exact(&mut buf).ok()?;
             Some(buf)
         };
-        let esparso_bytes = ler_seccao(&mut f, ler_u64(&cabeca, 80), ler_u64(&cabeca, 88))?;
-        let bloom_bits = ler_seccao(&mut f, ler_u64(&cabeca, 96), ler_u64(&cabeca, 104))?;
-        let campos_bytes = ler_seccao(&mut f, ler_u64(&cabeca, 112), ler_u64(&cabeca, 120))?;
+        let esparso_bytes = ler_seccao(ler_u64(&cabeca, 80), ler_u64(&cabeca, 88))?;
+        let bloom_bits = ler_seccao(ler_u64(&cabeca, 96), ler_u64(&cabeca, 104))?;
+        let campos_bytes = ler_seccao(ler_u64(&cabeca, 112), ler_u64(&cabeca, 120))?;
 
         let mut cur = Cursor {
             dados: &esparso_bytes,
@@ -758,9 +807,8 @@ impl Segmento {
     }
 
     fn ler_bloco(&self, offset_abs: u64, len: u64) -> std::io::Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
         let mut buf = vec![0u8; len as usize];
-        self.ficheiro.read_exact_at(&mut buf, offset_abs)?;
+        Desde(&self.ficheiro, offset_abs).read_exact(&mut buf)?;
         Ok(buf)
     }
 

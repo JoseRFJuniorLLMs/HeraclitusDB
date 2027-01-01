@@ -2,9 +2,13 @@
 //!
 //! Um cliente com um laço mal feito parava os outros todos. Cada credencial tem a
 //! sua conta, a mesma no gRPC e no REST; quem não apresenta uma credencial válida
-//! é contado pelo endereço. Passar do limite devolve `RESOURCE_EXHAUSTED` (gRPC)
-//! ou 429 (REST), diz qual foi e quando tentar de novo, e fica registado no log
-//! como as outras recusas.
+//! é contado pelo endereço.
+//!
+//! Quem passa um pouco do ritmo espera a vez dele ([`FOLGA`]) e não dá por nada a
+//! não ser pela demora: uma aplicação que não sabe repetir um pedido não perde
+//! nenhum. Passar do limite devolve `RESOURCE_EXHAUSTED` (gRPC) ou 429 (REST), diz
+//! qual foi e quando tentar de novo, e fica registado no log como as outras
+//! recusas. O pedido recusado assim nunca chegou a correr: repeti-lo é seguro.
 
 use heraclitus_core::config::ClientLimits;
 use std::collections::HashMap;
@@ -23,9 +27,13 @@ use tonic::transport::server::{Connected, TcpConnectInfo};
 /// fora quando isto enche.
 const MAX_CONTAS: usize = 10_000;
 
+/// Até quanto se faz esperar um pedido que passou do ritmo, em vez de o recusar.
+const FOLGA: Duration = Duration::from_millis(250);
+
 #[derive(Debug)]
 struct Conta {
     em_curso: u32,
+    /// Negativas quando há pedidos à espera da vez.
     fichas: f64,
     ultimo: Instant,
 }
@@ -64,6 +72,16 @@ impl Excesso {
 pub struct Vaga {
     limites: Arc<Limites>,
     cliente: String,
+    espera: Duration,
+}
+
+impl Vaga {
+    /// Espera pela vez, se o cliente passou do ritmo. O lugar já conta.
+    pub async fn vez(&self) {
+        if !self.espera.is_zero() {
+            tokio::time::sleep(self.espera).await;
+        }
+    }
 }
 
 impl Drop for Vaga {
@@ -128,16 +146,21 @@ impl Limites {
                 Duration::from_millis(100),
             );
         }
+        let mut espera = Duration::ZERO;
         if ritmo > 0 {
             let passou = agora.saturating_duration_since(c.ultimo).as_secs_f64();
             c.fichas = (c.fichas + passou * f64::from(ritmo)).min(self.rajada());
             c.ultimo = agora;
             if c.fichas < 1.0 {
-                let falta = (1.0 - c.fichas) / f64::from(ritmo);
-                return excesso(
-                    format!("'{cliente}' passou de {ritmo} pedidos por segundo, que é o limite"),
-                    Duration::from_secs_f64(falta),
-                );
+                espera = Duration::from_secs_f64((1.0 - c.fichas) / f64::from(ritmo));
+                if espera > FOLGA {
+                    return excesso(
+                        format!(
+                            "'{cliente}' passou de {ritmo} pedidos por segundo, que é o limite"
+                        ),
+                        espera - FOLGA,
+                    );
+                }
             }
             c.fichas -= 1.0;
         }
@@ -146,6 +169,7 @@ impl Limites {
         Ok(Vaga {
             limites: self.clone(),
             cliente: cliente.to_owned(),
+            espera,
         })
     }
 
@@ -156,9 +180,11 @@ impl Limites {
         let mut l = self.ligacoes.lock().unwrap_or_else(|e| e.into_inner());
         let dele = l.por_ip.get(&ip).copied().unwrap_or(0);
         let cheio = |max: u32, n: u32| max > 0 && n >= max;
-        if cheio(self.config.max_connections, l.total)
-            || cheio(self.config.max_connections_per_ip, dele)
-        {
+        let por_ip = match ip.is_loopback() {
+            true => 0,
+            false => self.config.max_connections_per_ip,
+        };
+        if cheio(self.config.max_connections, l.total) || cheio(por_ip, dele) {
             self.ligacoes_recusadas.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(%ip, total = l.total, dele, "ligação recusada: limite de ligações");
             return None;
@@ -344,14 +370,21 @@ mod tests {
     fn ritmo_com_rajada_e_quanto_esperar() {
         let l = com(0, 10, 5);
         let t0 = Instant::now();
+        let ms = |d: Duration| (d.as_secs_f64() * 1000.0).round() as u64;
         for _ in 0..5 {
-            l.entrar_em("a", t0).unwrap();
+            assert_eq!(l.entrar_em("a", t0).unwrap().espera, Duration::ZERO);
         }
+        // Os dois seguintes esperam pela vez, um a seguir ao outro.
+        assert_eq!(ms(l.entrar_em("a", t0).unwrap().espera), 100);
+        assert_eq!(ms(l.entrar_em("a", t0).unwrap().espera), 200);
+        // Ao terceiro já seria esperar de mais.
         let e = l.entrar_em("a", t0).unwrap_err();
-        assert!(e.esperar > Duration::from_millis(90) && e.esperar <= Duration::from_millis(100));
+        assert_eq!(ms(e.esperar), 50);
         assert_eq!(e.segundos(), 1);
-        l.entrar_em("a", t0 + e.esperar + Duration::from_millis(1))
+        let v = l
+            .entrar_em("a", t0 + e.esperar + Duration::from_millis(1))
             .unwrap();
+        assert!(v.espera <= FOLGA);
         // A longo prazo passam dez por segundo.
         let n = (0..10_000)
             .filter(|i| {
@@ -378,6 +411,60 @@ mod tests {
         drop(a);
         assert!(l.ligar(ip("10.0.0.3")).is_some());
         assert!(l.prometheus().contains("connections_rejected_total 2"));
+    }
+
+    /// Um proxy ao lado do servidor traz os clientes todos por um endereço só.
+    #[test]
+    fn as_ligacoes_desta_maquina_so_contam_no_total() {
+        let l = Limites::novos(ClientLimits {
+            max_connections: 5,
+            max_connections_per_ip: 1,
+            ..Default::default()
+        });
+        let abertas: Vec<_> = ["127.0.0.1", "::1", "::ffff:127.0.0.1", "127.0.0.1"]
+            .iter()
+            .map(|ip| l.ligar(ip.parse().unwrap()).unwrap())
+            .collect();
+        let _de_fora = l.ligar("10.0.0.1".parse().unwrap()).unwrap();
+        assert!(l.ligar("127.0.0.1".parse().unwrap()).is_none(), "o total");
+        drop(abertas);
+        assert!(l.ligar("10.0.0.1".parse().unwrap()).is_none());
+    }
+
+    /// Com os limites de fábrica: quem grava um a um abranda sem um único erro, a
+    /// entrada em lotes nem dá por eles, e uma enxurrada não passa do ritmo.
+    #[test]
+    fn os_limites_de_fabrica_abrandam_e_so_recusam_a_enxurrada() {
+        let l = Limites::novos(ClientLimits::default());
+        let t0 = Instant::now();
+        let em = |s: f64| t0 + Duration::from_secs_f64(s);
+        // Cem fios, cada um à espera da resposta antes do pedido seguinte.
+        let mut fios = [0.0_f64; 100];
+        let (mut n, segundos) = (0, 10.0);
+        while let Some(f) = fios
+            .iter_mut()
+            .filter(|f| **f < segundos)
+            .min_by(|a, b| f64::total_cmp(a, b))
+        {
+            let v = l.entrar_em("um a um", em(*f)).expect("nunca recusado");
+            *f += v.espera.as_secs_f64() + 0.001;
+            n += 1;
+        }
+        assert!((5_900..=6_200).contains(&n), "{n}: a rajada e o ritmo");
+
+        for i in 0..700 {
+            let v = l.entrar_em("lotes", em(f64::from(i) / 10.0)).unwrap();
+            assert_eq!(v.espera, Duration::ZERO);
+        }
+
+        let passaram = (0..50_000)
+            .filter(|i| l.entrar_em("roubada", em(f64::from(*i) / 50_000.0)).is_ok())
+            .count();
+        assert!(
+            (1_500..=1_650).contains(&passaram),
+            "{passaram} num segundo"
+        );
+        assert!(l.entrar_em("outra", em(1.0)).is_ok());
     }
 
     #[test]

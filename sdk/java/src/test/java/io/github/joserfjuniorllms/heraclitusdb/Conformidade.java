@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package io.github.joserfjuniorllms.heraclitusdb;
 
 import java.io.ByteArrayInputStream;
@@ -14,6 +15,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * O roteiro comum aos clientes, contra um servidor de verdade: ver sdk/conformidade.py. Um programa
@@ -54,9 +58,26 @@ final class Conformidade {
 
         String url = System.getenv("HERACLITUS_URL");
         Heraclitus db = Heraclitus.connect(url).token(System.getenv("HERACLITUS_TOKEN")).build();
+        acimaDoLimite(db);
         gravar(db);
         ficheiros(db);
         bancos(db, url);
+    }
+
+    /** Sem chave de idempotência, acima do limite de pedidos: nada se perde nem se repete. */
+    private static void acimaDoLimite(Heraclitus db) {
+        ExecutorService fios = Executors.newFixedThreadPool(150);
+        List<CompletableFuture<?>> envios = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            Event e = new Event("a").content("n" + i).attr("rajada", X);
+            envios.add(CompletableFuture.runAsync(() -> db.append(e), fios));
+        }
+        envios.forEach(CompletableFuture::join);
+        fios.shutdown();
+        List<Map<String, Object>> gravados =
+                db.query("MATCH (n) WHERE n.rajada = \"" + X + "\" RETURN n LIMIT 1000");
+        long unicos = gravados.stream().map(n -> n.get("content")).distinct().count();
+        certo(gravados.size() == 300 && unicos == 300, gravados.size() + " gravados, " + unicos + " diferentes");
     }
 
     private static void gravar(Heraclitus db) {

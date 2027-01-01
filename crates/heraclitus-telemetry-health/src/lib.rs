@@ -1286,6 +1286,13 @@ impl View for TelemetryHealthGraph {
             ..Self::default()
         };
     }
+
+    fn vazia(&self) -> Option<Self> {
+        Some(Self {
+            history: self.history.clone(),
+            ..Self::default()
+        })
+    }
 }
 
 /// Bincode-friendly outer snapshot. Event envelopes stay in their canonical

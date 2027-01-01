@@ -554,13 +554,14 @@ async fn serve_inner(
             )));
         }
         let audit_engine = engine.clone();
-        let guard = flight_grpc::FlightGuard::new(autenticador_flight).with_audit(Arc::new(
-            move |principal: &str, ticket: &str, ok: bool| {
+        let motor = engine.clone();
+        let guard = flight_grpc::FlightGuard::new(autenticador_flight)
+            .with_audit(Arc::new(move |principal: &str, ticket: &str, ok: bool| {
                 audit_engine
                     .audit_query(ticket, ok, principal)
                     .map_err(|e| e.to_string())
-            },
-        ));
+            }))
+            .with_visivel(Arc::new(move |lsn, e| motor.a_vista(lsn, e)));
         match flight_grpc::serve_flight(engine.log.clone(), &addr, guard).await {
             Ok((local, handle)) => {
                 boot.ok_line("Arrow Flight (gRPC)", &format!("grpc://{local}"));

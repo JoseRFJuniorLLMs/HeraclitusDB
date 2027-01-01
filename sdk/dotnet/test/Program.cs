@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // O roteiro comum aos clientes, contra um servidor de verdade: ver sdk/conformidade.py.
 // Um programa em vez de um projecto de testes, para não precisar de nenhum pacote.
 using System.Security.Cryptography;
@@ -24,6 +25,16 @@ static async Task Recusa(string codigo, Func<Task> f)
         return;
     }
     throw new($"não recusou com {codigo}");
+}
+
+// Sem chave de idempotência, acima do limite de pedidos: nada se perde nem se repete.
+{
+    var rajada = new Dictionary<string, string> { ["rajada"] = x };
+    await Task.WhenAll(Enumerable.Range(0, 300).Select(i =>
+        db.AppendAsync(new("a") { Content = $"n{i}", Attrs = rajada })));
+    var gravados = (await db.QueryAsync($"MATCH (n) WHERE n.rajada = \"{x}\" RETURN n LIMIT 1000"))
+        .EnumerateArray().Select(n => n.GetProperty("content").GetString()).ToList();
+    Certo(gravados.Count == 300 && gravados.Distinct().Count() == 300, $"{gravados.Count} gravados");
 }
 
 {

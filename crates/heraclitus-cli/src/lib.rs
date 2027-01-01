@@ -311,6 +311,19 @@ fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
 }
 
 pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+    conferir_log(dir).map(|c| c.texto)
+}
+
+/// O que uma conferência sem erros encontrou.
+#[derive(Debug)]
+pub struct Conferencia {
+    pub texto: String,
+    /// Tudo se leu, mas algum log estava sem um `CURRENT` que servisse: ver
+    /// [`heraclitus_log::v6::AuditoriaDaRaiz::sem_current`].
+    pub sem_current: bool,
+}
+
+fn conferir_log(dir: &std::path::Path) -> Result<Conferencia, heraclitus_core::HeraclitusError> {
     let raiz = match raiz_do_log(dir)? {
         RaizDoLog::V6(raiz) => return ler_raiz_v6(&raiz)?.ok_or_else(|| sem_registos(&raiz)),
         RaizDoLog::Legado(raiz) => raiz,
@@ -322,10 +335,13 @@ pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::Heraclit
     if r.records == 0 {
         return Err(sem_registos(&raiz));
     }
-    Ok(format!(
-        "segments: {}  records: {}  merkle ok: {}\nall crc checks passed",
-        r.segments, r.records, r.merkle_ok
-    ))
+    Ok(Conferencia {
+        texto: format!(
+            "segments: {}  records: {}  merkle ok: {}\nall crc checks passed",
+            r.segments, r.records, r.merkle_ok
+        ),
+        sem_current: false,
+    })
 }
 
 /// O HSM indicado na linha de comando.
@@ -410,7 +426,9 @@ pub fn trocar_chave_de_estado_para(
 
 /// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
 /// `None` se não tem registo nenhum.
-fn ler_raiz_v6(raiz: &std::path::Path) -> Result<Option<String>, heraclitus_core::HeraclitusError> {
+fn ler_raiz_v6(
+    raiz: &std::path::Path,
+) -> Result<Option<Conferencia>, heraclitus_core::HeraclitusError> {
     let a = auditar_raiz(raiz)?;
     if a.registos() == 0 {
         return Ok(None);
@@ -439,7 +457,10 @@ fn ler_raiz_v6(raiz: &std::path::Path) -> Result<Option<String>, heraclitus_core
     }
     out += "Isto prova coerência interna. Uma reescrita total da base só se detecta contra selos \
             guardados fora dela: use `verify-receipts --receipts <pasta>`.";
-    Ok(Some(out))
+    Ok(Some(Conferencia {
+        texto: out,
+        sem_current: a.sem_current,
+    }))
 }
 
 /// O catálogo de um log cujos registos acabaram de ser conferidos contra ele.
@@ -495,6 +516,14 @@ pub fn verify_target_with_level(
     target: &std::path::Path,
     logical: bool,
 ) -> Result<String, heraclitus_core::HeraclitusError> {
+    conferir(target, logical).map(|c| c.texto)
+}
+
+/// O mesmo, e diz se algum log, incluindo os dos outros bancos, estava sem `CURRENT`.
+pub fn conferir(
+    target: &std::path::Path,
+    logical: bool,
+) -> Result<Conferencia, heraclitus_core::HeraclitusError> {
     if target.is_dir() {
         if logical && matches!(raiz_do_log(target)?, RaizDoLog::Legado(_)) {
             return Err(heraclitus_core::HeraclitusError::Config(
@@ -502,7 +531,7 @@ pub fn verify_target_with_level(
                     .into(),
             ));
         }
-        let mut texto = verify(target)?;
+        let mut tudo = conferir_log(target)?;
         // Os outros bancos do servidor, se isto for o directório de dados dele.
         if let Ok(bancos) = std::fs::read_dir(target.join("bancos")) {
             let mut bancos: Vec<_> = bancos.filter_map(|b| Some(b.ok()?.path())).collect();
@@ -512,16 +541,23 @@ pub fn verify_target_with_level(
                 // Um banco acabado de criar ainda não tem nada, e isso não é um defeito.
                 let lido = match raiz_do_log(b)? {
                     RaizDoLog::V6(raiz) => ler_raiz_v6(&raiz)?,
-                    RaizDoLog::Legado(_) => Some(verify(b)?),
+                    RaizDoLog::Legado(_) => Some(conferir_log(b)?),
                 };
-                let lido = lido.unwrap_or_else(|| "sem registros".into());
-                texto += &format!("\n\nbanco '{nome}'\n{lido}");
+                let lido = lido.unwrap_or_else(|| Conferencia {
+                    texto: "sem registros".into(),
+                    sem_current: false,
+                });
+                tudo.texto += &format!("\n\nbanco '{nome}'\n{}", lido.texto);
+                tudo.sem_current |= lido.sem_current;
             }
         }
-        return Ok(texto);
+        return Ok(tudo);
     }
     if target.is_file() {
-        return verify_v6(target, logical);
+        return Ok(Conferencia {
+            texto: verify_v6(target, logical)?,
+            sem_current: false,
+        });
     }
     Err(heraclitus_core::HeraclitusError::Config(format!(
         "alvo de verify não existe ou não é arquivo/directório: {}",

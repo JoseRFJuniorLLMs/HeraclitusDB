@@ -2,7 +2,7 @@
 
 use heraclitus_proto::v1 as pb;
 use heraclitus_proto::v1::heraclitus_client::HeraclitusClient as Grpc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::metadata::errors::InvalidMetadataValue;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
@@ -175,6 +175,24 @@ fn resultado(r: pb::AppendResponse) -> AppendResult {
     }
 }
 
+/// Quanto esperar antes de repetir, se foi o limite de pedidos a recusar. Só esse
+/// diz `retry-after-ms`.
+fn quanto_esperar(s: &tonic::Status, tentativa: u32) -> Option<Duration> {
+    let ms: u64 = s
+        .metadata()
+        .get("retry-after-ms")?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()?;
+    let ms = ms.max(50 << tentativa.min(4));
+    // Entre isto e o dobro, para os clientes não voltarem todos ao mesmo tempo.
+    let acaso = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()) / 1_000 % ms);
+    Some(Duration::from_millis(ms + acaso))
+}
+
 mod ficheiros;
 pub use ficheiros::{FileOptions, FileReader, PART_SIZE};
 
@@ -283,6 +301,32 @@ impl Client {
         self
     }
 
+    /// Faz um pedido, e repete-o enquanto o servidor o recusar por passar do limite
+    /// de pedidos (`[client_limits]`) e o teto por chamada deixar. É seguro mesmo sem
+    /// chave de idempotência: um pedido recusado assim não chegou a correr.
+    async fn pedir<M, R, F>(
+        &mut self,
+        msg: M,
+        enviar: impl Fn(Grpc<Channel>, tonic::Request<M>) -> F,
+    ) -> Result<R, tonic::Status>
+    where
+        M: Clone,
+        F: std::future::Future<Output = Result<tonic::Response<R>, tonic::Status>>,
+    {
+        let (inicio, teto) = (Instant::now(), self.request_timeout);
+        for tentativa in 0.. {
+            let s = match enviar(self.inner.clone(), self.req(msg.clone())).await {
+                Ok(r) => return Ok(r.into_inner()),
+                Err(s) => s,
+            };
+            match quanto_esperar(&s, tentativa) {
+                Some(d) if inicio.elapsed() + d < teto => tokio::time::sleep(d).await,
+                _ => return Err(s),
+            }
+        }
+        unreachable!()
+    }
+
     /// Embrulha a mensagem num `Request` com o teto por chamada.
     fn req<T>(&self, msg: T) -> tonic::Request<T> {
         let mut r = tonic::Request::new(msg);
@@ -328,21 +372,31 @@ impl Client {
         &mut self,
         pedido: pb::AppendRequest,
     ) -> Result<AppendResult, tonic::Status> {
-        let request = self.req(pedido);
-        Ok(resultado(self.inner.append(request).await?.into_inner()))
+        Ok(resultado(
+            self.pedir(pedido, |mut c, p| async move { c.append(p).await })
+                .await?,
+        ))
     }
 
     /// Entrega uma mudança assinada na chave de um autor.
     pub async fn submit_author_key(&mut self, note: &str) -> Result<AppendResult, tonic::Status> {
-        let request = self.req(pb::AuthorKeyStatement { note: note.into() });
-        let r = self.inner.submit_author_key(request).await?;
-        Ok(resultado(r.into_inner()))
+        let pedido = pb::AuthorKeyStatement { note: note.into() };
+        let r = self
+            .pedir(
+                pedido,
+                |mut c, p| async move { c.submit_author_key(p).await },
+            )
+            .await?;
+        Ok(resultado(r))
     }
 
     /// As chaves que um autor já teve, e de quando a quando, em JSON.
     pub async fn author_keys(&mut self, name: &str) -> Result<String, tonic::Status> {
-        let request = self.req(pb::AuthorKeysRequest { name: name.into() });
-        Ok(self.inner.author_keys(request).await?.into_inner().json)
+        let pedido = pb::AuthorKeysRequest { name: name.into() };
+        Ok(self
+            .pedir(pedido, |mut c, p| async move { c.author_keys(p).await })
+            .await?
+            .json)
     }
 
     /// Grava todos os itens, seguidos, ou nenhum. Com `receipt`, o segundo valor é
@@ -352,15 +406,17 @@ impl Client {
         items: impl IntoIterator<Item = (&'a str, &'a [u8], AppendOptions)>,
         receipt: bool,
     ) -> Result<(Vec<AppendResult>, Option<String>), tonic::Status> {
-        let request = self.req(pb::AppendBatchRequest {
+        let pedido = pb::AppendBatchRequest {
             items: items
                 .into_iter()
                 .map(|(agente, conteudo, o)| o.pedido(agente, conteudo))
                 .collect(),
             atomic: true,
             receipt,
-        });
-        let r = self.inner.append_batch(request).await?.into_inner();
+        };
+        let r = self
+            .pedir(pedido, |mut c, p| async move { c.append_batch(p).await })
+            .await?;
         Ok((
             r.results.into_iter().map(resultado).collect(),
             (!r.receipt.is_empty()).then_some(r.receipt),
@@ -372,8 +428,8 @@ impl Client {
         &mut self,
         lote: pb::AppendBatchRequest,
     ) -> Result<pb::AppendBatchResponse, tonic::Status> {
-        let request = self.req(lote);
-        Ok(self.inner.append_batch(request).await?.into_inner())
+        self.pedir(lote, |mut c, p| async move { c.append_batch(p).await })
+            .await
     }
 
     /// Um pacote de evidência com estes registos, para o `heraclitus-verify`.
@@ -388,11 +444,14 @@ impl Client {
     }
 
     async fn provar(&mut self, lsns: &[u64], witnessed: bool) -> Result<String, tonic::Status> {
-        let request = self.req(pb::ProveRequest {
+        let pedido = pb::ProveRequest {
             lsns: lsns.to_vec(),
             witnessed,
-        });
-        Ok(self.inner.prove(request).await?.into_inner().json)
+        };
+        Ok(self
+            .pedir(pedido, |mut c, p| async move { c.prove(p).await })
+            .await?
+            .json)
     }
 
     /// O estado assinado de agora, com a prova de que continua o que tinha
@@ -407,11 +466,14 @@ impl Client {
     }
 
     async fn estado(&mut self, known_size: u64, witnessed: bool) -> Result<String, tonic::Status> {
-        let request = self.req(pb::SignedStateRequest {
+        let pedido = pb::SignedStateRequest {
             known_size,
             witnessed,
-        });
-        Ok(self.inner.signed_state(request).await?.into_inner().json)
+        };
+        Ok(self
+            .pedir(pedido, |mut c, p| async move { c.signed_state(p).await })
+            .await?
+            .json)
     }
 
     /// A prova de que o log com `to_size` registos continua o que tinha `from_size`.
@@ -420,48 +482,64 @@ impl Client {
         from_size: u64,
         to_size: u64,
     ) -> Result<Vec<Vec<u8>>, tonic::Status> {
-        let request = self.req(pb::ConsistencyRequest { from_size, to_size });
-        Ok(self.inner.consistency(request).await?.into_inner().proof)
+        let pedido = pb::ConsistencyRequest { from_size, to_size };
+        Ok(self
+            .pedir(pedido, |mut c, p| async move { c.consistency(p).await })
+            .await?
+            .proof)
     }
 
     /// Entrega ao servidor um estado dele, já com as assinaturas das testemunhas.
     /// Pede uma credencial de Auditor.
     pub async fn submit_witnessed_state(&mut self, note: &str) -> Result<u64, tonic::Status> {
-        let request = self.req(pb::WitnessedState { note: note.into() });
-        let r = self.inner.submit_witnessed_state(request).await?;
-        Ok(r.into_inner().size)
+        let pedido = pb::WitnessedState { note: note.into() };
+        let r = self
+            .pedir(pedido, |mut c, p| async move {
+                c.submit_witnessed_state(p).await
+            })
+            .await?;
+        Ok(r.size)
     }
 
     /// Execute a GQL statement (supports EXPLAIN / AS OF / RECALL / NEAREST).
     pub async fn query(&mut self, gql: &str) -> Result<serde_json::Value, tonic::Status> {
-        let request = self.req(pb::QueryRequest {
+        let pedido = pb::QueryRequest {
             gql: gql.to_string(),
-        });
-        let resp = self.inner.query(request).await?.into_inner();
+        };
+        let resp = self
+            .pedir(pedido, |mut c, p| async move { c.query(p).await })
+            .await?;
         serde_json::from_str(&resp.json).map_err(|e| tonic::Status::internal(e.to_string()))
     }
 
     /// Full two-stage retrieval.
     pub async fn recall(&mut self, text: &str, k: u32) -> Result<serde_json::Value, tonic::Status> {
-        let request = self.req(pb::RecallRequest {
+        let pedido = pb::RecallRequest {
             text: text.to_string(),
             k,
-        });
-        let resp = self.inner.recall(request).await?.into_inner();
+        };
+        let resp = self
+            .pedir(pedido, |mut c, p| async move { c.recall(p).await })
+            .await?;
         serde_json::from_str(&resp.json).map_err(|e| tonic::Status::internal(e.to_string()))
     }
 
     pub async fn snapshot(&mut self) -> Result<u64, tonic::Status> {
-        let request = self.req(pb::SnapshotRequest {});
-        Ok(self.inner.snapshot(request).await?.into_inner().lsn)
+        let pedido = pb::SnapshotRequest {};
+        Ok(self
+            .pedir(pedido, |mut c, p| async move { c.snapshot(p).await })
+            .await?
+            .lsn)
     }
 
     pub async fn admin(&mut self, op: &str, arg: &str) -> Result<(bool, String), tonic::Status> {
-        let request = self.req(pb::AdminRequest {
+        let pedido = pb::AdminRequest {
             op: op.into(),
             arg: arg.into(),
-        });
-        let r = self.inner.admin(request).await?.into_inner();
+        };
+        let r = self
+            .pedir(pedido, |mut c, p| async move { c.admin(p).await })
+            .await?;
         Ok((r.ok, r.message))
     }
 
@@ -491,9 +569,22 @@ impl Client {
         from_lsn: u64,
         durable: bool,
     ) -> Result<tonic::Streaming<pb::EventMessage>, tonic::Status> {
-        let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn, durable });
-        self.authorize(&mut request);
-        Ok(self.inner.subscribe(request).await?.into_inner())
+        let inicio = Instant::now();
+        for tentativa in 0.. {
+            let mut request = tonic::Request::new(pb::SubscribeRequest { from_lsn, durable });
+            self.authorize(&mut request);
+            let s = match self.inner.subscribe(request).await {
+                Ok(r) => return Ok(r.into_inner()),
+                Err(s) => s,
+            };
+            match quanto_esperar(&s, tentativa) {
+                Some(d) if inicio.elapsed() + d < self.request_timeout => {
+                    tokio::time::sleep(d).await
+                }
+                _ => return Err(s),
+            }
+        }
+        unreachable!()
     }
 }
 

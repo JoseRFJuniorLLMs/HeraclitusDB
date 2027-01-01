@@ -50,7 +50,7 @@ use heraclitus_query::backend::{
 };
 #[cfg(feature = "soc")]
 use heraclitus_telemetry_health::TelemetryHealthGraph;
-use heraclitus_views::{View, ViewRegistry};
+use heraclitus_views::{Obra, View, ViewRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -271,6 +271,7 @@ const REGISTO_RESERVADO: &str =
 const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
+mod apagar;
 mod autoria;
 mod gravacao;
 mod indice;
@@ -589,7 +590,7 @@ struct Shared<T>(Arc<RwLock<T>>);
 // lê. Estava a usar-se exclusão mútua para uma operação de leitura. Com um
 // `RwLock`, o checkpoint e as leituras partilham o lock e correm ao mesmo
 // tempo; só `apply`/`restore`/`reset`, que mutam, é que excluem.
-impl<T: View> View for Shared<T> {
+impl<T: View + 'static> View for Shared<T> {
     fn name(&self) -> &str {
         // Names are static per index type.
         let g = self.0.read().unwrap();
@@ -639,6 +640,31 @@ impl<T: View> View for Shared<T> {
     }
     fn esquecer(&mut self, saem: &Intervalos) -> bool {
         self.0.write().unwrap().esquecer(saem)
+    }
+    fn obra(&self) -> Option<Box<dyn Obra>> {
+        Some(Box::new(ObraDe {
+            nova: self.0.read().unwrap().vazia()?,
+            alvo: self.0.clone(),
+        }))
+    }
+    fn so_o_que_fica(&self) -> bool {
+        self.0.read().unwrap().so_o_que_fica()
+    }
+}
+
+struct ObraDe<T> {
+    alvo: Arc<RwLock<T>>,
+    nova: T,
+}
+
+impl<T: View + 'static> Obra for ObraDe<T> {
+    fn view(&mut self) -> &mut dyn View {
+        &mut self.nova
+    }
+    fn trocar(self: Box<Self>) -> Box<dyn Send> {
+        let Self { alvo, nova } = *self;
+        let antiga = std::mem::replace(&mut *alvo.write().unwrap(), nova);
+        Box::new(antiga)
     }
 }
 
@@ -751,10 +777,13 @@ impl Engine {
 
         if let Some(ks) = &keystore {
             recusar_keystore_perdida(ks, &log)?;
-            heraclitus_views::ckpt::definir_chave(
-                &config.data_dir.join("views"),
-                Some(ks.derived_state_key()?),
-            );
+            // Um apagamento que uma queda deixou a meio acaba aqui, chave incluída: o
+            // que ainda houver do índice e das views anteriores deixa de se abrir.
+            let chave = match privacy_rebuild {
+                true => ks.rotate_derived_state_key()?,
+                false => ks.derived_state_key()?,
+            };
+            heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), Some(chave));
         } else {
             heraclitus_views::ckpt::definir_chave(&config.data_dir.join("views"), None);
         }
@@ -797,7 +826,7 @@ impl Engine {
         let (mut attr_indice, attr_estado) = if privacy_rebuild {
             // Rebuild forçado não chega a ler ficheiro nenhum: nada a
             // reportar (e nada a avisar — a lentidão foi pedida).
-            (AttrIndex::new(), AberturaCheckpoint::Ausente)
+            (AttrIndex::vazio_em(&attr_dir), AberturaCheckpoint::Ausente)
         } else {
             AttrIndex::open_reportando(&attr_dir)
         };
@@ -1488,61 +1517,7 @@ impl Engine {
     pub fn checkpoint_views(&self) -> Result<(), HeraclitusError> {
         {
             let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
-            // Auditoria 2026-09-05, A07 — barreira de consistência: esperar
-            // pelo lado exclusivo do `index_gate` garante que nenhum append
-            // está entre o log e o `index_applied`. Ordem única de locks em
-            // todo o Engine (index_gate → views → attr) e o lock das views é
-            // LARGADO antes do `checkpoint_attr`: quem segura views nunca pode
-            // ficar à espera do `index_gate`, senão cruzava-se com um append
-            // (que segura o gate e quer views).
-            //
-            // Auditoria 2026-09-05, A46/A50 — numa sessão que saltou o replay,
-            // gravar é PIOR do que não gravar: as views estão vazias e o
-            // watermark interno de cada uma volta à cauda do log à PRIMEIRA
-            // escrita ao vivo (`View::apply` faz `watermark = max(watermark,
-            // lsn)`), portanto o snapshot sairia quase vazio mas carimbado com
-            // um LSN alto — e é o watermark do snapshot que o `catch_up` toma
-            // como autoridade no arranque seguinte. Quem RECUSA é o próprio
-            // `ViewRegistry::checkpoint` (no-op com warn enquanto a marca
-            // estiver de pé): a guarda vive com quem é dono dos snapshots, para
-            // valer também em quem chama o registry sem passar por aqui — é o
-            // caso do `Engine::shred`. Não gravar preserva o checkpoint
-            // anterior, que descreve fielmente um estado mais antigo: o boot
-            // seguinte replaya mais log e acerta.
-            //
-            // Auditoria boot.md P0-D (conferida em 2026-10-02): a barreira e o
-            // lock do registry são tomados POR VIEW, e o lock é largado entre
-            // views. Antes, o lock ficava preso durante a serialização + fsync
-            // de todas as views seguidas e cada append (o `index_applied`
-            // precisa dele) esperava pela soma. Cada snapshot leva o seu
-            // watermark, que é a autoridade no arranque; a barreira por view
-            // continua a garantir que esse watermark não salta um LSN em voo.
-            //
-            // 2027-01-01: nem sequer durante a serialização de UMA view. Tira-se
-            // a fotografia com o lock e grava-se sem ele; a pausa crescia com a
-            // base (1,5 s com 1,2 milhões de registos no grafo). As views que não
-            // se sabem fotografar (`View::fotografar`) ainda são gravadas aqui.
-            let n = self.views.lock().unwrap().view_count();
-            for i in 0..n {
-                let fotografia = {
-                    let voo = self.index_gate.write().unwrap();
-                    let mut views = self.views.lock().unwrap();
-                    drop(voo);
-                    views.comecar_checkpoint(i)?
-                };
-                let Some(fotografia) = fotografia else {
-                    continue;
-                };
-                let ate = fotografia.watermark();
-                let gravada = self
-                    .gravador
-                    .log_no_disco_ate(ate)
-                    .and_then(|()| fotografia.gravar(&self.attr_dir));
-                let mut views = self.views.lock().unwrap();
-                views.acabar_checkpoint(i, gravada.is_ok().then_some(ate));
-                gravada?;
-            }
-            self.views.lock().unwrap().finish_checkpoint()?;
+            self.gravar_views(|_, _| true)?;
         }
         // O índice de atributos tem a sua PRÓPRIA marca e a sua própria guarda
         // (A47), e esta chamada não pode ser saltada só porque as views
@@ -1550,6 +1525,71 @@ impl Engine {
         // toca no attr, portanto há um estado legítimo em que só uma das duas
         // já pode ser gravada.
         self.checkpoint_attr()
+    }
+
+    /// Grava as views que `quais` escolher. Quem chama tem a `vez_das_views`.
+    fn gravar_views(
+        &self,
+        quais: impl Fn(&ViewRegistry, usize) -> bool,
+    ) -> Result<(), HeraclitusError> {
+        // Auditoria 2026-09-05, A07 — barreira de consistência: esperar
+        // pelo lado exclusivo do `index_gate` garante que nenhum append
+        // está entre o log e o `index_applied`. Ordem única de locks em
+        // todo o Engine (index_gate → views → attr) e o lock das views é
+        // LARGADO antes do `checkpoint_attr`: quem segura views nunca pode
+        // ficar à espera do `index_gate`, senão cruzava-se com um append
+        // (que segura o gate e quer views).
+        //
+        // Auditoria 2026-09-05, A46/A50 — numa sessão que saltou o replay,
+        // gravar é PIOR do que não gravar: as views estão vazias e o
+        // watermark interno de cada uma volta à cauda do log à PRIMEIRA
+        // escrita ao vivo (`View::apply` faz `watermark = max(watermark,
+        // lsn)`), portanto o snapshot sairia quase vazio mas carimbado com
+        // um LSN alto — e é o watermark do snapshot que o `catch_up` toma
+        // como autoridade no arranque seguinte. Quem RECUSA é o próprio
+        // `ViewRegistry::checkpoint` (no-op com warn enquanto a marca
+        // estiver de pé): a guarda vive com quem é dono dos snapshots, para
+        // valer também em quem chama o registry sem passar por aqui — é o
+        // caso do `Engine::shred`. Não gravar preserva o checkpoint
+        // anterior, que descreve fielmente um estado mais antigo: o boot
+        // seguinte replaya mais log e acerta.
+        //
+        // Auditoria boot.md P0-D (conferida em 2026-10-02): a barreira e o
+        // lock do registry são tomados POR VIEW, e o lock é largado entre
+        // views. Antes, o lock ficava preso durante a serialização + fsync
+        // de todas as views seguidas e cada append (o `index_applied`
+        // precisa dele) esperava pela soma. Cada snapshot leva o seu
+        // watermark, que é a autoridade no arranque; a barreira por view
+        // continua a garantir que esse watermark não salta um LSN em voo.
+        //
+        // 2027-01-01: nem sequer durante a serialização de UMA view. Tira-se
+        // a fotografia com o lock e grava-se sem ele; a pausa crescia com a
+        // base (1,5 s com 1,2 milhões de registos no grafo). As views que não
+        // se sabem fotografar (`View::fotografar`) ainda são gravadas aqui.
+        let n = self.views.lock().unwrap().view_count();
+        for i in 0..n {
+            let fotografia = {
+                let voo = self.index_gate.write().unwrap();
+                let mut views = self.views.lock().unwrap();
+                drop(voo);
+                if !quais(&views, i) {
+                    continue;
+                }
+                views.comecar_checkpoint(i)?
+            };
+            let Some(fotografia) = fotografia else {
+                continue;
+            };
+            let ate = fotografia.watermark();
+            let gravada = self
+                .gravador
+                .log_no_disco_ate(ate)
+                .and_then(|()| fotografia.gravar(&self.attr_dir));
+            let mut views = self.views.lock().unwrap();
+            views.acabar_checkpoint(i, gravada.is_ok().then_some(ate));
+            gravada?;
+        }
+        self.views.lock().unwrap().finish_checkpoint()
     }
 
     /// SPEC-027 wired — endogenous telemetry: append the engine's vitals as
@@ -2057,10 +2097,10 @@ impl Engine {
             .ok_or_else(|| {
                 HeraclitusError::Query(format!("sem recibo de demote para o segmento {segment_id}"))
             })?;
-        match receipt {
+        let mut lidos = match receipt {
             heraclitus_tier::AnyDemotionReceipt::V1(v1) => {
                 let cold = self.open_cold_tier()?;
-                cold.fetch_cold(&v1).await
+                cold.fetch_cold(&v1).await?
             }
             heraclitus_tier::AnyDemotionReceipt::V2(v2) => {
                 let cold = self.open_cold_tier_v6()?;
@@ -2069,9 +2109,12 @@ impl Engine {
                     .fetch_add(stats.requests, std::sync::atomic::Ordering::Relaxed);
                 self.cold_bytes_downloaded
                     .fetch_add(stats.bytes_fetched, std::sync::atomic::Ordering::Relaxed);
-                Ok(events)
+                events
             }
-        }
+        };
+        // O objecto frio é imutável e fica com o que a retenção levou do log.
+        lidos.retain(|(lsn, e)| self.a_vista(*lsn, e));
+        Ok(lidos)
     }
 
     /// §3.9 — um tick de consolidação (distill): agrupa os episódios de
@@ -2487,7 +2530,8 @@ impl Engine {
             for (lsn, ep) in &lote {
                 let agent_evidence =
                     matches!(&ep.kind, EventKind::Custom(k) if k == "AgentEvidence");
-                let fora = agent_evidence || vm_bridge::is_hvm(ep) || parte(ep);
+                let fora =
+                    agent_evidence || vm_bridge::is_hvm(ep) || parte(ep) || self.descartado(*lsn);
                 if ep.agent_id == agent_id && !fora {
                     lsns.push(*lsn);
                 }
@@ -2892,34 +2936,40 @@ impl Engine {
             HeraclitusError::Config("encryption at rest is disabled; nothing to shred".into())
         })?;
         // Uma gravação começada antes do apagamento não pode acabar depois dele:
-        // punha em disco o que se apagou.
+        // punha em disco o que se apagou. Também faz com que se apague um de cada vez.
         let _vez_das_views = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
-        let _vez_do_indice = self.gravador.vez();
-        let indexing = self.index_gate.write().unwrap();
+        let vez_do_indice = self.gravador.vez();
         // Auditoria recursiva 2026-10-03, iteração 2: um titular shredded
         // ANTES de a marca `.shredded` existir não a tem. Se entretanto voltou
         // a escrever (chave nova K2), os registos antigos falham o AEAD com
-        // uma chave viva e o scan de conformidade abaixo abortava em `Crypto`
+        // uma chave viva e o exame abaixo abortava em `Crypto`
         // antes do `ks.shred` — que, sem ficheiro de chave, também saía sem
         // marcar. Repetir o shred nunca reparava o titular. Marca-se primeiro
         // (marca + chave viva é inofensivo: a chave real continua a abrir os
-        // seus registos) e o scan devolve-os como tombstones; a marca só fica
-        // se o shred avançar ou se o scan vir registos já apagados deste
+        // seus registos) e o exame recebe-os como tombstones; a marca só fica
+        // se o shred avançar ou se o exame vir registos já apagados deste
         // titular — evidência de um shred anterior. Veto ou no-op sem
         // evidência desfazem a marca criada aqui.
         let marca_nova = ks.mark_shredded(agent_id)?;
-        let ja_apagado = match self.ensure_crypto_shred_allowed(agent_id) {
-            Ok(ja_apagado) => ja_apagado,
-            Err(e) => {
-                if marca_nova {
-                    // O veto é o erro a reportar; se desmarcar falhar fica
-                    // "marca + chave viva", o mesmo estado inofensivo de um
-                    // crash a meio do `KeyStore::shred`.
-                    let _ = ks.unmark_shredded(agent_id);
-                }
-                return Err(e);
+        let desmarcar = |e| {
+            if marca_nova {
+                // O veto é o erro a reportar; se desmarcar falhar fica
+                // "marca + chave viva", o mesmo estado inofensivo de um
+                // crash a meio do `KeyStore::shred`.
+                let _ = ks.unmark_shredded(agent_id);
             }
+            e
         };
+        let (mut exame, mut de) = (apagar::Exame::novo(agent_id), 0);
+        self.ler_quase_tudo(&mut de, &mut |lsn, e| exame.ver(lsn, e))
+            .and_then(|()| self.pode_apagar(&exame))
+            .map_err(desmarcar)?;
+
+        let escritas = self.index_gate.write().unwrap();
+        // Uma suspensão que tenha chegado entretanto ainda conta.
+        self.ler_ate(&mut de, self.log.head(), &mut |lsn, e| exame.ver(lsn, e))
+            .and_then(|()| self.pode_apagar(&exame))
+            .map_err(desmarcar)?;
         std::fs::create_dir_all(&self.attr_dir)?;
         let marker = self.attr_dir.join("privacy-rebuild-required");
         let recovery_pending = marker.exists();
@@ -2945,7 +2995,7 @@ impl Engine {
         // Frames H-VM desta titular deixam de se decifrar: o estado em cache
         // já não é o que um replay integral daria.
         self.invalidar_hvm();
-        if !destroyed && !ja_apagado && marca_nova {
+        if !destroyed && !exame.ja_apagado && marca_nova {
             // Nenhuma chave destruída e nenhum registo apagado deste titular
             // no log (id nunca usado, ou só registos em claro): a marca criada
             // acima não tem fundamento e só enfraquecia a detecção de
@@ -2958,44 +3008,37 @@ impl Engine {
             return Ok(false);
         }
 
+        // Daqui em diante o que se lê do log já não traz nada do titular. Se isto
+        // parar a meio, o marcador faz o arranque seguinte refazer tudo.
         if let Some(b) = &self.busca {
             b.esquecer_recentes();
         }
-        heraclitus_views::ckpt::definir_chave(&self.attr_dir, Some(ks.rotate_derived_state_key()?));
-        {
+        let obras = {
             let mut views = self.views.lock().unwrap();
-            views.rebuild(&self.log, None)?;
-            views.checkpoint()?;
-        }
-
-        let mut rebuilt = AttrIndex::new();
-        let head = self.log.head();
-        let mut cur = 0u64;
-        while cur <= head {
-            let batch = self.log.scan_leve(cur, head, 256)?;
-            let Some(&(last, _)) = batch.last() else {
-                break;
-            };
-            for (lsn, ep) in &batch {
-                if !vm_bridge::is_hvm(ep) && !self.descartado(*lsn) {
-                    rebuilt.apply(*lsn, ep);
-                }
+            // Com o replay saltado, os índices não têm a base toda: não há o que trocar.
+            let completo = !self.attr_incompleto() && !views.unmaterialized();
+            completo.then(|| views.obras_do_apagamento()).flatten()
+        };
+        // O que se grava passa a ter outra chave: o que está no disco deixa de se ler.
+        let mudar_a_chave = || -> Result<(), HeraclitusError> {
+            let chave = ks.rotate_derived_state_key()?;
+            heraclitus_views::ckpt::definir_chave(&self.attr_dir, Some(chave));
+            Ok(())
+        };
+        match obras {
+            Some(obras) => {
+                drop(escritas);
+                mudar_a_chave()?;
+                self.refazer_ao_lado(obras, Some(AttrIndex::vazio_em(&self.attr_dir)))?;
+                self.gravar_views(|views, i| views.sem_snapshot(i))?;
             }
-            cur = last.saturating_add(1);
+            None => {
+                mudar_a_chave()?;
+                self.refazer_no_lugar()?;
+                drop(escritas);
+            }
         }
-        rebuilt.save(&self.attr_dir)?;
-        rebuilt.selar_por_fora();
-        *self.attr.write().unwrap() = rebuilt;
-        // Este é o único caminho que reconstrói AMBOS os lados do estado
-        // derivado a partir do LSN 0 (views logo acima, índice de atributos
-        // aqui): depois dele nada está incompleto e os checkpoints voltam a ser
-        // persistíveis (auditoria 2026-09-05, A46/A47). A marca das views já
-        // caiu no `rebuild(&log, None)` acima — tinha de cair ANTES do
-        // `views.checkpoint()`, senão os snapshots PRÉ-shred (com o plaintext
-        // da titular) ficavam em disco e o `remove_file(marker)` no fim
-        // apagava a única pista de que era preciso reconstruir (A50).
-        self.attr_nao_materializado
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(vez_do_indice);
 
         let subject_hash = blake3::hash(agent_id.as_bytes()).to_hex().to_string();
         let mut receipt = Episode::new(
@@ -3009,97 +3052,9 @@ impl Engine {
         receipt
             .attrs
             .insert("operation".into(), "crypto-shred".into());
-        drop(indexing);
         self.append_internal(receipt)?;
         std::fs::remove_file(marker)?;
         Ok(destroyed || recovery_pending)
-    }
-
-    /// Fail-closed compliance gate for the irreversible key destruction.
-    ///
-    /// Legal holds are resolved from their append-only events, not only from
-    /// sealed-segment HRKM flags, so a hold also protects an active tail that
-    /// has not sealed yet. Regulatory `PreventDestruction`, an unexpired
-    /// regulatory `RetainForSeconds` window, protected retention classes and
-    /// non-public classification independently veto the operation.
-    ///
-    /// Devolve `true` se o scan encontrou registos deste titular que já saem
-    /// como tombstone de crypto-shred — evidência de que uma chave dele já foi
-    /// destruída (auditoria recursiva 2026-10-03, iteração 2; ver
-    /// `shred_effect`).
-    fn ensure_crypto_shred_allowed(&self, agent_id: &str) -> Result<bool, HeraclitusError> {
-        let head = self.log.head();
-        let state = RegulatoryState::replay(self.log.as_ref(), head).map_err(|error| {
-            HeraclitusError::Config(format!(
-                "crypto-shred bloqueado: estado regulatório inválido: {error}"
-            ))
-        })?;
-        if let Some((_, motivo)) = self
-            .titulares_a_guardar(&state, agora_ms())
-            .into_iter()
-            .find(|(titular, _)| titular == agent_id)
-        {
-            return Err(HeraclitusError::Config(format!(
-                "crypto-shred bloqueado {motivo}"
-            )));
-        }
-
-        let active_holds: Vec<_> = state
-            .active_holds()
-            .map(|record| {
-                (
-                    record.hold.hold_id.as_str(),
-                    record.hold.scope.lsn_start,
-                    record.hold.scope.lsn_end,
-                )
-            })
-            .collect();
-        let mut ja_apagado = false;
-        let mut cursor = 0;
-        while cursor < head {
-            let batch = self.log.scan_leve(cursor, head, 256)?;
-            let Some((last_lsn, _)) = batch.last() else {
-                break;
-            };
-            for (lsn, episode) in &batch {
-                if episode.agent_id != agent_id {
-                    continue;
-                }
-                if episode.attrs.contains_key(heraclitus_log::KEY_MISSING_ATTR)
-                    || episode.content == heraclitus_crypto::SHREDDED
-                        && episode
-                            .attrs
-                            .get("__heraclitus_shredded")
-                            .is_some_and(|v| v == "true")
-                {
-                    ja_apagado = true;
-                }
-                if let Some((hold_id, _, _)) = active_holds
-                    .iter()
-                    .find(|(_, start, end)| *start <= *lsn && *lsn <= *end)
-                {
-                    return Err(HeraclitusError::Config(format!(
-                        "crypto-shred bloqueado pelo LegalHold {hold_id}"
-                    )));
-                }
-                if classe_a_guardar(episode) {
-                    return Err(HeraclitusError::Config(format!(
-                        "crypto-shred bloqueado pela classe de retenção no LSN {lsn}"
-                    )));
-                }
-                if episode
-                    .attrs
-                    .get("classification.rank")
-                    .is_some_and(|rank| rank.parse::<u16>().map_or(true, |rank| rank > 0))
-                {
-                    return Err(HeraclitusError::Config(format!(
-                        "crypto-shred bloqueado por informação classificada no LSN {lsn}"
-                    )));
-                }
-            }
-            cursor = last_lsn.saturating_add(1);
-        }
-        Ok(ja_apagado)
     }
 
     /// Os titulares cujos registos uma decisão regulatória manda guardar, e porquê.
@@ -4039,19 +3994,23 @@ impl Engine {
     ) -> Result<serde_json::Value, HeraclitusError> {
         let rows: Vec<serde_json::Value> = self
             .busca()?
-            .recall_hidratado(&self.log, &self.graph, text, k.min(MAX_TOP_K))?
+            .recall_hidratado(
+                &self.log,
+                &self.graph,
+                &|l| self.descartado(l),
+                text,
+                k.min(MAX_TOP_K),
+            )?
             .into_iter()
-            .filter(|(_, _, episodio, _)| episodio.as_ref().is_none_or(ve))
-            .map(|(id, lsn, episodio, score)| match episodio {
-                Some(ep) => serde_json::json!({
+            // Sem o episódio não se sabe se quem pergunta o pode ver.
+            .filter_map(|(_, lsn, episodio, score)| {
+                let ep = episodio.filter(|ep| ve(ep))?;
+                Some(serde_json::json!({
                     "lsn": lsn,
                     "id": ep.id.to_string(),
                     "content": crate::rest::bytes_str(&ep.content),
                     "score": score,
-                }),
-                None => serde_json::json!({
-                    "id": id.to_string(), "lsn": lsn, "score": score
-                }),
+                }))
             })
             .collect();
         Ok(serde_json::Value::Array(rows))
@@ -4285,7 +4244,7 @@ impl QueryBackend for Engine {
 
     fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
         // O(1) via o índice de offset por-LSN do log (seek directo).
-        self.log.read(lsn)
+        Ok(self.log.read(lsn)?.filter(|(l, e)| self.a_vista(*l, e)))
     }
 
     /// `agent_id = x` pelo índice de atributos (v8): `_agent` cobre todos os
@@ -4435,9 +4394,13 @@ impl QueryBackend for Engine {
             // já trouxe, em vez de reler o mesmo LSN do log — mesmo ranking,
             // mesmos scores, mesma resolução de `lsn == 0` pelo índice de
             // grafo e mesmo filtro de id.
-            let candidatos = self
-                .busca()?
-                .recall_hidratado(&self.log, &self.graph, text, fetch)?;
+            let candidatos = self.busca()?.recall_hidratado(
+                &self.log,
+                &self.graph,
+                &|l| self.descartado(l),
+                text,
+                fetch,
+            )?;
             let devolvidos = candidatos.len();
             let mut out = Vec::new();
             for (_id, lsn, episodio, score) in candidatos {
@@ -4446,16 +4409,10 @@ impl QueryBackend for Engine {
                         continue;
                     }
                 }
-                match episodio {
-                    Some(ep) => out.push((lsn, ep, score)),
-                    // Ramo de fallback preservado tal e qual, incluindo a
-                    // leitura SEM filtro de id: aqui o `lsn` é o `cand.lsn`
-                    // cru, que pode ser 0 e devolver outro episódio.
-                    None => {
-                        if let Some((l, e)) = self.log.read(lsn)? {
-                            out.push((l, e, score));
-                        }
-                    }
+                // Um candidato que já não se acha no log (a retenção levou-o) não
+                // tem linha: lia-se o LSN 0 e saía outro registo no lugar dele.
+                if let Some(ep) = episodio {
+                    out.push((lsn, ep, score));
                 }
             }
             let esgotado = devolvidos < fetch || fetch >= MAX_TOP_K.saturating_mul(4);
@@ -4473,7 +4430,8 @@ impl QueryBackend for Engine {
         k: usize,
         as_of: Option<Lsn>,
     ) -> Result<Vec<(Lsn, Episode, f32)>, HeraclitusError> {
-        self.busca()?.nearest(&self.log, vector, k, as_of)
+        self.busca()?
+            .nearest(&self.log, &|l| self.descartado(l), vector, k, as_of)
     }
 
     fn read_event(
@@ -4490,7 +4448,7 @@ impl QueryBackend for Engine {
         };
         let lsn = self.graph.read().unwrap().lsn_of(&id);
         Ok(match lsn {
-            Some(lsn) => match self.log.read(lsn)? {
+            Some(lsn) => match QueryBackend::read_lsn(self, lsn)? {
                 Some((lsn, e)) => EventLookup::Found(lsn, Box::new(e)),
                 None => EventLookup::Absent,
             },

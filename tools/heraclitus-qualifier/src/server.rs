@@ -127,6 +127,8 @@ impl Supervised {
                 config.push_str(&format!("{key} = {value}\n"));
             }
             config.push_str(&spec.durability.toml());
+            // The load comes from one credential, and its rate is the measurement.
+            config.push_str("[client_limits]\nrequests_per_second = 0\n");
             // One config file per attempt: the evidence keeps every address the
             // campaign tried, and `write_bytes_new` never overwrites.
             let config_path = spec.root.join(format!("heraclitus-attempt-{attempt}.toml"));

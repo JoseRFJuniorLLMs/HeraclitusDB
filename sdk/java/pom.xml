@@ -5,18 +5,29 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.joserfjuniorllms</groupId>
   <artifactId>heraclitusdb-client</artifactId>
-  <version>5.0.0</version>
+  <version>5.1.0</version>
   <name>HeraclitusDB</name>
   <description>Cliente do HeraclitusDB, o banco de auditoria que só cresce e se prova</description>
   <url>https://github.com/JoseRFJuniorLLMs/HeraclitusDB</url>
   <licenses>
     <license>
-      <name>GPL-2.0-only</name>
-      <url>https://www.gnu.org/licenses/old-licenses/gpl-2.0.html</url>
+      <name>Apache-2.0</name>
+      <url>https://www.apache.org/licenses/LICENSE-2.0.txt</url>
     </license>
   </licenses>
   <properties>
     <maven.compiler.release>11</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
+  <build>
+    <resources>
+      <resource>
+        <directory>${project.basedir}</directory>
+        <includes>
+          <include>LICENSE</include>
+        </includes>
+        <targetPath>META-INF</targetPath>
+      </resource>
+    </resources>
+  </build>
 </project>

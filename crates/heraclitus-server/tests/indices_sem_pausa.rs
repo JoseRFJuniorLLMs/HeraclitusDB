@@ -23,12 +23,13 @@ const DEMAIS: Duration = Duration::from_secs(20);
 /// O índice só olha para o teto de quatro em quatro mil registos.
 const ATE_SELAR: usize = 4096;
 
-fn abrir(dir: &Path) -> Arc<Engine> {
+fn abrir(dir: &Path, cifrada: bool) -> Arc<Engine> {
     // 1 MB: sela na primeira verificação.
     std::env::set_var("HERACLITUS_ATTR_RAM_MB", "1");
     Arc::new(
         Engine::open(&HeraclitusConfig {
             data_dir: dir.to_path_buf(),
+            encryption_at_rest: cifrada,
             ..Default::default()
         })
         .unwrap(),
@@ -99,14 +100,15 @@ fn queda(de: &Path) -> tempfile::TempDir {
     para
 }
 
-/// Cada registo de `0..n` está no índice, no LSN dele e em mais nenhum.
-fn conferir(e: &Engine, n: usize) {
+/// Cada registo de `0..n` está no índice, no LSN dele e em mais nenhum. Com cifra
+/// olha-se para um em cada 97: decifrar sem otimização é muito lento.
+fn conferir(e: &Engine, cifrada: bool, n: usize) {
     let procurar = |campo: &str, valor: &str| {
         e.attr_lookup_lsns(campo, valor, None)
             .unwrap()
             .expect("o índice conhece o campo")
     };
-    for i in 0..n {
+    for i in (0..n).step_by(if cifrada { 97 } else { 1 }) {
         let chave = format!("registo-numero-{i}");
         assert_eq!(procurar("chave", &chave), [i as u64], "{chave}");
     }
@@ -116,16 +118,16 @@ fn conferir(e: &Engine, n: usize) {
 }
 
 /// Uma queda agora não perde nada do índice nem do grafo.
-fn conferir_queda(dir: &Path, vivo: &Engine, n: usize) {
+fn conferir_queda(dir: &Path, cifrada: bool, vivo: &Engine, n: usize) {
     let imagem = queda(dir);
-    let e = abrir(imagem.path());
-    conferir(&e, n);
+    let e = abrir(imagem.path(), cifrada);
+    conferir(&e, cifrada, n);
     assert_eq!(e.graph_state_hash(), vivo.graph_state_hash());
     // E continua a servir depois de gravar por cima do que a queda deixou.
     e.append(registo(n)).unwrap();
     e.checkpoint_views().unwrap();
     drop(e);
-    conferir(&abrir(imagem.path()), n + 1);
+    conferir(&abrir(imagem.path(), cifrada), cifrada, n + 1);
 }
 
 /// Grava com `escrever` noutro fio e falha se não acabar a tempo.
@@ -145,10 +147,14 @@ fn sem_esperar(quem: &str, escrever: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn as_escritas_nao_esperam_pela_gravacao_dos_indices() {
-    for temporario in ["graph.ckpt.tmp", "attr_index.bin.tmp"] {
+    for (temporario, cifrada) in [
+        ("graph.ckpt.tmp", false),
+        ("attr_index.bin.tmp", false),
+        ("attr_index.bin.tmp", true),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let views = dir.path().join("views");
-        let e = abrir(dir.path());
+        let e = abrir(dir.path(), cifrada);
         for i in 0..50 {
             e.append(registo(i)).unwrap();
         }
@@ -168,8 +174,8 @@ fn as_escritas_nao_esperam_pela_gravacao_dos_indices() {
         });
         // As consultas veem tudo enquanto a gravação não acaba, e uma queda
         // a meio dela não estraga o que já estava no disco.
-        conferir(&e, 200);
-        conferir_queda(dir.path(), &e, 200);
+        conferir(&e, cifrada, 200);
+        conferir_queda(dir.path(), cifrada, &e, 200);
 
         let parar = Arc::new(AtomicBool::new(false));
         let leitor = {
@@ -181,10 +187,10 @@ fn as_escritas_nao_esperam_pela_gravacao_dos_indices() {
         assert!(gravacao.join().unwrap().is_err());
         parar.store(true, Ordering::SeqCst);
         leitor.join().unwrap();
-        conferir(&e, 200);
+        conferir(&e, cifrada, 200);
         e.checkpoint_views().unwrap();
         drop(e);
-        conferir(&abrir(dir.path()), 200);
+        conferir(&abrir(dir.path(), cifrada), cifrada, 200);
     }
 }
 
@@ -204,10 +210,10 @@ fn esperar(n: &AtomicUsize, ate: usize) {
 fn as_escritas_nao_esperam_pela_selagem() {
     // Presa a escrever o segmento, e depois já com ele escrito, no checkpoint
     // que o cita.
-    for no_segmento in [true, false] {
+    for (no_segmento, cifrada) in [(true, false), (false, false), (true, true), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let views = dir.path().join("views");
-        let e = abrir(dir.path());
+        let e = abrir(dir.path(), cifrada);
         e.append(registo(0)).unwrap();
         e.checkpoint_views().unwrap();
         if no_segmento {
@@ -234,8 +240,8 @@ fn as_escritas_nao_esperam_pela_selagem() {
                 .count()
         };
         assert_eq!(segmentos(), usize::from(!no_segmento));
-        conferir(&e, total);
-        conferir_queda(dir.path(), &e, total);
+        conferir(&e, cifrada, total);
+        conferir_queda(dir.path(), cifrada, &e, total);
 
         let parar = Arc::new(AtomicBool::new(false));
         let leitor = {
@@ -247,13 +253,13 @@ fn as_escritas_nao_esperam_pela_selagem() {
         let _ = e.checkpoint_attr();
         parar.store(true, Ordering::SeqCst);
         leitor.join().unwrap();
-        conferir(&e, total);
+        conferir(&e, cifrada, total);
         e.checkpoint_views().unwrap();
         assert_eq!(segmentos(), 1, "agora sem nada a estorvar, sela");
-        conferir(&e, total);
-        conferir_queda(dir.path(), &e, total);
+        conferir(&e, cifrada, total);
+        conferir_queda(dir.path(), cifrada, &e, total);
         drop(e);
-        conferir(&abrir(dir.path()), total);
+        conferir(&abrir(dir.path(), cifrada), cifrada, total);
     }
 }
 
@@ -264,7 +270,7 @@ fn as_escritas_nao_esperam_pela_selagem() {
 #[test]
 fn nao_se_sela_com_uma_escrita_por_indexar() {
     let dir = tempfile::tempdir().unwrap();
-    let e = abrir(dir.path());
+    let e = abrir(dir.path(), false);
     for i in 0..10 {
         e.append(registo(i)).unwrap();
     }
@@ -298,10 +304,10 @@ fn nao_se_sela_com_uma_escrita_por_indexar() {
     e.index_applied(lsn, &atrasado);
     drop(voo);
     fio.join().unwrap();
-    conferir(&e, total);
+    conferir(&e, false, total);
 
-    let depois = abrir(imagem.path());
+    let depois = abrir(imagem.path(), false);
     let no_log = depois.log.head() as usize;
     assert!(no_log >= gravados_na_queda);
-    conferir(&depois, no_log);
+    conferir(&depois, false, no_log);
 }

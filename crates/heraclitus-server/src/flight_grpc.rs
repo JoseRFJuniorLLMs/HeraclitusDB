@@ -19,7 +19,7 @@ use arrow_flight::{
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use heraclitus_analytics::vectorized::{episodes_to_batches_sized, BATCH_ROWS};
-use heraclitus_core::{AccessRole, HeraclitusConfig, HeraclitusError};
+use heraclitus_core::{AccessRole, Episode, HeraclitusConfig, HeraclitusError, Lsn};
 use heraclitus_log::EpisodeLog;
 use heraclitus_query::alcance::Alcance;
 use std::sync::Arc;
@@ -30,6 +30,9 @@ use tonic::{Request, Response, Status, Streaming};
 /// O servidor liga-o a `Engine::audit_query`; fica como closure para o
 /// serviço não depender do `Engine` (o Flight só precisa do log).
 pub type FlightAudit = Arc<dyn Fn(&str, &str, bool) -> Result<(), String> + Send + Sync>;
+
+/// O que se pode entregar: o servidor tira o que a retenção mandou sair.
+pub type FlightVisivel = Arc<dyn Fn(Lsn, &Episode) -> bool + Send + Sync>;
 
 /// Política de acesso do Flight: a MESMA autenticação Bearer do gRPC
 /// principal e, opcionalmente, a meta-auditoria.
@@ -43,6 +46,7 @@ pub type FlightAudit = Arc<dyn Fn(&str, &str, bool) -> Result<(), String> + Send
 pub struct FlightGuard {
     auth: Arc<crate::auth::Authenticator>,
     audit: Option<FlightAudit>,
+    visivel: Option<FlightVisivel>,
 }
 
 impl FlightGuard {
@@ -57,11 +61,20 @@ impl FlightGuard {
     /// Com o autenticador do servidor: uma credencial revogada no ficheiro
     /// deixa de valer aqui ao mesmo tempo que no gRPC e no REST.
     pub fn new(auth: Arc<crate::auth::Authenticator>) -> Self {
-        Self { auth, audit: None }
+        Self {
+            auth,
+            audit: None,
+            visivel: None,
+        }
     }
 
     pub fn with_audit(mut self, audit: FlightAudit) -> Self {
         self.audit = Some(audit);
+        self
+    }
+
+    pub fn with_visivel(mut self, visivel: FlightVisivel) -> Self {
+        self.visivel = Some(visivel);
         self
     }
 }
@@ -69,6 +82,7 @@ impl FlightGuard {
 pub struct HeraclitusFlight {
     log: Arc<dyn EpisodeLog>,
     audit: Option<FlightAudit>,
+    visivel: Option<FlightVisivel>,
 }
 
 impl HeraclitusFlight {
@@ -77,8 +91,12 @@ impl HeraclitusFlight {
     /// construtor não é público — servir `HeraclitusFlight` sem o interceptor
     /// faria cada pedido falhar com `principal ausente` (fail-closed), mas a
     /// única via suportada é [`serve_flight`].
-    fn new<L: EpisodeLog + 'static>(log: Arc<L>, audit: Option<FlightAudit>) -> Self {
-        Self { log, audit }
+    fn new<L: EpisodeLog + 'static>(log: Arc<L>, guard: &FlightGuard) -> Self {
+        Self {
+            log,
+            audit: guard.audit.clone(),
+            visivel: guard.visivel.clone(),
+        }
     }
 
     /// A auditoria é um append ao log (com fsync em `Always`): bloqueante,
@@ -139,6 +157,7 @@ impl FlightService for HeraclitusFlight {
             }
         };
         let log = self.log.clone();
+        let visivel = self.visivel.clone();
         static ADMISSION: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let permit = ADMISSION
@@ -168,7 +187,8 @@ impl FlightService for HeraclitusFlight {
                     }
                     for row in rows {
                         cursor = row.0.saturating_add(1);
-                        if !principal.ve(&row.1) {
+                        let saiu = visivel.as_ref().is_some_and(|v| !v(row.0, &row.1));
+                        if saiu || !principal.ve(&row.1) {
                             continue;
                         }
                         // `size` mede a RAM retida em `pending` (o Episode
@@ -318,11 +338,9 @@ pub async fn serve_flight<L: EpisodeLog + 'static>(
     if !local.ip().is_loopback() {
         return Err("Flight has no TLS transport; only loopback listeners are supported".into());
     }
-    let FlightGuard { auth, audit } = guard;
+    let flight = HeraclitusFlight::new(log, &guard);
     let svc =
-        FlightServiceServer::with_interceptor(HeraclitusFlight::new(log, audit), move |req| {
-            auth.authenticate(req)
-        });
+        FlightServiceServer::with_interceptor(flight, move |req| guard.auth.authenticate(req));
     let handle = tokio::spawn(async move {
         let incoming = crate::incoming_sem_nagle(listener);
         let _ = tonic::transport::Server::builder()

@@ -9,7 +9,7 @@
 #
 #   --completa          a edição com os módulos opcionais (desligados até a configuração os ligar)
 #   --painel            liga o painel em http://127.0.0.1:7475/painel
-#   --versao v6.0.0     em vez da mais recente
+#   --versao v6.0.1     em vez da mais recente
 #   --arquivo ARQ       usa um .tar.gz já baixado, sem rede (o .sha256 ao lado é conferido)
 #   --pasta DIR         instala tudo numa pasta, sem root e sem serviço
 #   --remover           tira o serviço e os programas; os dados e as credenciais ficam
@@ -218,7 +218,13 @@ diga "  HTTP          http://127.0.0.1:7475"
 ! grep -q '^panel = true' "$conf/heraclitus.toml" || diga "  Painel        http://127.0.0.1:7475/painel"
 diga "  Configuração  $conf/heraclitus.toml"
 diga "  Credenciais   $conf/credentials (admin.token e writer.token)"
-if ! $atualizar; then
+if $atualizar; then
+  grep -q '^\[client_limits\]' "$conf/heraclitus.toml" || {
+    diga
+    diga "Cada credencial passa a ter um limite de 500 pedidos por segundo (um lote conta como um)."
+    diga "Para mudar, escreva [client_limits] no fim da configuração."
+  }
+else
   diga
   diga "Guarde uma cópia das chaves da cifra fora desta máquina, longe da cópia dos dados:"
   diga "  heraclitus backup keys $dados --to DESTINO"
