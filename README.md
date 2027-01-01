@@ -661,8 +661,9 @@ flowchart TB
   grave aqui o resumo dele.
 - **Não isola vários órgãos em bases separadas no mesmo servidor.** Os alcances separam o acesso
   dentro de uma base; para bases separadas, rode um servidor por órgão.
-- **Não mantém os índices em disco.** Eles ficam na memória e são refeitos ao iniciar. No nosso teste,
-  200 mil registros pequenos ocuparam 134 MB, e o servidor reiniciou em 0,6 s.
+- **Índices de segmentos selados ficam em disco** (desde a v4.1.0): o servidor mantém em memória
+  apenas metadados, filtros de Bloom, índice esparso e o segmento ativo com teto. Na carga de
+  20 milhões de registros, a RAM do servidor ficou entre 0,87 e 1,20 GB.
 - **Não substitui o seu banco relacional.** Ele fica ao lado, guardando o que aconteceu.
 
 ---
