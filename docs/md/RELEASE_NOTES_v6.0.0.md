@@ -35,6 +35,20 @@ disto atualiza e continua como estava.
   registros aos outros e o refaz, sem parar. Com um servidor só, `heraclitus repair` faz o mesmo a partir de
   uma cópia de segurança. O segmento só entra se for exatamente o que tinha sido gravado.
 
+## Quanta memória pede
+
+O instalador liga a cifra em repouso. Nesta versão, com ela ligada, o índice das consultas por atributo fica
+todo na memória, que **cresce com a base**. Sem cifra, ele vai para o disco e a memória tem teto. Medido com a
+carga do PostgreSQL na 4.1.1, que tem o mesmo índice:
+
+| Registros | Com cifra (padrão do instalador) | Sem cifra |
+| --- | --- | --- |
+| 2 milhões | 1,6 GB | 0,95 GB |
+| 10 milhões | 7 a 8 GB, estimado | 1,4 GB |
+
+Com cifra, use uma máquina de 8 GB até 5 milhões de registros e de 16 GB até 10 milhões. Acima disso, espere a
+6.0.1, que põe o índice cifrado no disco.
+
 ## O que foi corrigido
 
 - O servidor não terminava enquanto houvesse alguém a acompanhar os registros ao vivo, e o serviço esperava

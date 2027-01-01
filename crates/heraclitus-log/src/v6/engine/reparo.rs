@@ -734,6 +734,9 @@ pub fn reparar_parado(
     let mut tentativas = Vec::new();
     let mut fora = Intervalos::default();
     tentativas.extend(reparar_o_aberto_parado(root, &mut fontes)?);
+    if tentativas.iter().all(|t: &Tentativa| t.resultado.is_ok()) {
+        tentativas.extend(o_fim_por_reparar(root)?);
+    }
     for (_, path) in discover(&segments_dir)?.active {
         let (registos, _) = ler_aberto(&path, 0..=Lsn::MAX)?;
         fora.unir(&Exame::de(&registos, chaves).ordens);
@@ -852,9 +855,29 @@ fn reparar_o_aberto_parado(root: &Path, fontes: &mut [Fonte]) -> V6Result<Option
     }))
 }
 
+/// O fim do segmento aberto que não se lê, e de que a árvore também não fala: a base não
+/// abre, e não há como saber que registos lá estavam.
+fn o_fim_por_reparar(root: &Path) -> V6Result<Option<Tentativa>> {
+    let cauda = crate::v6::duravel::analisar_cauda(root)?;
+    Ok(cauda.map(|c| Tentativa {
+        segmento: c.segmento,
+        de: c.primeiro_lsn_perdido,
+        ate: c.primeiro_lsn_perdido + 1,
+        resultado: Err(corrupt(
+            CTX,
+            format!(
+                "o segmento aberto não se lê a partir do registro {}, e nada confirma o que lá \
+                 estava; `heraclitus recover-tail` mostra o que se perde ao continuar sem ele",
+                c.primeiro_lsn_perdido
+            ),
+        )),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v6::arvore;
     use heraclitus_core::EventKind;
 
     fn abrir(dir: &Path) -> V6Log {
@@ -1071,6 +1094,30 @@ mod tests {
         assert!(r[0].resultado.is_err());
     }
 
+    /// Sem a árvore nada confirma o fim do segmento aberto. A base não abre, e quem repara
+    /// tem de o saber: um relatório vazio dizia que não havia nada estragado.
+    #[test]
+    fn o_fim_que_nada_confirma_nao_passa_por_inteiro() {
+        let t = tempfile::tempdir().unwrap();
+        let (da, copia) = (t.path().join("a"), t.path().join("copia"));
+        let a = abrir(&da);
+        encher(&a, 10);
+        drop(a);
+        super::super::super::copia::copiar(&da, &copia, None).unwrap();
+        std::fs::remove_file(da.join(arvore::FICHEIRO_CKPT)).unwrap();
+        let f = std::fs::read_dir(da.join("segments")).unwrap().next();
+        estragar(&f.unwrap().unwrap().path(), 0.98);
+        assert!(V6Log::open(&da, 4096, FsyncPolicy::Always).is_err());
+        let r = reparar_parado(&da, &[copia], None).unwrap();
+        let [Tentativa {
+            de: 9, resultado, ..
+        }] = &r[..]
+        else {
+            panic!("{r:?}");
+        };
+        assert!(resultado.is_err());
+    }
+
     /// Com o servidor parado, e sem ele sequer arrancar.
     #[test]
     fn uma_base_que_ja_nao_arranca() {
@@ -1110,7 +1157,8 @@ mod tests {
     }
 
     /// Estragos ao acaso nas duas cópias: ou volta tudo tal e qual, ou diz-se que não.
-    /// Nunca passa um registo que não seja o que foi gravado.
+    /// Nunca passa um registo que não seja o que foi gravado. Com a outra cópia inteira,
+    /// volta sempre tudo, a não ser o cabeçalho do segmento aberto, que não está em nenhuma.
     #[test]
     fn estragos_ao_acaso_nas_duas_copias() {
         let t = tempfile::tempdir().unwrap();
@@ -1119,6 +1167,7 @@ mod tests {
         encher(&a, 90);
         a.pack_pending(PackingProfile::Balanced).unwrap();
         let certo = tudo(&a);
+        a.guardar_a_arvore().unwrap();
         drop(a);
         super::super::super::copia::copiar(&da, &db, None).unwrap();
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
@@ -1128,9 +1177,10 @@ mod tests {
             x ^= x << 17;
             (x % n as u64) as usize
         };
-        let (mut inteiros, mut perdidos) = (0, 0);
+        let mut perdidos = 0;
         for volta in 0..60 {
             let (va, vb) = (t.path().join("va"), t.path().join("vb"));
+            let mut cabecalho = false;
             for (de, para, n) in [(&da, &va, 1 + volta / 6), (&db, &vb, volta / 6)] {
                 let _ = std::fs::remove_dir_all(para);
                 super::super::super::copia::copiar(de, para, None).unwrap();
@@ -1141,33 +1191,31 @@ mod tests {
                     let f = &f[acaso(f.len())];
                     let mut b = std::fs::read(f).unwrap();
                     let (de, quantos) = (acaso(b.len()), 1 + acaso(600));
+                    cabecalho |= de < 64 && f.to_string_lossy().ends_with(".active.hrkl");
                     for i in 0..quantos.min(b.len() - de) {
                         b[de + i] = acaso(256) as u8;
                     }
                     std::fs::write(f, b).unwrap();
                 }
             }
-            let r = reparar_parado(&va, std::slice::from_ref(&vb), None).unwrap_or_default();
-            let Ok(a) = V6Log::open(&va, 4096, FsyncPolicy::Always) else {
-                perdidos += 1;
-                continue;
-            };
-            let v = a.registos_brutos(0, certo.len() as u64);
+            // A árvore não vai nas cópias; a base estragada tem a dela.
+            for f in [arvore::FICHEIRO_NOS, arvore::FICHEIRO_CKPT] {
+                std::fs::copy(da.join(f), va.join(f)).unwrap();
+            }
+            let r = reparar_parado(&va, std::slice::from_ref(&vb), None);
+            let disse = !matches!(&r, Ok(r) if r.iter().all(|t| t.resultado.is_ok()));
+            let v = V6Log::open(&va, 4096, FsyncPolicy::Always)
+                .and_then(|a| a.registos_brutos(0, certo.len() as u64));
             match v {
-                Ok(v) if v.len() == certo.len() => {
-                    assert!(v == certo, "volta {volta}: {r:?}");
-                    inteiros += 1;
-                }
+                Ok(v) if v.len() == certo.len() => assert!(v == certo, "volta {volta}: {r:?}"),
                 _ => {
-                    assert!(
-                        r.iter().any(|t| t.resultado.is_err()),
-                        "volta {volta}: {r:?}"
-                    );
+                    assert!(disse, "volta {volta}: {r:?}");
+                    assert!(volta >= 6 || cabecalho, "a outra cópia está inteira: {r:?}");
                     perdidos += 1;
                 }
             }
         }
-        assert!(inteiros > 20 && perdidos > 0, "{inteiros} {perdidos}");
+        assert!(perdidos > 0);
     }
 
     /// Manda sair `quais` nos dois, e só o segundo é que já os tirou do disco.

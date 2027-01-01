@@ -58,4 +58,6 @@ outra vez.
 - Não substitui a cópia de segurança: conserta segmentos, não uma base apagada. Para isso use
   `heraclitus backup restore`.
 - Com o servidor parado, um registro do segmento ainda aberto só entra se a árvore de histórico confirmar que é
-  o certo. Os gravados nos últimos segundos antes da falha podem não estar nela.
+  o certo. Os gravados nos últimos segundos antes da falha podem não estar nela, e o comando diz a partir de qual.
+  O começo do arquivo desse segmento também não se refaz. Num cluster, com o servidor ligado, nada disto se
+  aplica.
