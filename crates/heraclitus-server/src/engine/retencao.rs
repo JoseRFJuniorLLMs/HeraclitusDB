@@ -419,8 +419,12 @@ impl Engine {
             // Os índices em disco também têm o conteúdo.
             {
                 let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
-                let mut views = self.views.lock().unwrap();
-                views.refazer_as_marcadas(&self.log)?;
+                let obras = self.views.lock().unwrap().obras_da_retencao();
+                match obras {
+                    Some(obras) if obras.is_empty() => {}
+                    Some(obras) => self.refazer_ao_lado(obras, None)?,
+                    None => self.views.lock().unwrap().refazer_as_marcadas(&self.log)?,
+                }
             }
             self.checkpoint_views()?;
             self.checkpoint_attr()?;
@@ -617,6 +621,72 @@ mod tests {
         e.tirar_retencao("jose", "sessoes").unwrap();
         assert!(e.regras_de_retencao().unwrap().is_empty());
         assert!(e.tirar_retencao("jose", "sessoes").is_err());
+    }
+
+    /// As views que não sabem esquecer refazem-se ao lado, com a base a funcionar.
+    #[cfg(all(target_os = "linux", feature = "search"))]
+    #[test]
+    fn refazer_a_busca_nao_para_as_escritas() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::open(&HeraclitusConfig {
+            data_dir: dir.path().into(),
+            ..crate::modulos::configuracao_com_tudo()
+        })
+        .unwrap();
+        for n in 0..40 {
+            e.append(registo(if n % 2 == 0 { "Sessao" } else { "Processo" }, n))
+                .unwrap();
+        }
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 30))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        // Quem abre um FIFO para escrever fica preso até alguém o ler.
+        let preso = e.attr_dir.join("text.ckpt.tmp");
+        let feito = std::process::Command::new("mkfifo").arg(&preso).status();
+        assert!(feito.unwrap().success());
+        std::thread::scope(|s| {
+            let apagar = s.spawn(|| e.apagar_descartados());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!apagar.is_finished(), "devia estar preso");
+            let (feito, espera) = std::sync::mpsc::channel();
+            let e = &e;
+            let escrever = s.spawn(move || {
+                (40..80).for_each(|n| assert!(e.append(registo("Processo", n)).is_ok()));
+                feito.send(()).unwrap();
+            });
+            let a_tempo = espera.recv_timeout(std::time::Duration::from_secs(20));
+            std::io::copy(
+                &mut std::fs::File::open(&preso).unwrap(),
+                &mut std::io::sink(),
+            )
+            .unwrap();
+            escrever.join().unwrap();
+            assert!(apagar.join().unwrap().is_err(), "o FIFO faz falhar");
+            a_tempo.expect("as escritas esperaram que se refizesse a busca");
+        });
+        let _ = std::fs::remove_file(&preso);
+        e.apagar_descartados().unwrap().unwrap();
+        let confere = |e: &Engine| {
+            let idx = e.busca.as_ref().unwrap().text.read().unwrap();
+            let mut achados: Vec<_> = idx.search("conteudo", 200).iter().map(|h| h.lsn).collect();
+            achados.sort_unstable();
+            let do_tipo = |lsn: &Lsn| {
+                let (_, ep) = e.log.read(*lsn).unwrap().unwrap();
+                ep.content.starts_with(b"conteudo")
+            };
+            let lsns: Vec<_> = (0..e.log.head()).filter(do_tipo).collect();
+            assert_eq!((achados.len(), achados), (60, lsns));
+        };
+        confere(&e);
+        e.checkpoint_views().unwrap();
+        drop(e);
+        confere(
+            &Engine::open(&HeraclitusConfig {
+                data_dir: dir.path().into(),
+                ..crate::modulos::configuracao_com_tudo()
+            })
+            .unwrap(),
+        );
     }
 
     /// A queda entre a ordem e o disco: o arranque ainda encontra o conteúdo.

@@ -950,6 +950,10 @@ impl View for VectorIndex {
     fn reset(&mut self) {
         *self = VectorIndex::new(self.metric.clone());
     }
+
+    fn vazia(&self) -> Option<Self> {
+        Some(VectorIndex::new(self.metric.clone()))
+    }
 }
 
 /// Corpo bincode de um `vector.ckpt`, sem o cabeçalho de `heraclitus_views::ckpt`

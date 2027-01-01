@@ -246,6 +246,9 @@ impl heraclitus_views::View for EntityResolver {
     fn reset(&mut self) {
         *self = EntityResolver::new();
     }
+    fn vazia(&self) -> Option<Self> {
+        Some(EntityResolver::new())
+    }
 }
 
 #[cfg(test)]

@@ -587,6 +587,13 @@ impl View for ActivationStore {
         *self.registos.get_mut().unwrap_or_else(|e| e.into_inner()) = Registos::default();
         self.watermark = 0;
     }
+
+    fn vazia(&self) -> Option<Self> {
+        Some(Self {
+            decay: self.decay,
+            ..Self::default()
+        })
+    }
 }
 
 #[cfg(test)]

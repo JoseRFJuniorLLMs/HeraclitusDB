@@ -1036,6 +1036,10 @@ impl View for TextIndex {
     fn reset(&mut self) {
         *self = TextIndex::default();
     }
+
+    fn vazia(&self) -> Option<Self> {
+        Some(TextIndex::default())
+    }
 }
 
 #[cfg(test)]

@@ -312,6 +312,16 @@ pub trait Fotografia: Send {
     fn gravar(self: Box<Self>, dir: &Path) -> Result<(), HeraclitusError>;
 }
 
+/// Uma view a ser refeita ao lado da que está a uso, que entretanto continua a
+/// responder e a receber escritas.
+pub trait Obra: Send {
+    /// A nova.
+    fn view(&mut self) -> &mut dyn View;
+    /// Põe a nova no lugar da antiga, que volta daqui para se largar sem lock nenhum:
+    /// libertar também demora.
+    fn trocar(self: Box<Self>) -> Box<dyn Send>;
+}
+
 /// A materialized view over the log.
 fn is_agent_evidence(event: &Episode) -> bool {
     matches!(&event.kind, EventKind::Custom(kind) if kind == "AgentEvidence")
@@ -363,6 +373,22 @@ pub trait View: Send + Sync {
     }
     /// Reset internal state ahead of a rebuild from `lsn`.
     fn reset(&mut self);
+    /// Uma view vazia com a mesma configuração, para encher ao lado desta.
+    fn vazia(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+    /// Começa a refazer-se ao lado. `None` (o normal) se só sabe refazer-se no lugar.
+    fn obra(&self) -> Option<Box<dyn Obra>> {
+        None
+    }
+    /// `true` se só guarda o que fica de um registo depois de apagado o titular (o id,
+    /// o LSN e os pais): apagar um titular não a muda.
+    fn so_o_que_fica(&self) -> bool {
+        false
+    }
     /// Fica como se os registos `_saem`, que a retenção descartou, nunca tivessem
     /// passado por cá. `false` (o normal) se a view não o sabe fazer: o registry
     /// refaz-a a partir do log, sem eles.
@@ -399,7 +425,87 @@ pub struct ViewRegistry {
     por_refazer: Vec<bool>,
 }
 
+/// As views que se estão a refazer ao lado do registry.
+pub struct Obras {
+    /// O índice no registry, a view, e até que LSN já está no disco.
+    obras: Vec<(usize, Box<dyn Obra>, Option<Lsn>)>,
+    fora: Intervalos,
+    ultimo: Lsn,
+}
+
+impl Obras {
+    pub fn is_empty(&self) -> bool {
+        self.obras.is_empty()
+    }
+
+    /// Os registos do log, por ordem e desde o LSN 0.
+    pub fn apply(&mut self, lsn: Lsn, event: &Episode) {
+        if fora_das_views(event) || self.fora.contem(lsn) {
+            return;
+        }
+        for (_, obra, _) in &mut self.obras {
+            obra.view().apply(lsn, event);
+        }
+        self.ultimo = lsn;
+    }
+
+    /// Grava-as já, para não ser preciso fazê-lo com as escritas à espera.
+    pub fn gravar(&mut self, dir: &Path) -> Result<(), HeraclitusError> {
+        for (_, obra, gravada) in &mut self.obras {
+            obra.view().checkpoint(dir)?;
+            *gravada = Some(self.ultimo);
+        }
+        Ok(())
+    }
+}
+
 impl ViewRegistry {
+    /// Começa a refazer ao lado as views que `quais` escolher, pela posição. `None` se
+    /// alguma não o sabe fazer.
+    fn comecar_obras(&self, quais: impl Fn(usize) -> bool) -> Option<Obras> {
+        let obras = (self.views.iter().enumerate())
+            .filter(|(i, _)| quais(*i))
+            .map(|(i, v)| Some((i, v.obra()?, None)))
+            .collect::<Option<_>>()?;
+        Some(Obras {
+            obras,
+            fora: self.fora.clone(),
+            ultimo: 0,
+        })
+    }
+
+    /// As que não souberam esquecer o que a retenção levou.
+    pub fn obras_da_retencao(&self) -> Option<Obras> {
+        self.comecar_obras(|i| self.por_refazer[i])
+    }
+
+    /// As que têm o que se apaga com um titular. Nenhum snapshot que está no disco
+    /// serve mais: a chave deles muda com o apagamento.
+    pub fn obras_do_apagamento(&mut self) -> Option<Obras> {
+        self.checkpoint_watermarks.fill(None);
+        self.comecar_obras(|i| !self.views[i].so_o_que_fica())
+    }
+
+    /// Põe no lugar as views refeitas, que têm de ter todo o log. Devolve as antigas.
+    pub fn acabar_obras(&mut self, obras: Obras) -> Vec<Box<dyn Send>> {
+        // Uma ordem da retenção que chegou entretanto.
+        let mudou = self.fora != obras.fora;
+        let mut antigas = Vec::new();
+        for (i, mut obra, gravada) in obras.obras {
+            self.por_refazer[i] = mudou && !obra.view().esquecer(&self.fora);
+            self.watermarks_vec[i] = obras.ultimo;
+            self.checkpoint_watermarks[i] = gravada.filter(|_| !mudou);
+            self.dirty[i] = self.checkpoint_watermarks[i] != Some(obras.ultimo);
+            antigas.push(obra.trocar());
+        }
+        antigas
+    }
+
+    /// `true` se nada do que a view `i` tem no disco serve.
+    pub fn sem_snapshot(&self, i: usize) -> bool {
+        self.checkpoint_watermarks[i].is_none()
+    }
+
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self, HeraclitusError> {
         let dir = data_dir.into().join("views");
         std::fs::create_dir_all(&dir)?;
