@@ -752,11 +752,7 @@ impl DeferredAnchorState {
             |error| DeferredAnchorError::Storage(error.to_string()),
             |lsn, episode| {
                 if episode.kind.label() != ANCHOR_EVENT
-                    || episode
-                        .attrs
-                        .get("compliance.generated")
-                        .map(String::as_str)
-                        != Some("true")
+                    || !crate::varrimento::e_episodio_de_compliance(&episode)
                 {
                     return Ok(());
                 }

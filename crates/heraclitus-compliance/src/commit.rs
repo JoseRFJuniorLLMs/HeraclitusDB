@@ -112,62 +112,75 @@ pub fn aggregate_root(segment_roots: &[[u8; 32]]) -> [u8; 32] {
 ///
 /// Só entram segmentos **selados**: o tail é mutável, e ancorá-lo produziria
 /// um compromisso que deixa de reproduzir no instante seguinte.
+/// Prefixo contíguo de cobertura: `(raízes, último LSN coberto)`.
+///
+/// Auditoria 2027-01-01: a versão anterior dobrava TODOS os segmentos
+/// selados até ao watermark e afirmava cobertura até ele, mesmo com um
+/// buraco no meio (segmento em falta, raiz zero filtrada em silêncio,
+/// segmento ainda não selado entre dois selados). Um commitment ancorado
+/// passava a atestar história que não incluía. Agora a cobertura pára no
+/// primeiro buraco/sobreposição e o `lsn` do commitment é o fim real do
+/// prefixo — nunca o watermark pedido.
+fn prefixo_contiguo(
+    mut segs: Vec<(Lsn, Lsn, [u8; 32])>,
+    watermark_lsn: Lsn,
+) -> (Vec<[u8; 32]>, Lsn) {
+    segs.sort_by_key(|s| s.0);
+    let mut roots = Vec::new();
+    let mut coberto_ate: Option<Lsn> = None;
+    for (first, last, root) in segs {
+        if last > watermark_lsn || root == [0; 32] || first > last {
+            break;
+        }
+        match coberto_ate {
+            None => {}
+            Some(fim) if first == fim.saturating_add(1) => {}
+            // Buraco ou sobreposição: a cobertura honesta acaba aqui.
+            Some(_) => break,
+        }
+        roots.push(root);
+        coberto_ate = Some(last);
+    }
+    (roots, coberto_ate.unwrap_or(0))
+}
+
 fn sealed_roots(
     manifest: &DatabaseManifest,
     watermark_lsn: Lsn,
-) -> (Vec<[u8; 32]>, CommitmentDomain) {
+) -> (Vec<[u8; 32]>, Lsn, CommitmentDomain) {
     if !manifest.segments_v2.is_empty() {
-        let mut segs: Vec<_> = manifest
+        let segs = manifest
             .segments_v2
             .iter()
-            .filter(|s| s.last_lsn <= watermark_lsn && s.logical_root != [0; 32])
+            .map(|s| (s.first_lsn, s.last_lsn, s.logical_root))
             .collect();
-        segs.sort_by_key(|s| s.first_lsn);
-        return (
-            segs.iter().map(|s| s.logical_root).collect(),
-            CommitmentDomain::V6Logical,
-        );
+        let (roots, ate) = prefixo_contiguo(segs, watermark_lsn);
+        return (roots, ate, CommitmentDomain::V6Logical);
     }
-    let mut segs: Vec<_> = manifest
+    let segs = manifest
         .segments
         .iter()
-        .filter(|s| {
-            s.state == SegmentState::Frozen
-                && s.last_lsn <= watermark_lsn
-                && s.payload_hash != [0; 32]
-        })
+        .filter(|s| s.state == SegmentState::Frozen)
+        .map(|s| (s.first_lsn, s.last_lsn, s.payload_hash))
         .collect();
-    segs.sort_by_key(|s| s.first_lsn);
-    (
-        segs.iter().map(|s| s.payload_hash).collect(),
-        CommitmentDomain::LegacyPhysical,
-    )
+    let (roots, ate) = prefixo_contiguo(segs, watermark_lsn);
+    (roots, ate, CommitmentDomain::LegacyPhysical)
 }
 
 /// O maior watermark ancorável de um manifesto: o maior `last_lsn` selado.
 pub fn current_watermark_of(manifest: &DatabaseManifest) -> Lsn {
-    if !manifest.segments_v2.is_empty() {
-        return manifest
-            .segments_v2
-            .iter()
-            .map(|s| s.last_lsn)
-            .max()
-            .unwrap_or(0);
-    }
-    manifest
-        .segments
-        .iter()
-        .filter(|s| s.state == SegmentState::Frozen)
-        .map(|s| s.last_lsn)
-        .max()
-        .unwrap_or(0)
+    // O maior watermark ANCORÁVEL é o fim do prefixo contíguo selado, não o
+    // maior `last_lsn` que exista depois de um buraco.
+    sealed_roots(manifest, Lsn::MAX).1
 }
 
-/// Compromisso sobre todos os segmentos selados contidos em `[0, watermark]`.
+/// Compromisso sobre o prefixo contíguo de segmentos selados até
+/// `watermark`. Se houver um buraco antes dele, `Commitment::lsn` é o fim
+/// do prefixo coberto — o commitment nunca afirma cobertura que não tem.
 pub fn commit_at_manifest(manifest: &DatabaseManifest, watermark_lsn: Lsn) -> Commitment {
-    let (roots, domain) = sealed_roots(manifest, watermark_lsn);
+    let (roots, ate, domain) = sealed_roots(manifest, watermark_lsn);
     Commitment {
-        lsn: watermark_lsn,
+        lsn: ate,
         root: aggregate_root(&roots),
         segments: roots.len() as u64,
         domain,
@@ -194,6 +207,47 @@ pub fn commit_now<L: EpisodeLog + ?Sized>(log: &L) -> Commitment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commitment_nao_ancora_cobertura_com_buraco() {
+        // Auditoria 2027-01-01: segmentos [0..9] e [20..29] com watermark
+        // 29 ancoravam como se cobrissem tudo até 29; o buraco 10..19 não
+        // era verificado e o imprint afirmava cobertura completa.
+        use heraclitus_core::runtime::{RetentionPolicy, SegmentDescriptorV2};
+        let seg = |id: u64, first: u64, last: u64, root: u8| SegmentDescriptorV2 {
+            segment_id: id,
+            first_lsn: first,
+            last_lsn: last,
+            record_count: last - first + 1,
+            canonical_codec: 1,
+            logical_root: [root; 32],
+            min_hlc: 0,
+            max_hlc: 0,
+            active_generation: 1,
+            generations: Vec::new(),
+            hrki: None,
+            parquet: None,
+            retention: RetentionPolicy::default(),
+        };
+        let mut manifest = DatabaseManifest::default();
+        manifest.segments_v2 = vec![seg(1, 0, 9, 1), seg(2, 20, 29, 2)];
+        assert_eq!(
+            current_watermark_of(&manifest),
+            9,
+            "watermark ancorável pára no buraco"
+        );
+        let c = commit_at_manifest(&manifest, 29);
+        assert_eq!(c.lsn, 9, "commitment não pode afirmar cobertura até 29");
+        assert_eq!(c.segments, 1);
+        // Sem buraco, cobre tudo.
+        manifest.segments_v2 = vec![seg(1, 0, 9, 1), seg(2, 10, 29, 2)];
+        assert_eq!(current_watermark_of(&manifest), 29);
+        let c = commit_at_manifest(&manifest, 29);
+        assert_eq!((c.lsn, c.segments), (29, 2));
+        // Raiz zero no meio também é buraco, não segmento invisível.
+        manifest.segments_v2 = vec![seg(1, 0, 9, 1), seg(2, 10, 19, 0), seg(3, 20, 29, 3)];
+        assert_eq!(commit_at_manifest(&manifest, 29).lsn, 9);
+    }
 
     #[test]
     fn aggregate_is_deterministic_and_order_sensitive() {

@@ -248,6 +248,17 @@ impl ColdTierV6 {
 
     /// Recall de um intervalo de LSN: só os blocos que sobrevivem ao pruning
     /// atravessam a rede. Devolve também o que a leitura custou.
+    ///
+    /// **Não autentica o conteúdo contra a `logical_root`** (auditoria
+    /// 2027-01-01): o directório de blocos não carrega hashes, portanto um
+    /// bloco adulterado com o CRC32C recalculado passa — CRC detecta
+    /// corrupção acidental, não adulteração. A identidade do footer é
+    /// conferida contra a chave, mas os bytes dos blocos não são provados.
+    /// Quem precisa de prova usa [`Self::recall_lsn_range_authenticated`]
+    /// (descarrega e verifica o objecto inteiro) ou
+    /// [`Self::recall_receipt`]. Autenticar por intervalo sem descarregar
+    /// tudo exige hashes de bloco no formato (directório v2) — trabalho de
+    /// formato registado como pendente, não um filtro que se possa ligar.
     pub async fn recall_lsn_range(
         &self,
         key: &GenerationKey,
@@ -256,6 +267,43 @@ impl ColdTierV6 {
     ) -> Result<(Vec<(Lsn, Episode)>, ColdReadStats), HeraclitusError> {
         let mut reader = self.open_cold(key).await?;
         let brutos = reader.scan_lsn_range(lo, hi).await?;
+        let mut out = Vec::with_capacity(brutos.len());
+        for (lsn, _hlc, payload) in brutos {
+            let mut episode = heraclitus_log::decode_episode_payload(
+                heraclitus_log::format::FORMAT_VERSION,
+                &payload,
+            )?;
+            crate::decrypt_cold_episode(&mut episode, self.keystore.as_deref())?;
+            out.push((lsn, episode));
+        }
+        Ok((out, reader.stats()))
+    }
+
+    /// Recall de intervalo AUTENTICADO contra a `logical_root` da chave:
+    /// descarrega o objecto inteiro, recalcula a raiz lógica de todos os
+    /// registos e só então expõe o intervalo pedido. É o preço de provar
+    /// conteúdo sem hashes de bloco no formato — ver
+    /// [`Self::recall_lsn_range`] para a versão barata e não autenticada.
+    pub async fn recall_lsn_range_authenticated(
+        &self,
+        key: &GenerationKey,
+        lo: Lsn,
+        hi: Lsn,
+    ) -> Result<(Vec<(Lsn, Episode)>, ColdReadStats), HeraclitusError> {
+        let mut reader = self.open_cold(key).await?;
+        let completo = reader.fetch_all().await?;
+        let report = verify_packed_reader(
+            &completo,
+            IntegrityLevel::Logical,
+            Some(&heraclitus_log::canonical_hash_storage_payload_v6),
+        )?;
+        if !report.is_ok() || completo.footer.logical_root != key.logical_root {
+            return Err(HeraclitusError::Corruption {
+                context: key.segment_path().to_string(),
+                detail: "conteúdo frio não confere com a logical_root da chave".into(),
+            });
+        }
+        let brutos = completo.scan_lsn_range(lo, hi, &mut ScanCounters::default())?;
         let mut out = Vec::with_capacity(brutos.len());
         for (lsn, _hlc, payload) in brutos {
             let mut episode = heraclitus_log::decode_episode_payload(
