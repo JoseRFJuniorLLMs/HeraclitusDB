@@ -201,7 +201,7 @@ pub fn run(
         Check::fail(
             "OTLP listener",
             "sem `otlp.http_addr`",
-            "defina `otlp.http_addr = \"0.0.0.0:4318\"`",
+            "defina `otlp.http_addr = \"127.0.0.1:4318\"`",
         )
     } else {
         Check::ok(

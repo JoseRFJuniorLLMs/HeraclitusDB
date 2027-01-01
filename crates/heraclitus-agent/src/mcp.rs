@@ -217,7 +217,15 @@ fn strict_json(body: &[u8]) -> Result<Value, String> {
 /// Valida um corpo JSON-RPC de PEDIDO antes de qualquer decisão de passthrough.
 /// JSON inválido, profundo demais ou ambíguo nunca chega ao upstream.
 pub fn validate_request_json(body: &[u8]) -> Result<(), String> {
-    strict_json(body).map(|_| ())
+    // Auditoria 2027-01-01 #9: batch JSON-RPC (array) nao tem um unico
+    // `method` para a policy avaliar; classificado pelo header
+    // `mcp-method: ping`, um `tools/call` dentro do batch era reencaminhado
+    // sem policy. O gateway so governa mensagens singulares — batch e
+    // recusado, nunca reencaminhado as cegas.
+    match strict_json(body)? {
+        Value::Object(_) => Ok(()),
+        _ => Err("corpo MCP tem de ser um unico objecto JSON-RPC (batch nao e governado)".into()),
+    }
 }
 
 /// O payload JSON-RPC de um corpo MCP, seja ele JSON puro ou enquadrado em SSE.
@@ -297,6 +305,11 @@ pub fn extract_facts(ex: &McpExchange) -> McpCallFacts {
     };
 
     if let Some(body) = &ex.request_body {
+        // Corpo presente: os headers de classificacao nao mandam NEM como
+        // fallback. Um batch (array) ou um objecto sem `method` herdava o
+        // `mcp-method: ping` do chamador e escapava a policy (#9).
+        facts.method = None;
+        facts.tool_name = None;
         if let Some(v) = payload_jsonrpc(body) {
             // The JSON-RPC body is authoritative. Caller-controlled helper
             // headers are capture hints only and may never override the message
@@ -788,6 +801,47 @@ mod tests {
         assert_eq!(
             extract_facts(&ex).external_effect_id.as_deref(),
             Some("ORD-42")
+        );
+    }
+
+    /// Auditoria 2027-01-01 #9: batch JSON-RPC + header `mcp-method: ping`
+    /// fazia o gateway classificar como controlo e reencaminhar um
+    /// `tools/call` sem policy. O corpo em array nao tem `method`, portanto
+    /// o header (controlado pelo chamador) mandava.
+    #[test]
+    fn batch_json_rpc_com_header_ping_nao_contorna_policy() {
+        let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_payment","arguments":{"amount":999}}}]"#;
+        assert!(
+            validate_request_json(batch).is_err(),
+            "batch JSON-RPC tem de ser recusado antes do upstream"
+        );
+        let mut ex = exchange();
+        ex.request_headers.clear();
+        ex.request_headers
+            .insert(HEADER_METHOD.to_string(), "ping".to_string());
+        ex.request_body = Some(batch.to_vec());
+        let f = extract_facts(&ex);
+        assert_ne!(
+            f.method.as_deref(),
+            Some("ping"),
+            "header nao pode classificar um corpo batch como ping"
+        );
+    }
+
+    #[test]
+    fn corpo_sem_method_nao_herda_classificacao_do_header() {
+        let mut ex = exchange();
+        ex.request_headers.clear();
+        ex.request_headers
+            .insert(HEADER_METHOD.to_string(), "ping".to_string());
+        ex.request_headers
+            .insert(HEADER_NAME.to_string(), "send_payment".to_string());
+        ex.request_body =
+            Some(br#"{"jsonrpc":"2.0","id":1,"params":{"name":"send_payment"}}"#.to_vec());
+        let f = extract_facts(&ex);
+        assert_eq!(
+            f.method, None,
+            "corpo presente sem method: header nao manda"
         );
     }
 }

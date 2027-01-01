@@ -544,16 +544,24 @@ async fn serve_inner(
             "sem auth (loopback) — escritas locais /hvm//tier/sql abertas",
         );
     }
-    let rest = rest::router_with_sentinel(
+    let host_local = rest_addr.ip().is_loopback();
+    let rest = rest::router_com_bind(
         engine.clone(),
         sentinel_runtime.clone(),
         config.rest_basic_auth.clone(),
         config.rest_cors_origins.clone(),
         config.rest_allow_erasure,
         Some(autenticador_rest),
+        host_local,
     );
     let rest = if config.panel {
-        rest.merge(painel::rotas(config.fuso()?.0))
+        // O painel entra DENTRO da proteccao Host/Origin: fundido depois do
+        // router, ficava fora de todas as camadas (auditoria #4).
+        rest::proteger_host_origin(
+            rest.merge(painel::rotas(config.fuso()?.0)),
+            host_local,
+            &config.rest_cors_origins,
+        )
     } else {
         rest
     };
@@ -1219,6 +1227,24 @@ async fn serve_inner(
         use std::time::Duration;
 
         let modo = config.compliance_tsa_mode.to_ascii_lowercase();
+        // Auditoria 2027-01-01: a guarda de soberania só era instalada no
+        // ramo https; com sovereignty=controlled/strict e tsa_mode=http o
+        // egress acontecia sem decisão nenhuma — a configuração dizia uma
+        // coisa e o processo fazia outra. Recusar arrancar.
+        if !matches!(
+            config
+                .compliance_sovereignty_mode
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | ""
+        ) && modo != "https"
+        {
+            return Err(HeraclitusError::Config(format!(
+                "compliance_sovereignty_mode={} exige compliance_tsa_mode=https (está `{modo}`): \
+                 sem isso o egress da ACT contornava a guarda de soberania",
+                config.compliance_sovereignty_mode
+            )));
+        }
         let (tsa, evidence_status): (std::sync::Arc<dyn TsaClient + Send + Sync>, String) =
             match modo.as_str() {
                 // SPEC-0046 §10/§11 — o caminho de produção.
