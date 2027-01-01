@@ -229,8 +229,10 @@ mod tests {
             parquet: None,
             retention: RetentionPolicy::default(),
         };
-        let mut manifest = DatabaseManifest::default();
-        manifest.segments_v2 = vec![seg(1, 0, 9, 1), seg(2, 20, 29, 2)];
+        let mut manifest = DatabaseManifest {
+            segments_v2: vec![seg(1, 0, 9, 1), seg(2, 20, 29, 2)],
+            ..Default::default()
+        };
         assert_eq!(
             current_watermark_of(&manifest),
             9,

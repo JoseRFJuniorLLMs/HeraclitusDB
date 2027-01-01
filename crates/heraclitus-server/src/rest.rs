@@ -220,6 +220,7 @@ fn host_e_loopback(host: &str) -> bool {
 /// - mutacao com `Origin`: mesma origem (host do Origin == Host) ou origem
 ///   CORS declarada; `Origin: null`/cross-site recusam;
 /// - `Sec-Fetch-Site: cross-site` em mutacao recusa.
+///
 /// Clientes nao-browser nao mandam Origin e nao sao afectados.
 pub fn proteger_host_origin(routes: Router, host_local: bool, cors_origins: &[String]) -> Router {
     let origens: Arc<Vec<String>> = Arc::new(cors_origins.to_vec());

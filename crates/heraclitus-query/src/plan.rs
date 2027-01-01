@@ -1806,20 +1806,18 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                         // A janela `n.lsn >= lo` entra como `depois_de`: nem
                         // o prefixo fora da janela é descodificado. `None`
                         // recua como sempre (rótulo, depois janela).
-                        match be.attr_lookup_lsns_pagina(
+                        be.attr_lookup_lsns_pagina(
                             &field,
                             &value,
                             bound,
                             lo_janela.checked_sub(1),
                             PAGINA_POSTING,
-                        )? {
-                            Some(primeira) => Some(Fonte::AttrPagina {
-                                field,
-                                value,
-                                primeira,
-                            }),
-                            None => None,
-                        }
+                        )?
+                        .map(|primeira| Fonte::AttrPagina {
+                            field,
+                            value,
+                            primeira,
+                        })
                     } else {
                         be.attr_lookup_lsns(&field, &value, bound)?.map(Fonte::Lsns)
                     }
