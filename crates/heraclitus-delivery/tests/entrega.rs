@@ -48,7 +48,7 @@ fn config() -> HeraclitusConfig {
 fn apertado() -> HeraclitusConfig {
     HeraclitusConfig {
         client_limits: heraclitus_core::config::ClientLimits {
-            requests_per_second: 4,
+            requests_per_second: 10,
             burst: 1,
             ..Default::default()
         },

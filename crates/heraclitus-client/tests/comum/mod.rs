@@ -23,6 +23,19 @@ pub fn cred(quem: &str, papel: AccessRole, scopes: Option<Vec<AccessScope>>) -> 
     }
 }
 
+/// Se é mesmo um servidor de gRPC que está neste porto. Aceitar a ligação não chega: um
+/// programa que outro teste esteja a lançar segura, por um instante, os portos que
+/// estivessem a ser experimentados, e então o servidor não consegue ficar com ele.
+async fn atende(addr: &str) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(mut s) = tokio::net::TcpStream::connect(addr).await else {
+        return false;
+    };
+    // O começo de uma ligação HTTP/2, a que o servidor responde sempre.
+    let ola = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+    s.write_all(ola).await.is_ok() && s.read_u8().await.is_ok()
+}
+
 pub struct Servidor {
     pub addr: String,
     pub rest: String,
@@ -61,7 +74,7 @@ impl Servidor {
             })
             .await
         });
-        while Client::connect(format!("http://{addr}")).await.is_err() {
+        while !atende(&addr).await {
             assert!(Instant::now() < prazo);
             if tarefa.is_finished() {
                 return Err(format!("{:?}", tarefa.await.unwrap()));
