@@ -164,21 +164,30 @@ impl Bancos {
             engine.limites().clone(),
             "gRPC",
         );
-        let rotas = rest::router_with_sentinel(
+        let host_local = config
+            .rest_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|a| a.ip().is_loopback());
+        let rotas = rest::router_com_bind(
             engine.clone(),
             sentinel,
             config.rest_basic_auth.clone(),
             config.rest_cors_origins.clone(),
             config.rest_allow_erasure,
             Some(autenticador.clone()),
+            host_local,
             Arc::downgrade(self),
         );
-        let rotas = rotas.merge(painel::documentacao());
+        // Por esta ordem: de duas, o axum fica com a resposta às rotas que não existem da
+        // segunda, e só a de `rotas` confere a credencial.
+        let rotas = painel::documentacao().merge(rotas);
         let rotas = if config.panel {
-            rotas.merge(painel::rotas(config.fuso()?.0))
+            painel::rotas(config.fuso()?.0).merge(rotas)
         } else {
             rotas
         };
+        // As páginas juntam-se depois do router: também passam pela conferência.
+        let rotas = rest::proteger_host_origin(rotas, host_local, &config.rest_cors_origins);
         Ok(Banco {
             engine,
             autenticador,
@@ -238,7 +247,7 @@ impl Bancos {
             .await
             .map_err(|e| HeraclitusError::StorageEngine(e.to_string()))??;
         if let Err(e) = self.autenticador.utilizadores(&registo.credenciais()) {
-            tracing::error!(error = %e, "os utilizadores do registo não entraram em vigor");
+            tracing::error!(error = %e, "os usuários do registro não entraram em vigor");
         }
         let activo = |nome: &str| registo.bancos.get(nome).is_some_and(|b| !b.suspended);
         for (nome, _) in self.abertos() {
@@ -365,7 +374,7 @@ impl Bancos {
                     return;
                 };
                 if let Err(e) = b.reconciliar().await {
-                    tracing::error!(error = %e, "não se conseguiu ler o registo de bancos");
+                    tracing::error!(error = %e, "não se conseguiu ler o registro de bancos");
                 }
                 let falta = !trancar(&b.falhas).is_empty();
                 drop(b);

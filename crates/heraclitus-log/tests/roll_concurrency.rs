@@ -65,7 +65,7 @@ fn no_roll_no_loss() {
     assert_eq!(
         log.scan(0, head).unwrap().len() as u64,
         head,
-        "scan perdeu registos sem roll"
+        "scan perdeu registros sem roll"
     );
 }
 
@@ -80,7 +80,7 @@ fn roll_must_not_lose_records() {
     let missing = (0..head)
         .filter(|&l| !matches!(log.read(l), Ok(Some(_))))
         .count();
-    assert_eq!(missing, 0, "roll perdeu {missing} registos de {head}");
+    assert_eq!(missing, 0, "roll perdeu {missing} registros de {head}");
 }
 
 /// Stress do roll: 16 escritores, payloads de tamanho VARIÁVEL (fronteiras de
@@ -125,12 +125,12 @@ fn stress_many_rolls_survives_reopen_and_verify() {
         assert_eq!(
             log.scan(0, head).unwrap().len() as u64,
             head,
-            "scan perdeu registos"
+            "scan perdeu registros"
         );
         for l in 0..head {
             match log.read(l) {
                 Ok(Some((rl, _))) => assert_eq!(rl, l, "read({l}) devolveu o LSN {rl}"),
-                other => panic!("read({l}) não devolveu o registo: {:?}", other.is_err()),
+                other => panic!("read({l}) não devolveu o registro: {:?}", other.is_err()),
             }
         }
         assert!(

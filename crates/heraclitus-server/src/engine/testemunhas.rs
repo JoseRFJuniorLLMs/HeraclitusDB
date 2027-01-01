@@ -80,7 +80,7 @@ impl Engine {
         if let Some((actual, _)) = &*ultimo {
             if actual.tamanho > estado.tamanho {
                 return recusa(&format!(
-                    "já há um com testemunhas e {} registos",
+                    "já há um com testemunhas e {} registros",
                     actual.tamanho
                 ));
             }
@@ -94,12 +94,12 @@ impl Engine {
     pub fn evidencia_testemunhada(&self, lsns: &[Lsn]) -> Result<String, HeraclitusError> {
         let (estado, nota) = self.notario()?.testemunhado.ultimo()?;
         let Some(ultimo) = lsns.iter().max() else {
-            return Err(HeraclitusError::Query("nenhum registo pedido".into()));
+            return Err(HeraclitusError::Query("nenhum registro pedido".into()));
         };
         let proximo = estado.base + estado.tamanho;
         if *ultimo >= proximo && *ultimo < self.log.head() {
             return Err(HeraclitusError::NotReady(format!(
-                "as testemunhas ainda só viram os registos até ao LSN {}, e o {ultimo} é \
+                "as testemunhas ainda só viram os registros até ao LSN {}, e o {ultimo} é \
                  posterior",
                 proximo.saturating_sub(1)
             )));

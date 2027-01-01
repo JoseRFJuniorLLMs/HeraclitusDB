@@ -17,13 +17,13 @@ trap 'rm -rf -- "$trabalho"' EXIT
 d=$trabalho/$nome
 
 mkdir -p "$d/bin" "$d/docs" "$d/sbom" "$saida"
-for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-intake \
+for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake \
   heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private heraclitus-qualifier; do
   install -m 0755 "$programas/$p" "$d/bin/$p"
 done
 cd "$raiz"
 install -m 0755 packaging/instalar.sh "$d/"
-cp packaging/heraclitus.toml packaging/systemd/heraclitusdb.service config.toml.example LICENSE SECURITY.md Cargo.lock "$d/"
+cp packaging/heraclitus.toml packaging/systemd/heraclitusdb.service config.toml.example LICENSE GPL-EXCEPTION.md SECURITY.md Cargo.lock "$d/"
 cp "docs/md/RELEASE_NOTES_$versao.md" "$d/RELEASE_NOTES.md"
 cp -R docs/runbooks docs/qualification docs/security "$d/docs/"
 "$d/bin/heraclitus-qualifier" runbooks --root "$d/docs/runbooks" >/dev/null

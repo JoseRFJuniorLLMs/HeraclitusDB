@@ -85,8 +85,8 @@ fn verify_le_a_base_inteira_pelos_dois_caminhos_e_nao_escreve_nada() {
         ] {
             let s = cli(&args);
             assert!(s.ok, "{}", s.texto);
-            assert!(s.texto.contains("registos lidos: 23"), "{}", s.texto);
-            assert!(s.texto.contains("por selar: 3 registos"), "{}", s.texto);
+            assert!(s.texto.contains("registros lidos: 23"), "{}", s.texto);
+            assert!(s.texto.contains("por selar: 3 registros"), "{}", s.texto);
         }
         let s = cli(&[p("log-inspect"), &alvo]);
         assert!(s.ok && s.texto.contains("head lsn: 23"), "{}", s.texto);
@@ -116,6 +116,21 @@ fn sem_log_ou_sem_registos_nunca_da_ok_nem_cria_ficheiros() {
         assert!(s.texto.contains("nada foi verificado"), "{}", s.texto);
     }
     assert_eq!(antes, fotografia(&vazio));
+}
+
+/// Criar um banco não pode reprovar a conferência do servidor inteiro até ele ser usado.
+#[test]
+fn um_banco_acabado_de_criar_nao_reprova_os_outros() {
+    let temp = tempfile::tempdir().unwrap();
+    drop(escrever(temp.path(), 5, "x"));
+    drop(escrever(&temp.path().join("bancos/novo"), 0, ""));
+    let s = cli(&[p("verify"), temp.path()]);
+    assert!(s.ok, "{}", s.texto);
+    assert!(
+        s.texto.contains("banco 'novo'\nsem registros"),
+        "{}",
+        s.texto
+    );
 }
 
 #[test]

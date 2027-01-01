@@ -456,7 +456,7 @@ impl AgentRuntime {
                         Err(HeraclitusError::Config(format!(
                             "a chave de deduplicação {key} já existe com conteúdo diferente \
                              (gravado {existing_hash}). Recusado: aceitar seria deixar reescrever \
-                             evidência já registada (SPEC-0074 §14)."
+                             evidência já registrada (SPEC-0074 §14)."
                         )))
                     }
                     DedupeVerdict::Novel => unreachable!(),
@@ -469,7 +469,7 @@ impl AgentRuntime {
                     return Err(HeraclitusError::Config(format!(
                         "a chave de deduplicação {key} já está em gravação com conteúdo diferente \
                          (conflito {existing_hash}). Recusado: aceitar seria deixar reescrever \
-                         evidência já registada (SPEC-0074 §14)."
+                         evidência já registrada (SPEC-0074 §14)."
                     )));
                 }
                 guard = cvar.wait(guard).unwrap();

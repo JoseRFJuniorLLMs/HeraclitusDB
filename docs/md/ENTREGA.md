@@ -72,6 +72,10 @@ Os registros entram em `heraclitus.records`, e a posição em `heraclitus.delive
 isso cada um fica lá **uma só vez**, mesmo com quedas no meio. O arquivo gerado diz no fim as três
 permissões de que a conta precisa. Ela não precisa apagar nem alterar registros.
 
+Com o PostgreSQL em outra máquina, a ligação é sempre cifrada, e um servidor sem TLS é recusado: a senha e os
+registros passariam abertos pela rede. Para aceitar isso em uma rede sua, escreva `sslmode=disable` no
+endereço de ligação. Na mesma máquina, o TLS é opcional.
+
 Um texto com o caractere nulo, que o PostgreSQL não aceita, vai em `content_bytes`. Com `--park-after`, o
 que ele não aceitar de forma nenhuma fica em `heraclitus.refused`.
 

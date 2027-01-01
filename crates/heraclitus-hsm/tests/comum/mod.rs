@@ -13,6 +13,13 @@ pub fn modulo() -> PathBuf {
         .map_or_else(|| "/usr/lib/softhsm/libsofthsm2.so".into(), Into::into)
 }
 
+/// Um teste de cada vez: o SoftHSM falha de vez em quando a quem lê os tokens enquanto
+/// outro programa, como o `pkcs11-tool`, lá está a escrever.
+pub fn vez() -> std::sync::MutexGuard<'static, ()> {
+    static VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    VEZ.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Uma pasta só para estes testes: nunca toca nos tokens de quem os corre.
 fn ambiente() -> &'static Path {
     static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();

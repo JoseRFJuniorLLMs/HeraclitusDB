@@ -85,10 +85,7 @@ async fn procura_se_sem_o_servidor_ver() {
     let mut do_um = Vec::new();
     for i in 0..450 {
         let (cpf, texto) = match i % 2 {
-            0 => (
-                "111.111.111-11",
-                format!("Vacinação número {i} em Eirunepé"),
-            ),
+            0 => ("111.111.111-11", format!("Vacinação número {i} em Maringá")),
             _ => ("22222222222", format!("Consulta marcada {i}")),
         };
         let lsn = gravar(&mut c, &k, &format!("t{}", i % 2), cpf, &texto).await;
@@ -105,9 +102,9 @@ async fn procura_se_sem_o_servidor_ver() {
     assert_eq!(lsns(&r), do_um);
     assert_eq!(
         r.achados[1].privado.content,
-        "Vacinação número 2 em Eirunepé".as_bytes()
+        "Vacinação número 2 em Maringá".as_bytes()
     );
-    let r = procurar(&mut c, &k, &por_cpf("", &["EIRUNEPE vacinacao"])).await;
+    let r = procurar(&mut c, &k, &por_cpf("", &["MARINGA vacinacao"])).await;
     assert_eq!(lsns(&r.unwrap()), do_um);
     let r = procurar(&mut c, &k, &por_cpf("", &["número", "448"])).await;
     assert_eq!(lsns(&r.unwrap()), [do_um[224]]);

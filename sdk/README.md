@@ -15,4 +15,4 @@ linguagem, a API HTTP basta: o próprio servidor a mostra em `/docs`.
 
 `python3 sdk/conformidade.py` sobe um servidor de verdade e corre nele o mesmo roteiro com cada cliente:
 repetição sem duplicar, condições, lote de tudo ou nada, viagem no tempo, provas, subscrição, um envio de
-arquivo interrompido e retomado, bancos isolados e utilizadores bloqueados.
+arquivo interrompido e retomado, bancos isolados e usuários bloqueados.

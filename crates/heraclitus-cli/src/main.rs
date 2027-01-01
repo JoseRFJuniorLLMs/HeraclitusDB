@@ -244,7 +244,7 @@ enum Cmd {
     /// instaladas. E o caminho para provar interoperabilidade sem por o
     /// sistema a ancorar em producao.
     VerifyToken {
-        /// Ficheiro com o TimeStampToken em DER.
+        /// Arquivo com o TimeStampToken em DER.
         token: PathBuf,
         /// Pasta com as ancoras de confianca do orgao.
         #[arg(long)]
@@ -325,7 +325,7 @@ enum AgentCmd {
     /// 4 PROOF_FAILURE, 5 UNSUPPORTED_VERSION, 6 INCOMPLETE_SELECTION,
     /// 7 ATTESTATION_FAILURE.
     Verify {
-        /// O ficheiro `.zip` do bundle.
+        /// O arquivo `.zip` do bundle.
         bundle: PathBuf,
         /// Saída para automação.
         #[arg(long)]
@@ -348,7 +348,7 @@ enum AgentCmd {
     Export {
         /// Directório de dados (ou o directório do log).
         data_dir: PathBuf,
-        /// Ficheiro `.zip` de destino.
+        /// Arquivo `.zip` de destino.
         #[arg(long)]
         to: PathBuf,
         /// Exportar só este run.
@@ -380,7 +380,7 @@ enum AgentCmd {
     Doctor {
         #[arg(default_value = "./data")]
         data_dir: PathBuf,
-        /// Ficheiro TOML com `[agent_black_box]` e `[agent_gateway]`.
+        /// Arquivo TOML com `[agent_black_box]` e `[agent_gateway]`.
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -398,7 +398,7 @@ enum AgentCmd {
 enum PolicyCmd {
     /// Lê e valida um documento `agent-policy-v1`, sem activar nada.
     Validate { file: PathBuf },
-    /// Reavalia o histórico já registado com uma policy candidata.
+    /// Reavalia o histórico já registrado com uma policy candidata.
     Simulate {
         file: PathBuf,
         #[arg(long, default_value = "./data")]

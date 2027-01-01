@@ -204,7 +204,7 @@ async fn uma(
                     let de_agora = base.signed_state(0).await.map_err(|e| falhou(recusa(&e)))?;
                     return Err(if tamanho_de(&de_agora) < Some(visto) {
                         Resultado::Contradiz(format!(
-                            "já viu {visto} registos, e a base só mostra {alvo}"
+                            "já viu {visto} registros, e a base só mostra {alvo}"
                         ))
                     } else {
                         falhou("já viu um estado mais recente; fica para a próxima".into())

@@ -277,6 +277,8 @@ pub mod partes;
 pub mod registo;
 pub mod retencao;
 mod testemunhas;
+#[cfg(feature = "replication")]
+pub(crate) use gravacao::episodio_por_gravar;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
 mod busca;
@@ -795,12 +797,9 @@ impl Engine {
         } else {
             0
         };
-        if attr_desde > 0 {
-            let saiu = posteriores(&ordens, attr_desde);
-            if saiu.toca(0, attr_desde) {
-                attr_indice.esquecer(&saiu);
-            }
-        }
+        // Todas as ordens, também as que o índice já viu: uma queda pode ter deixado
+        // nos segmentos em disco o que elas levam.
+        attr_indice.esquecer(&posteriores(&ordens, 0));
         let mut attr_alimentado = false;
 
         // The slow phase on a big log: replay the tail into every view. The
@@ -1052,12 +1051,7 @@ impl Engine {
         let Some(ks) = &self.keystore else {
             return Ok(0);
         };
-        let recibos = self
-            .attr
-            .read()
-            .unwrap()
-            .lookup("_kind", ERASURE_KIND)
-            .to_vec();
+        let recibos = self.no_indice(|i| i.lookup("_kind", ERASURE_KIND).to_vec())?;
         let mut voltaram = 0;
         for lsn in recibos {
             let Some((_, e)) = self.log.read(lsn)? else {
@@ -1218,6 +1212,15 @@ impl Engine {
                 .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Pergunta ao índice de atributos. Erro se um segmento dele já não se lê, porque
+    /// um "não há" desses gravava duas vezes a mesma chave ou apagava partes em uso.
+    fn no_indice<T>(&self, f: impl FnOnce(&AttrIndex) -> T) -> Result<T, HeraclitusError> {
+        let idx = self.attr.read().unwrap_or_else(|e| e.into_inner());
+        let r = f(&idx);
+        idx.integro()?;
+        Ok(r)
+    }
+
     /// Publica nas views e no índice de atributos; `true` se o episódio deve
     /// ainda ir para a memtable.
     fn vai_para_a_memtable(&self, lsn: Lsn, episode: &Episode) -> bool {
@@ -1272,9 +1275,9 @@ impl Engine {
         // `append_internal`: os kinds de auditoria são reservados no `append`
         // externo (auditoria recursiva 2026-10-03, iteração 2).
         self.append_internal(e).map(|_| ()).map_err(|erro| {
-            tracing::error!(principal, %erro, "acesso não registado na auditoria");
+            tracing::error!(principal, %erro, "acesso não registrado na auditoria");
             HeraclitusError::Config(format!(
-                "a auditoria de consultas está ligada e este acesso não pôde ser registado: {erro}"
+                "a auditoria de consultas está ligada e este acesso não pôde ser registrado: {erro}"
             ))
         })
     }
@@ -1352,7 +1355,7 @@ impl Engine {
         }
         if let Err(erro) = self.append_internal(e) {
             self.limite_de_recusas.devolver(r, suprimidas);
-            tracing::error!(%erro, operacao = %r.operacao, "recusa não registada no log");
+            tracing::error!(%erro, operacao = %r.operacao, "recusa não registrada no log");
         }
     }
 
@@ -1377,7 +1380,7 @@ impl Engine {
         e.attrs.insert("from_lsn".into(), de.to_string());
         e.attrs.insert("to_lsn".into(), ate.to_string());
         if let Err(erro) = self.append_internal(e) {
-            tracing::warn!(%erro, "o que o vigia viu não ficou registado na base");
+            tracing::warn!(%erro, "o que o vigia viu não ficou registrado na base");
         }
     }
 
@@ -2434,12 +2437,7 @@ impl Engine {
     /// frames H-VM, sem `AgentEvidence`) para as duas vias contarem o mesmo.
     fn lsns_do_agente(&self, agent_id: &str) -> Result<(Vec<Lsn>, bool), HeraclitusError> {
         if heraclitus_index_attr::agente_indexavel(agent_id) {
-            let candidates = self
-                .attr
-                .read()
-                .unwrap()
-                .lookup("_agent", agent_id)
-                .to_vec();
+            let candidates = self.no_indice(|i| i.lookup("_agent", agent_id).to_vec())?;
             let mut lsns = Vec::with_capacity(candidates.len());
             for lsn in candidates {
                 if let Some((_, ep)) = self.log.read(lsn)? {
@@ -3391,13 +3389,7 @@ impl Engine {
         // `.read()` e não `.write()`: `lookup` é `&self`. Tomar o lock de
         // escrita aqui bloqueava o indexador durante toda a secção crítica —
         // que inclui o append durável — por causa de uma consulta.
-        let previous = self
-            .attr
-            .read()
-            .unwrap()
-            .lookup(IDEMPOTENCY_KEY_ATTR, key)
-            .last()
-            .copied();
+        let previous = self.no_indice(|i| i.lookup(IDEMPOTENCY_KEY_ATTR, key).last().copied())?;
         if let Some(lsn) = previous {
             let (_, existing) = self
                 .log
@@ -4098,6 +4090,7 @@ impl QueryBackend for Engine {
                 );
             }
         }
+        idx.integro()?;
         lsns.sort_unstable();
         lsns.dedup();
         Ok(Some(lsns))
@@ -4217,12 +4210,45 @@ impl QueryBackend for Engine {
             if !idx.conhece_campo(field) {
                 return Ok(None);
             }
-            idx.lookup(field, value).to_vec()
+            let lsns = idx.lookup(field, value).to_vec();
+            idx.integro()?;
+            lsns
         };
         if let Some(bound) = as_of {
             lsns.retain(|l| *l < bound);
         }
         lsns.sort_unstable();
+        Ok(Some(lsns))
+    }
+
+    /// Auditoria 2027-01-01 #3: a página descodifica só `limit` postings
+    /// (streaming nos segmentos selados) sob o read-lock — o lookup completo
+    /// materializava o posting inteiro, com I/O, mesmo para `LIMIT 5`.
+    /// Mesmas guardas e mesmo `None` de `attr_lookup_lsns`.
+    fn attr_lookup_lsns_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        as_of: Option<Lsn>,
+        depois_de: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+        if value != value.trim() || !heraclitus_index_attr::valor_indexavel(value) {
+            return Ok(None);
+        }
+        if field == "_kind" && kind_fora_do_indice_attr(value) {
+            return Ok(None);
+        }
+        if self.attr_incompleto() {
+            return Ok(None);
+        }
+        let bound = as_of.unwrap_or_else(|| self.log.head());
+        let idx = self.attr.read().unwrap();
+        if !idx.conhece_campo(field) {
+            return Ok(None);
+        }
+        let lsns = idx.lookup_pagina(field, value, depois_de, bound, limit);
+        idx.integro()?;
         Ok(Some(lsns))
     }
 
@@ -4245,7 +4271,7 @@ impl QueryBackend for Engine {
         if field != "agent_id" || value == vm_bridge::HVM_AGENT || self.attr_incompleto() {
             return Ok(None);
         }
-        let Some(mut lsns) = self.attr.read().unwrap().lsns_do_agente(value) else {
+        let Some(mut lsns) = self.no_indice(|i| i.lsns_do_agente(value))? else {
             return Ok(None);
         };
         let bound = as_of.unwrap_or_else(|| self.log.head());
@@ -4258,19 +4284,17 @@ impl QueryBackend for Engine {
     /// H-VM, `AgentEvidence`, um `EventId` repetido, um append ainda entre o
     /// log e as views — simplesmente falta na lista, e o planner lê-o do log.
     /// Em LOG_ONLY as views não recebem nada: a lista seria toda buracos.
-    fn resident_vector_keys(
+    fn resident_vectors(
         &self,
         from: Lsn,
         to: Lsn,
-        key: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> Result<Option<heraclitus_query::backend::ResidentVectorKeys>, HeraclitusError> {
-        if self.log_only {
-            return Ok(None);
+        visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
+        match &self.busca {
+            Some(b) if !self.log_only => b.ver_vetores(from, to, visitar),
+            _ => return Ok(false),
         }
-        Ok(self
-            .busca
-            .as_ref()
-            .map(|b| b.chaves_dos_vetores(from, to, key)))
+        Ok(true)
     }
 
     /// Range numérico (C1.6): resolvido pelo BTreeMap ordenado do índice de
@@ -4338,7 +4362,9 @@ impl QueryBackend for Engine {
             if !idx.conhece_campo(field) {
                 return Ok(None);
             }
-            idx.lookup_range(field, to_bound(min), to_bound(max))
+            let lsns = idx.lookup_range(field, to_bound(min), to_bound(max));
+            idx.integro()?;
+            lsns
         };
         if let Some(bound) = as_of {
             lsns.retain(|l| *l < bound);
@@ -4699,7 +4725,7 @@ mod tests {
                 .append(Episode::new(
                     longo.as_str(),
                     EventKind::Custom("Consulta".into()),
-                    format!("registo {i}").into_bytes(),
+                    format!("registro {i}").into_bytes(),
                 ))
                 .unwrap();
         }
@@ -7108,6 +7134,50 @@ mod tests {
         );
     }
 
+    /// Auditoria recursiva 2027-01-01 (#7): RECALL com k acima de 200
+    /// devolvia 200 em silêncio, e RECALL AS OF devolvia vazio havendo
+    /// matches antigos — os canais pediam sempre RECALL_N e o over-fetch
+    /// do AS OF marcava "esgotado" à primeira volta.
+    #[cfg(feature = "search")]
+    #[test]
+    fn recall_acima_de_200_e_as_of_com_matches_antigos() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path());
+        for i in 0..10 {
+            engine
+                .append(Episode::new(
+                    "ag",
+                    EventKind::Observation,
+                    format!("fraude antiga {i}").into_bytes(),
+                ))
+                .unwrap();
+        }
+        for i in 0..300 {
+            engine
+                .append(Episode::new(
+                    "ag",
+                    EventKind::Observation,
+                    format!("fraude fraude fraude nova {i}").into_bytes(),
+                ))
+                .unwrap();
+        }
+        let v = engine.recall("fraude", 300).unwrap();
+        assert_eq!(
+            v.as_array().unwrap().len(),
+            300,
+            "k=300 devolveu {} (teto silencioso)",
+            v.as_array().unwrap().len()
+        );
+        let antigo =
+            heraclitus_query::execute("RECALL (\"fraude\", 10) AS OF LSN 10", &engine).unwrap();
+        assert_eq!(
+            antigo.as_array().unwrap().len(),
+            10,
+            "AS OF LSN 10 devolveu {} havendo 10 matches antigos",
+            antigo.as_array().unwrap().len()
+        );
+    }
+
     /// O RECALL do GQL lia CADA candidato duas vezes do log (auditoria
     /// 2026-09-05, A56): `QueryBackend::recall` chamava `Engine::recall`, que
     /// ja hidratava cada candidato e construia um JSON com o `content`
@@ -7240,12 +7310,12 @@ mod tests {
             let lsn_evidencia = engine.append(evidencia).unwrap();
 
             // O indice nao tem o AgentEvidence nem os episodios sem embedding.
-            let residentes = engine
-                .resident_vector_keys(0, engine.head(), &|_, _| Some(0.0))
-                .unwrap()
-                .unwrap();
+            let mut residentes = Vec::new();
+            assert!(engine
+                .resident_vectors(0, engine.head(), &mut |l, _, _| residentes.push(l))
+                .unwrap());
             assert_eq!(residentes.len(), 300 - 28, "{formato:?}");
-            assert!(residentes.iter().all(|(l, _)| *l != lsn_evidencia));
+            assert!(residentes.iter().all(|l| *l != lsn_evidencia));
 
             // ORACULO: a mesma distancia do planner, sobre todos os episodios
             // do log, ordenada por (distancia, LSN), sem embedding no fim.

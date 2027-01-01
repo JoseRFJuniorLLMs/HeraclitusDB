@@ -13,6 +13,7 @@ use std::process::Command;
 
 #[test]
 fn a_base_assina_com_a_chave_do_hsm() {
+    let _vez = comum::vez();
     let h = hsm("um");
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
@@ -42,6 +43,7 @@ fn a_base_assina_com_a_chave_do_hsm() {
 /// chave segue as três.
 #[test]
 fn os_auditores_seguem_a_chave_para_dentro_e_para_fora_do_hsm() {
+    let _vez = comum::vez();
     let h = hsm("um");
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
@@ -80,6 +82,7 @@ fn os_auditores_seguem_a_chave_para_dentro_e_para_fora_do_hsm() {
 
 #[test]
 fn a_chave_nao_sai_do_token() {
+    let _vez = comum::vez();
     let h = hsm("dois");
     let (r, k) = h.criar("fica-aqui").unwrap();
     let hex: String = k.publica().iter().map(|b| format!("{b:02x}")).collect();
@@ -103,6 +106,7 @@ fn a_chave_nao_sai_do_token() {
 /// A chave de uma instituição, criada por outro programa.
 #[test]
 fn a_chave_p256_que_ja_la_estava() {
+    let _vez = comum::vez();
     let h = hsm("dois");
     let criar = |rotulo: &str, id: &str| {
         let o = Command::new("pkcs11-tool")
@@ -138,6 +142,7 @@ fn a_chave_p256_que_ja_la_estava() {
 
 #[test]
 fn configuracao_errada_diz_o_que_esta_errado() {
+    let _vez = comum::vez();
     let falha = |a: Acesso| Hsm::abrir(a).err().unwrap().to_string();
     let e = falha(acesso("tres", PIN));
     assert!(
@@ -164,6 +169,7 @@ fn configuracao_errada_diz_o_que_esta_errado() {
 
 #[test]
 fn muitos_a_assinar_ao_mesmo_tempo() {
+    let _vez = comum::vez();
     let h = hsm("um");
     let (_, k) = h.criar("carga").unwrap();
     let publica = k.publica();

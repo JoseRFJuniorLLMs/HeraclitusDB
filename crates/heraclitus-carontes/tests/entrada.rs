@@ -26,7 +26,7 @@ fn config() -> HeraclitusConfig {
 }
 
 fn intake(args: &[&str]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_heraclitus-intake"));
+    let mut c = Command::new(env!("CARGO_BIN_EXE_heraclitus-carontes"));
     c.args(args)
         .env("HERACLITUS_TOKEN", token("entrada"))
         .stdout(Stdio::null())
@@ -246,14 +246,15 @@ async fn captura_do_postgresql() {
         (&json!("UPDATE"), &json!("dono"))
     );
     assert_eq!(c["old"]["id"], 1);
-    // As duas da mesma transação entraram num lote só.
+    // As duas da mesma transação entraram num lote só, e dizem qual foi.
+    assert_eq!(v[0]["attrs"]["pg_tx"], v[1]["attrs"]["pg_tx"]);
+    assert_ne!(v[0]["attrs"]["pg_tx"], v[2]["attrs"]["pg_tx"]);
     let lote = |e: &Value| {
         let l = e["attrs"]["__heraclitus_batch"].as_str()?;
         Some(l.split('/').next()?.to_string())
     };
     assert!(lote(&v[0]).is_some(), "{v:?}");
     assert_eq!(lote(&v[0]), lote(&v[1]));
-    assert_eq!(lote(&v[2]), None);
 
     // Escrita sem parar, com a base e o programa a cair à vez.
     let escrever = tokio::spawn({
@@ -321,6 +322,110 @@ async fn captura_do_postgresql() {
     let motivo = pg.sql("select key, error from heraclitus.outbox").await;
     assert!(motivo.starts_with("7:A|InvalidArgument"), "{motivo}");
     assert_eq!(eventos(&s, "TableChange").await.len(), 1206);
+    p.kill().await.unwrap();
+    s.parar().await;
+}
+
+/// Transações que se cruzam na mesma linha, e uma maior do que um lote e do que a
+/// janela de leitura, com o programa a cair a meio.
+#[tokio::test(flavor = "multi_thread")]
+async fn as_versoes_entram_pela_ordem_em_que_aconteceram() {
+    let Some(pg) = Pg::novo().await else {
+        eprintln!("SALTADO: esta máquina não tem o PostgreSQL");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    pg.sql(
+        "create role leitor login; create table contas (id int primary key, saldo int); \
+         create table outras (id int primary key, saldo int); \
+         insert into contas select i, 0 from generate_series(0, 12000) i; \
+         insert into outras values (1, 0);",
+    )
+    .await;
+    let o = intake(&["postgres-sql", "contas:id", "outras:id"])
+        .stdout(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    pg.sql(&String::from_utf8(o.stdout).unwrap()).await;
+    pg.sql(
+        "grant usage on schema heraclitus to leitor; \
+         grant select, delete, update (error) on heraclitus.outbox to leitor;",
+    )
+    .await;
+    // A começa primeiro e, noutra tabela, escreve primeiro. B muda a linha 1 e
+    // confirma; só então A a muda. A última palavra é de A.
+    let cruzar = |a: &'static str| async {
+        let demorada = pg.sql(a);
+        let curta = async {
+            ate("A já escreveu", || async {
+                pg.sql("select count(*) from pg_stat_activity where wait_event = 'PgSleep'")
+                    .await
+                    != "0"
+            })
+            .await;
+            pg.sql("update contas set saldo = saldo + 10 where id = 1")
+                .await
+        };
+        tokio::join!(demorada, curta);
+    };
+    cruzar(
+        "begin; update outras set saldo = 1 where id = 1; select pg_sleep(1); \
+         update contas set saldo = saldo * 2 where id = 1; commit;",
+    )
+    .await;
+    // O mesmo, com 12 mil linhas antes: não cabem num lote nem numa janela.
+    cruzar(
+        "begin; update contas set saldo = -1 where id > 1; select pg_sleep(1); \
+         update contas set saldo = saldo * 2 where id = 1; commit;",
+    )
+    .await;
+    pg.sql("update contas set saldo = 7 where id = 1").await;
+    const TOTAL: usize = 3 + 12_000 + 2;
+    assert_eq!(
+        pg.sql("select count(*) from heraclitus.outbox").await,
+        TOTAL.to_string()
+    );
+
+    let s = Servidor::em(tmp.path(), config()).await;
+    let addr = format!("http://{}", s.addr);
+    let ligar = || {
+        intake(&["postgres", "--server", &addr, "--interval-ms", "20"])
+            .env("HERACLITUS_PG_DSN", pg.dsn("dono"))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut p = ligar();
+    // Cai a meio da grande, e ela continua inteira no PostgreSQL até estar toda na
+    // base: um resto dela parecia uma transação pequena.
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        p.kill().await.unwrap();
+        let v = pg
+            .sql("select count(*) from heraclitus.outbox where rel = 'public.contas' and new ->> 'saldo' = '-1'")
+            .await;
+        assert!(v == "11999" || v == "0", "ficou um resto: {v}");
+        p = ligar();
+    }
+    ate("a tabela de saída esvaziou", || async {
+        pg.sql("select count(*) from heraclitus.outbox").await == "0"
+    })
+    .await;
+    let mut c = s.como("chefe").await;
+    let topo = c.snapshot().await.unwrap();
+    assert_eq!(topo, TOTAL as u64, "todas, e uma vez cada");
+    let h = c.query(r#"HISTORY("public.contas:1")"#).await.unwrap();
+    let saldos: Vec<_> = h["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let c: Value = serde_json::from_str(e["content"].as_str().unwrap()).unwrap();
+            c["new"]["saldo"].as_i64().unwrap()
+        })
+        .collect();
+    assert_eq!(saldos, [10, 20, 30, 60, 7]);
     p.kill().await.unwrap();
     s.parar().await;
 }

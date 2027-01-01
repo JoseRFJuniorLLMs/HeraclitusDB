@@ -11,7 +11,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use heraclitus_core::HeraclitusError;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, UpdateVersion};
 
 use super::delta::{self, Action, Add, DeltaCommit};
 use super::iceberg::{self, IcebergDataFile, IcebergTable};
@@ -73,7 +73,7 @@ impl LakehousePublisher {
             ));
         }
         self.validate_export(file)?;
-        let mut watermark = self.load_watermark().await?;
+        let (mut watermark, versao_watermark) = self.load_watermark().await?;
         if watermark.table.is_empty() {
             watermark.table = self.table_name.clone();
         }
@@ -115,26 +115,33 @@ impl LakehousePublisher {
                     ),
                 });
             }
+            // Declarar "já está" exige o catálogo Iceberg íntegro, não só o
+            // Delta: sem isto, metadata apagada passava em silêncio.
+            let iceberg_metadata_path = self.validar_iceberg(live.len()).await?;
             return Ok(PublishResult {
                 decision,
                 parquet_repaired: repaired,
                 delta_version: commits.last().map(|c| c.version),
-                iceberg_metadata_path: self.latest_iceberg_metadata().await?.map(|v| v.1),
+                iceberg_metadata_path: Some(iceberg_metadata_path),
                 watermark,
             });
         }
 
         // Recuperação do único intervalo de crash depois do commit Delta e
         // antes do watermark. A ordem de publicação garante que Iceberg já
-        // foi persistido quando este `add` está visível.
+        // foi persistido quando este `add` está visível — mas garantia de
+        // ordem não é prova de presença: valida-se antes de concluir o
+        // watermark, senão metadata Iceberg apagada/corrompida era
+        // declarada sucesso.
         if already_in_delta {
+            let iceberg_metadata_path = self.validar_iceberg(live.len()).await?;
             watermark.record(&file.provenance, timestamp_ms as u64);
-            self.save_watermark(&watermark).await?;
+            let watermark = self.save_watermark(&watermark, versao_watermark).await?;
             return Ok(PublishResult {
                 decision,
                 parquet_repaired: repaired,
                 delta_version: commits.last().map(|c| c.version),
-                iceberg_metadata_path: self.latest_iceberg_metadata().await?.map(|v| v.1),
+                iceberg_metadata_path: Some(iceberg_metadata_path),
                 watermark,
             });
         }
@@ -203,7 +210,7 @@ impl LakehousePublisher {
         self.put_immutable(&commit.path, &commit.bytes).await?;
 
         watermark.record(&file.provenance, timestamp_ms as u64);
-        self.save_watermark(&watermark).await?;
+        let watermark = self.save_watermark(&watermark, versao_watermark).await?;
         Ok(PublishResult {
             decision,
             parquet_repaired: repaired,
@@ -213,22 +220,141 @@ impl LakehousePublisher {
         })
     }
 
-    async fn load_watermark(&self) -> Result<ExportWatermark, HeraclitusError> {
-        match self.get(ExportWatermark::PATH).await? {
-            Some(bytes) => ExportWatermark::decode(&bytes),
-            None => Ok(ExportWatermark::new(&self.table_name)),
+    /// O watermark e a versão do objecto de onde ele veio, para a escrita
+    /// poder ser condicional (CAS).
+    async fn load_watermark(
+        &self,
+    ) -> Result<(ExportWatermark, Option<UpdateVersion>), HeraclitusError> {
+        match self.store.get(&ObjPath::from(ExportWatermark::PATH)).await {
+            Ok(result) => {
+                let versao = UpdateVersion {
+                    e_tag: result.meta.e_tag.clone(),
+                    version: result.meta.version.clone(),
+                };
+                let bytes = result
+                    .bytes()
+                    .await
+                    .map_err(|e| store_error(ExportWatermark::PATH, e))?;
+                Ok((ExportWatermark::decode(&bytes)?, Some(versao)))
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                Ok((ExportWatermark::new(&self.table_name), None))
+            }
+            Err(e) => Err(store_error(ExportWatermark::PATH, e)),
         }
     }
 
-    async fn save_watermark(&self, watermark: &ExportWatermark) -> Result<(), HeraclitusError> {
-        self.store
-            .put(
+    /// Grava o watermark só se ele ainda for o que se leu. Um put
+    /// incondicional fazia dois publishers concorrentes perder o registo
+    /// um do outro em silêncio (lost-update). Devolve o que ficou gravado.
+    async fn save_watermark(
+        &self,
+        watermark: &ExportWatermark,
+        versao_lida: Option<UpdateVersion>,
+    ) -> Result<ExportWatermark, HeraclitusError> {
+        let mode = match versao_lida {
+            Some(v) => PutMode::Update(v),
+            None => PutMode::Create,
+        };
+        let options = PutOptions {
+            mode,
+            ..Default::default()
+        };
+        match self
+            .store
+            .put_opts(
                 &ObjPath::from(ExportWatermark::PATH),
                 watermark.encode()?.into(),
+                options,
             )
             .await
-            .map_err(|e| store_error(ExportWatermark::PATH, e))?;
-        Ok(())
+        {
+            Ok(_) => Ok(watermark.clone()),
+            Err(object_store::Error::Precondition { .. })
+            | Err(object_store::Error::AlreadyExists { .. }) => Err(HeraclitusError::Corruption {
+                context: "watermark lakehouse".into(),
+                detail: "o watermark mudou entretanto (outro publisher?); \
+                             nada foi sobrescrito — repita a publicação"
+                    .into(),
+            }),
+            Err(object_store::Error::NotImplemented { .. }) => {
+                // O LocalFileSystem não faz put condicional. Nesse caso
+                // relê-se e funde-se com o que lá estiver agora, em vez de
+                // sobrescrever: segmentos e last_lsn só avançam. Resta uma
+                // janela pequena entre reler e gravar, mas o lost-update
+                // de uma leitura velha deixa de acontecer.
+                let (actual, _) = self.load_watermark().await?;
+                let mut fundido = watermark.clone();
+                for (segmento, geracao) in actual.segments {
+                    let entrada = fundido.segments.entry(segmento).or_insert(geracao);
+                    *entrada = (*entrada).max(geracao);
+                }
+                fundido.last_lsn = fundido.last_lsn.max(actual.last_lsn);
+                fundido.updated_hlc = fundido.updated_hlc.max(actual.updated_hlc);
+                self.store
+                    .put(
+                        &ObjPath::from(ExportWatermark::PATH),
+                        fundido.encode()?.into(),
+                    )
+                    .await
+                    .map_err(|e| store_error(ExportWatermark::PATH, e))?;
+                Ok(fundido)
+            }
+            Err(e) => Err(store_error(ExportWatermark::PATH, e)),
+        }
+    }
+
+    /// Prova que o catálogo Iceberg existe e descreve `vivos` ficheiros:
+    /// metadata presente e legível, snapshot corrente nela, manifest-list
+    /// presente no store e contagem a bater com o estado Delta.
+    async fn validar_iceberg(&self, vivos: usize) -> Result<String, HeraclitusError> {
+        let corrupto = |detail: String| HeraclitusError::Corruption {
+            context: "catálogo Iceberg".into(),
+            detail,
+        };
+        let Some((_, path)) = self.latest_iceberg_metadata().await? else {
+            return Err(corrupto(
+                "o Delta tem o ficheiro mas não há metadata Iceberg nenhuma".into(),
+            ));
+        };
+        let bytes = self
+            .get(&path)
+            .await?
+            .ok_or_else(|| corrupto(format!("metadata Iceberg `{path}` desapareceu")))?;
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| corrupto(format!("metadata Iceberg `{path}` ilegível: {e}")))?;
+        let corrente = json["current-snapshot-id"].as_i64().ok_or_else(|| {
+            corrupto(format!("metadata Iceberg `{path}` sem current-snapshot-id"))
+        })?;
+        let snapshot = json["snapshots"]
+            .as_array()
+            .and_then(|v| {
+                v.iter()
+                    .find(|s| s["snapshot-id"].as_i64() == Some(corrente))
+            })
+            .ok_or_else(|| {
+                corrupto(format!("snapshot corrente {corrente} não está em `{path}`"))
+            })?;
+        let total = snapshot["summary"]["total-data-files"]
+            .as_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| corrupto(format!("snapshot {corrente} sem total-data-files legível")))?;
+        if total != vivos {
+            return Err(corrupto(format!(
+                "snapshot Iceberg declara {total} ficheiros e o Delta tem {vivos} vivos"
+            )));
+        }
+        let manifest_list = snapshot["manifest-list"]
+            .as_str()
+            .ok_or_else(|| corrupto(format!("snapshot {corrente} sem manifest-list")))?;
+        let nome = manifest_list.rsplit('/').next().unwrap_or(manifest_list);
+        let caminho = format!("metadata/{nome}");
+        if self.get(&caminho).await?.is_none() {
+            return Err(corrupto(format!(
+                "manifest-list `{caminho}` do snapshot {corrente} não está no store"
+            )));
+        }
+        Ok(path)
     }
 
     fn validate_export(&self, file: &ExportedFile) -> Result<(), HeraclitusError> {
@@ -609,7 +735,7 @@ fn data_file_do_add(path: &str, add: &Add) -> Result<Option<IcebergDataFile>, He
         return Err(HeraclitusError::Corruption {
             context: "catálogo lakehouse".into(),
             detail: format!(
-                "Parquet vivo `{path}` tem contagem inválida: o `add` declara {rows} registos \
+                "Parquet vivo `{path}` tem contagem inválida: o `add` declara {rows} registros \
                  e a proveniência {}",
                 provenance.record_count
             ),
@@ -903,6 +1029,86 @@ mod tests {
             .unwrap();
         let e = p.verificar_ficheiros_vivos().await.unwrap_err().to_string();
         assert!(e.contains("Parquet"), "erro inesperado: {e}");
+    }
+
+    #[test]
+    fn parquet_publicado_vai_comprimido_com_zstd() {
+        // Auditoria 2027-01-01: WriterProperties sem compressão =
+        // UNCOMPRESSED (16 GB em 4.000 ficheiros na base de 20M).
+        use parquet::basic::Compression;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let f = exported(1, 0, 0);
+        let reader = SerializedFileReader::new(bytes::Bytes::from(f.bytes)).unwrap();
+        let md = reader.metadata();
+        for rg in md.row_groups() {
+            for col in rg.columns() {
+                assert_eq!(
+                    col.compression(),
+                    Compression::ZSTD(Default::default()),
+                    "coluna {} sem compressão ZSTD",
+                    col.column_descr().name()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recuperacao_sem_metadata_iceberg_nao_declara_sucesso() {
+        // Auditoria 2027-01-01: o caminho de recuperação (Delta tem o add,
+        // watermark não) assumia que o Iceberg estava persistido sem o
+        // validar. Com a metadata apagada/corrompida, declarava sucesso e
+        // o catálogo Iceberg ficava partido em silêncio.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let p = publisher(Arc::clone(&store));
+        let f = exported(3, 0, 0);
+        p.publish(&f, 1000).await.unwrap();
+
+        for path in p.list_prefix("metadata").await.unwrap() {
+            store.delete(&ObjPath::from(path.as_str())).await.unwrap();
+        }
+        store
+            .delete(&ObjPath::from(ExportWatermark::PATH))
+            .await
+            .unwrap();
+        let e = p.publish(&f, 1000).await.unwrap_err().to_string();
+        assert!(e.contains("Iceberg"), "erro inesperado: {e}");
+    }
+
+    #[tokio::test]
+    async fn watermark_concorrente_nao_e_sobrescrito_em_silencio() {
+        // Auditoria 2027-01-01: save_watermark era um put incondicional.
+        // Um publisher com uma leitura velha do watermark sobrescrevia o
+        // registo de outro (lost-update) sem erro nenhum.
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let p = publisher(Arc::clone(&store));
+        p.publish(&exported(1, 0, 0), 1000).await.unwrap();
+
+        // A nossa leitura, antes de o outro publisher gravar.
+        let (mut velho, versao) = p.load_watermark().await.unwrap();
+        let mut alheio = ExportWatermark::new("eventos");
+        alheio.segments.insert(1, 0);
+        alheio.segments.insert(99, 0);
+        alheio.last_lsn = 999;
+        store
+            .put(
+                &ObjPath::from(ExportWatermark::PATH),
+                alheio.encode().unwrap().into(),
+            )
+            .await
+            .unwrap();
+
+        velho.segments.insert(2, 0);
+        let e = p.save_watermark(&velho, versao).await.unwrap_err();
+        assert!(
+            e.to_string().contains("mudou entretanto"),
+            "erro inesperado: {e}"
+        );
+        let (wm, _) = p.load_watermark().await.unwrap();
+        assert!(
+            wm.segments.contains_key(&99),
+            "segmento do publisher concorrente perdido: {:?}",
+            wm.segments
+        );
     }
 
     #[test]

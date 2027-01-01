@@ -50,7 +50,15 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
+/// Com limite (auditoria 2027-01-01): sem ele, um prefixo de comprimento
+/// forjado num payload adulterado pede alocação gigante e aborta o processo
+/// (falha de alocação não é erro recuperável em Rust). 512 MiB é o mesmo
+/// teto já imposto ao registo na leitura; payload legítimo nunca o passa.
+const BINCODE_CFG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Varint,
+    bincode::config::Limit<{ 512 * 1024 * 1024 }>,
+> = bincode::config::standard().with_limit::<{ 512 * 1024 * 1024 }>();
 pub const ENCRYPTED_FIELDS_ATTR: &str = "__heraclitus_encrypted_fields_v1";
 const SHREDDED_ATTR: &str = "__heraclitus_shredded";
 
@@ -1103,7 +1111,7 @@ fn ler_exato_em(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Resul
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "fim de ficheiro a meio do registo",
+                "fim de ficheiro a meio do registro",
             ));
         }
         buf = &mut buf[n..];
@@ -1260,9 +1268,9 @@ impl Log {
                     return Err(HeraclitusError::Corruption {
                         context: format!("segmento {id} ({})", path.display()),
                         detail: format!(
-                            "registo ilegível no offset {} de um segmento NÃO-ativo \
+                            "registro ilegível no offset {} de um segmento NÃO-ativo \
                              (bit rot / falha de hardware). Recuso truncar: perderia os \
-                             registos seguintes e reescreveria a raiz Merkle sobre o que \
+                             registros seguintes e reescreveria a raiz Merkle sobre o que \
                              sobrasse. Restaure este segmento de backup ou de uma réplica.",
                             scan.valid_len
                         ),
@@ -1285,9 +1293,9 @@ impl Log {
                         return Err(HeraclitusError::Corruption {
                             context: format!("segmento {id} ({})", path.display()),
                             detail: format!(
-                                "registo ilegível no offset {} do segmento ativo que não é uma \
+                                "registro ilegível no offset {} do segmento ativo que não é uma \
                                  escrita interrompida ({motivo}). Recuso truncar: apagaria \
-                                 registos confirmados e reutilizaria os seus LSN. Restaure este \
+                                 registros confirmados e reutilizaria os seus LSN. Restaure este \
                                  segmento de backup ou de uma réplica.",
                                 scan.valid_len
                             ),
@@ -2139,7 +2147,7 @@ impl Log {
             }
             _ => Err(HeraclitusError::Corruption {
                 context: format!("Segmento: {seg}"),
-                detail: "CRC-32C violado no registo".into(),
+                detail: "CRC-32C violado no registro".into(),
             }),
         }
     }
@@ -2342,7 +2350,7 @@ impl Log {
                                 return Err(HeraclitusError::Corruption {
                                     context: format!("Segmento: {}", container.meta.id),
                                     detail: format!(
-                                        "registo ilegível no LSN {scan_lsn} durante o scan \
+                                        "registro ilegível no LSN {scan_lsn} durante o scan \
                                          (CRC-32C violado?) — recuso devolver um histórico \
                                          com buracos silenciosos"
                                     ),

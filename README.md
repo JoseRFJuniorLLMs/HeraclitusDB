@@ -33,6 +33,8 @@ que já existem, sem substituir nenhum.
 | O que levou a esta decisão? | [`WHY`](#por-que-aconteceu) |
 | Quem consultou? Quem tentou e foi barrado? | [Auditoria](#o-que-fica-registrado) no próprio histórico |
 | E o direito de ser esquecido? | [Apagar uma pessoa](#apagar-uma-pessoa-lgpd) sem quebrar nenhuma prova |
+| Cada órgão vê só o que é dele? | [Um banco por órgão](#um-banco-por-órgão), isolados no mesmo servidor |
+| E o que já não se deve guardar? | [Retenção](#prazo-de-guarda): o conteúdo sai no prazo, e as provas ficam |
 
 **Sumário:** [Instalar](#instalar) · [Primeiros cinco minutos](#primeiros-cinco-minutos) ·
 [Gravar](#gravar) · [Consultar](#consultar) · [Provar](#provar) ·
@@ -59,6 +61,8 @@ O HeraclitusDB é testado e entregue para Linux, em x86-64.
 curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
 ```
 
+O HeraclitusDB roda em Linux de 64 bits.
+
 ### O que a instalação faz
 
 1. baixa o pacote e confere a soma dele;
@@ -76,7 +80,7 @@ Rodar de novo atualiza os programas e não toca nos dados, na configuração nem
 | Dados | `/var/lib/heraclitusdb` |
 | Serviço | `systemctl status heraclitusdb` |
 
-As opções vão no fim do comando, depois de `sudo sh -s --`.
+As opções vão no fim do comando, depois de `sudo sh -s --`:
 
 | Opção | Para quê |
 |---|---|
@@ -110,7 +114,8 @@ Cada arquivo de uma release traz a atestação de que foi a CI deste repositóri
 gh attestation verify instalar.sh --repo JoseRFJuniorLLMs/HeraclitusDB
 ```
 
-Já usa a versão 3? Leia antes o [guia de migração](docs/md/MIGRACAO_v4.md). A base abre sem conversão.
+Já usa a versão 3 ou a 4? A base abre sem conversão. Leia antes as [notas da versão 5](docs/md/RELEASE_NOTES_v5.0.0.md)
+e, se vem da 3, o [guia de migração](docs/md/MIGRACAO_v4.md).
 
 ---
 
@@ -166,9 +171,9 @@ heraclitus-verify prova.json --key @chave.txt
 ```text
 CONFERE
 Base heraclitusdb/cc6404353717f00ea18aacd9154615b8
-Estado assinado em 2026-12-30T21:25:55.567Z com 2 registos
+Estado assinado em 2026-12-30T21:25:55.567Z com 2 registros
 
-Registo 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
+Registro 0 (01MB4DGT2A5CC0C0ZW33M9NVS5)
   gravado em   2026-12-30T21:25:55.403Z
   agente       protocolo
   tipo         Oficio
@@ -199,17 +204,37 @@ Um registro é um evento: quem, que tipo, o conteúdo e os atributos.
 | `expect` | grava só se nada mudou |
 | `receipt` | devolve o comprovante assinado |
 
-Tudo o que dá para fazer por HTTP dá para fazer por gRPC e em Python:
+### Da sua linguagem
 
-```bash
-pip install "heraclitusdb @ git+https://github.com/JoseRFJuniorLLMs/HeraclitusDB#subdirectory=sdk/python"
-```
+Há clientes para **Python, Java, .NET, Node e Go**, sem dependências de terceiros nos quatro últimos. Todos
+gravam, consultam, provam, seguem o histórico e enviam arquivos grandes, e passam no mesmo roteiro
+de testes contra um servidor de verdade. O guia de cada um está em [sdk](sdk/README.md).
 
 ```python
 import heraclitusdb
 
 db = heraclitusdb.connect("127.0.0.1:7474", token=open("writer.token").read())
 db.append("Oficio", "Ofício 12/2026", agent_id="protocolo", attrs={"doc_id": "of-12"})
+```
+
+```js
+import { Heraclitus } from 'heraclitusdb';
+
+const db = new Heraclitus('http://127.0.0.1:7475', { token });
+await db.append({ agentId: 'protocolo', kind: 'Oficio', content: 'Ofício 12/2026', attrs: { doc_id: 'of-12' } });
+```
+
+Para experimentar sem escrever nada, `http://127.0.0.1:7475/docs` mostra toda a API HTTP e deixa fazer as
+chamadas no navegador. A descrição OpenAPI está em `/openapi.json`.
+
+### Arquivos grandes
+
+Um arquivo vai em partes de até 8 MiB, em qualquer ordem, e um envio interrompido continua de onde
+parou. No fim, o servidor confere o SHA-256 do conjunto e grava um registro só, que se prova como os outros.
+
+```bash
+heraclitus file --token-file writer.token send laudo.pdf --agent protocolo --attr doc_id=laudo-1
+heraclitus file --token-file writer.token get 42 --to copia.pdf
 ```
 
 ### O comprovante, na hora
@@ -405,11 +430,12 @@ confiança são instaladas por quem opera; nenhuma vem pronta. As chaves estão 
 
 ### Por HTTP, com fila
 
-O `heraclitus-intake` recebe os eventos, guarda em uma fila no disco e responde na hora. Se o banco
+O `heraclitus-carontes` (o Carontes, antes `heraclitus-intake` — o nome antigo continua
+funcionando como alias) recebe os eventos, guarda em uma fila no disco e responde na hora. Se o banco
 estiver parado, eles esperam; quando voltar, entram em ordem e uma vez só.
 
 ```bash
-heraclitus-intake http --server http://127.0.0.1:7474 --token-file writer.token --queue /var/lib/heraclitus-fila
+heraclitus-carontes http --server http://127.0.0.1:7474 --token-file writer.token --queue /var/lib/heraclitus-fila
 ```
 
 O sistema de origem manda o mesmo JSON de `/v1/events` para `http://127.0.0.1:7480/v1/events`. O
@@ -421,14 +447,18 @@ Cada `INSERT`, `UPDATE` e `DELETE` das tabelas escolhidas vira um evento, sem mu
 as usa:
 
 ```bash
-heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql
+heraclitus-carontes postgres-sql public.contratos:id public.pagamentos:id > captura.sql
 psql -f captura.sql
-heraclitus-intake postgres --server http://127.0.0.1:7474 --token-file writer.token \
+heraclitus-carontes postgres --server http://127.0.0.1:7474 --token-file writer.token \
   --dsn-file ligacao.txt --attr orgao=cod_orgao
 ```
 
 A alteração e o aviso dela entram na mesma transação do PostgreSQL: ou os dois, ou nenhum. As
-alterações de uma transação entram juntas no HeraclitusDB.
+alterações de uma transação entram juntas no HeraclitusDB; as de mais de mil linhas entram por
+partes, em ordem. As versões de cada linha entram na ordem em que aconteceram.
+
+Se já tinha instalado a captura com uma versão de teste da 4, rode de novo o SQL de
+`postgres-sql`: ele cria um índice novo na tabela de saída e não apaga nada.
 
 ### HTTP e gRPC diretos
 
@@ -438,9 +468,12 @@ alterações de uma transação entram juntas no HeraclitusDB.
 | `POST /v1/query` | `Query` | consultar |
 | `POST /v1/prove` | `Prove` | o pacote de provas de vários registros |
 | `GET /v1/state` | `SignedState` | o estado assinado |
-| | `Subscribe` | acompanhar ao vivo |
+| `GET /v1/events?from_lsn=0` | `Subscribe` | acompanhar ao vivo |
+| `/v1/files/...` | `PutPart`, `CompleteFile`, `ReadFile` | arquivos em partes |
+| `POST /v1/admin` | `Admin` | bancos, usuários e retenção |
 
-O contrato gRPC está em
+O banco vai no cabeçalho `X-Heraclitus-Database`. Todas as operações, com exemplos, estão na página
+`/docs` do próprio servidor. O contrato gRPC está em
 [heraclitus.proto](crates/heraclitus-proto/proto/heraclitus.proto).
 
 ---
@@ -468,8 +501,17 @@ registro estão em [Entrega](docs/md/ENTREGA.md).
 
 ### Quem pode o quê
 
-Cada sistema e cada pessoa tem a sua credencial, em `credentials.json`. O servidor relê o arquivo
-sozinho: incluir ou bloquear alguém não pede reinício.
+Cada sistema e cada pessoa tem a sua credencial. Criar, bloquear e trocar o token vale no pedido
+seguinte, sem reiniciar:
+
+```bash
+heraclitus user --token-file admin.token create ana --role writer --in saude --token-to ana.token
+heraclitus user --token-file admin.token block ana
+```
+
+O token aparece uma única vez, para quem o criou; o banco guarda o resumo dele. Quem criou e quem
+bloqueou fica no histórico. As credenciais do arquivo `credentials.json` continuam valendo ao lado
+dessas, e o servidor relê o arquivo sozinho.
 
 | Papel | Pode |
 |---|---|
@@ -498,6 +540,35 @@ O arquivo guarda o resumo BLAKE3 do token, e nunca o token. Para criar um:
 openssl rand -hex 32 | tr -d '\n' > saude.token
 heraclitus-server --credential-hash-stdin < saude.token
 ```
+
+### Um banco por órgão
+
+Um servidor atende vários bancos, cada um com a sua pasta, o seu histórico, a sua chave de assinatura
+e as suas chaves de cifra. Uma consulta em um banco não tem como chegar aos arquivos de outro.
+
+```bash
+heraclitus database --token-file admin.token create saude
+heraclitus database --token-file admin.token suspend saude      # tira do ar; os dados ficam
+```
+
+Quem cria bancos é uma credencial `admin` com `"databases": ["*"]`, como a que o instalador faz. Se a sua
+instalação vem da versão 4, acrescente essa linha à dela em `credentials.json`; não é preciso reiniciar.
+
+Uma credencial diz em que bancos entra. Pedir um banco em que ela não entra dá a mesma resposta,
+exista ele ou não. A base que já existia é o banco `principal`, e quem só tem um banco não muda nada.
+
+### Prazo de guarda
+
+Uma regra diz que tipo de registro perde o conteúdo depois de quantos dias:
+
+```bash
+heraclitus retention --token-file admin.token set acessos --days 1825 --kind Acesso
+heraclitus retention --token-file admin.token preview           # o que sairia agora
+```
+
+O conteúdo sai do disco. Ficam o número de ordem, a hora e o resumo do registro, e por isso todas as
+provas continuam conferindo, inclusive as que já foram entregues. O que está sob suspensão legal não
+sai. Sem regras, nada sai. As decisões estão em [bancos e retenção](docs/md/BANCOS-E-RETENCAO.md).
 
 ### O que fica registrado
 
@@ -559,7 +630,7 @@ reescrito, e todas as provas continuam conferindo. Uma cópia de segurança rest
 pessoa de volta, e o servidor avisa se alguém repuser uma chave antiga. O apagamento fica registrado
 e tem a sua própria prova.
 
-Só funciona com a cifra ligada desde a gravação. O `heraclitus-intake` faz os mesmos pseudônimos com
+Só funciona com a cifra ligada desde a gravação. O `heraclitus-carontes` faz os mesmos pseudônimos com
 `--pseudonym-key-file`.
 
 ---
@@ -619,11 +690,15 @@ confirmado, ele não inicia sozinho: `heraclitus recover-tail` mostra o que se p
 | `GET /healthz` | está no ar; sem credencial |
 | `GET /metrics` | métricas para o Prometheus |
 | `GET /stats` | resumo em JSON |
+| `GET /docs` | a API HTTP, com exemplos para experimentar |
 | `heraclitus top` | tela ao vivo no terminal |
 | `heraclitus verify <dados>` | relê tudo e confere |
 | `heraclitus storage doctor <dados>` | diagnóstico dos arquivos |
 
-O alerta que não pode faltar é `heraclitus_scrub_failures` acima de zero.
+Em [deploy/monitoramento](deploy/monitoramento) há um painel pronto para o Grafana e os alertas para o
+Prometheus. O que não pode faltar é o de `heraclitus_scrub_failures` acima de zero. Com
+`log_format = "json"`, o log do servidor sai em JSON, uma linha por acontecimento. O guia é
+[monitoramento](docs/md/MONITORAMENTO.md).
 
 ### Configurar
 
@@ -650,7 +725,8 @@ tls_key_path = "/etc/heraclitusdb/raft/no.key"
 tls_ca_path = "/etc/heraclitusdb/raft/ca.crt"
 ```
 
-Comprovantes, lotes e condições funcionam como em um servidor só. Cada nó assina com a sua própria
+Comprovantes, lotes, condições, bancos, usuários, retenção e arquivos grandes funcionam como em um
+servidor só. Cada banco tem o seu próprio consenso: um banco parado não prende os outros. Cada nó assina com a sua própria
 chave. A cifra em disco e a replicação ainda não funcionam juntas, e o servidor recusa a combinação.
 
 ---
@@ -682,7 +758,7 @@ Um módulo pode ser ligado depois: os índices dele são construídos a partir d
 
 ```mermaid
 flowchart TB
-  C[HTTP, gRPC, Python] --> S[Servidor<br/>credenciais, papéis, alcance, limites]
+  C[HTTP, gRPC, clientes] --> S[Servidor<br/>credenciais, papéis, alcance, limites]
   S --> L[(Log HRKL v6<br/>só acrescenta)]
   L --> T[Árvore do histórico<br/>RFC 9162]
   T --> E[Estado assinado<br/>Ed25519]
@@ -713,15 +789,16 @@ flowchart TB
 | `heraclitus-cli` | o comando `heraclitus` |
 | `heraclitus-proof` | o conferidor independente |
 | `heraclitus-auditor` | o auditor externo |
-| `heraclitus-intake` | a entrada por HTTP e pelo PostgreSQL |
+| `heraclitus-carontes` | a entrada por HTTP e pelo PostgreSQL |
 | `heraclitus-delivery` | a entrega a outros sistemas |
 | `heraclitus-witness` | a testemunha, e a recolha das assinaturas dela |
 | `heraclitus-author` | a chave e a assinatura de quem envia |
 | `heraclitus-private` | os dados cifrados antes de enviar, e a busca neles |
 | `heraclitus-hsm` | a chave do servidor em um HSM (PKCS#11) |
-| `heraclitus-client`, `sdk/python` | os clientes em Rust e Python |
+| `heraclitus-client`, `sdk/` | os clientes em Rust, Python, Java, .NET, Node e Go |
 | `heraclitus-http`, `heraclitus-pg` | o HTTP e o PostgreSQL dos programas à parte |
 | `heraclitus-raft` | a replicação |
+| `heraclitus-sim` | o simulador de falhas de disco, rede e relógio |
 | `heraclitus-compliance` | carimbo do tempo, guarda legal, retenção |
 | `heraclitus-index-*`, `-retrieval`, `-memtable`, `-activation` | busca, grafo e índices |
 | `heraclitus-sentinel`, `-case`, `-content`, `-telemetry-health` | o módulo de segurança |
@@ -739,14 +816,15 @@ flowchart TB
   um comprovante, roda um auditor ou tem testemunhas. Quem não tem nenhum dos três não tem como perceber.
 - **Não assina com ICP-Brasil.** A assinatura de quem envia usa uma chave que a sua instituição
   reconhece. Um documento já assinado com certificado pode ir no conteúdo do registro.
-- **Não descarta registros por prazo.** O histórico só cresce; dá para apagar o conteúdo de um
-  titular, e não o registro dele.
-- **Não guarda bem arquivos grandes.** Um pedido vai até 64 MB. Guarde o arquivo em outro lugar e
-  grave aqui o resumo dele.
-- **Não isola vários órgãos em bases separadas no mesmo servidor.** Os alcances separam o acesso
-  dentro de uma base; para bases separadas, rode um servidor por órgão.
-- **Não mantém os índices em disco.** Eles ficam na memória e são refeitos ao iniciar. No nosso teste,
-  200 mil registros pequenos ocuparam 134 MB, e o servidor reiniciou em 0,6 s.
+- **Não apaga registros.** Pelo prazo ou a pedido do titular sai o conteúdo; o lugar do registro no
+  histórico fica, porque é ele que sustenta as provas.
+- **Não apaga o que está em cópias antigas.** O prazo de guarda vale no servidor; o das cópias é de quem
+  as guarda.
+- **Não divide a máquina entre os bancos.** Eles não se leem, mas partilham memória e disco. Os limites
+  por cliente ajudam; para garantir recursos, rode um servidor por órgão.
+- **Não mantém todos os índices em disco.** Os de atributos ficam em arquivos, com uma parte recente na
+  memória: na carga de 20 milhões de registros, a memória do servidor ficou entre 0,87 e 1,20 GB. Com a
+  cifra em disco ligada, e nos módulos de busca e de grafo, os índices ficam na memória.
 - **Não substitui o seu banco relacional.** Ele fica ao lado, guardando o que aconteceu.
 
 ---
@@ -756,7 +834,7 @@ flowchart TB
 Precisa do [Rust](https://rustup.rs); a versão certa é escolhida pelo `rust-toolchain.toml`.
 
 ```bash
-cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-intake \
+cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-carontes \
   -p heraclitus-delivery -p heraclitus-witness -p heraclitus-author -p heraclitus-private
 cargo build --release -p heraclitus-server --features full      # a edição completa
 cargo test --workspace --all-features
@@ -766,9 +844,18 @@ Com todas as features, os testes do HSM precisam dos pacotes `softhsm2` e `opens
 rodam se ele estiver instalado.
 
 A CI roda, a cada mudança, os testes nas duas edições e nos dois modos de compilação, o Clippy sem
-avisos, testes de queda no meio de uma gravação, a instalação de verdade em Linux, a
-imagem com TLS e testes de entrada aleatória nos leitores de formato. As propriedades centrais do
-log, do relógio e da árvore têm também [provas formais em Lean](lean/README.md).
+avisos, testes de queda no meio de uma gravação, os clientes das cinco linguagens contra um servidor de
+verdade, a instalação em Linux, a imagem com TLS e testes de entrada aleatória nos leitores de formato. As
+propriedades centrais do log, do relógio e da árvore têm também [provas formais em Lean](lean/README.md).
+
+Um **simulador** corre o log e o cluster inteiros em um processo só, com disco, rede e relógio falsos, e
+provoca quedas de energia, gravações pela metade, mensagens perdidas ou trocadas e relógios que saltam. Cada
+rodada sai de uma semente: um defeito que ele ache repete-se igual em qualquer máquina.
+
+```bash
+RUSTFLAGS="--cfg tokio_unstable" cargo run --release -p heraclitus-sim --features simulacao -- --quantas 1000 --todas
+RUSTFLAGS="--cfg tokio_unstable" cargo run --release -p heraclitus-sim --features simulacao -- --cluster --quantas 1000 --todas
+```
 
 O `heraclitus-qualifier`, que vem no pacote de cada release, repete na sua máquina os testes de carga e de queda:
 
@@ -793,12 +880,17 @@ heraclitus-qualifier crash-loop --server-binary /usr/local/bin/heraclitus-server
 | [Reparo do disco](docs/md/REPARO.md) | com outro servidor ou com uma cópia |
 | [Procedimentos de operação](docs/runbooks/README.md) | instalar, atualizar, copiar, restaurar, trocar um nó, responder a um incidente |
 | [Configuração](config.toml.example) | todas as chaves |
-| [Cliente Python](sdk/python/README.md) | |
+| [Clientes](sdk/README.md) | Python, Java, .NET, Node e Go |
+| [Bancos isolados e retenção](docs/md/BANCOS-E-RETENCAO.md) | as decisões e os comandos |
+| [Monitoramento](docs/md/MONITORAMENTO.md) | medidas, painel do Grafana, alertas e log em JSON |
 | [Agentes de IA](docs/agent/quickstart.md) | o módulo `agent` |
 | [Glossário](docs/md/GLOSSARIO.md) | os termos técnicos, explicados para quem não é da área |
 | [Especificações](docs/md/SPEC-new/STATUS.md) | o estado de cada uma |
 | [O que falta para produção regulada](docs/BLOQUEIOS-PRODUCAO.md) | e de quem depende |
 | [Notas da versão 6.0.0](docs/md/RELEASE_NOTES_v6.0.0.md) | |
+| [Notas da versão 5.0.0](docs/md/RELEASE_NOTES_v5.0.0.md) | |
+| [Notas da versão 4.1.0](docs/md/RELEASE_NOTES_v4.1.0.md) | |
+| [Notas da versão 4.0.0](docs/md/RELEASE_NOTES_v4.0.0.md) | |
 
 ## Segurança
 
@@ -806,7 +898,9 @@ Encontrou uma falha? Não abra uma issue pública: siga a [política de seguran�
 
 ## Licença
 
-[GPL-2.0-only](LICENSE). Pode usar, estudar, modificar e redistribuir, nos termos dela.
+[GPL-2.0-only](LICENSE), com uma [exceção](GPL-EXCEPTION.md) que permite ligar e distribuir o
+programa junto com bibliotecas sob a Apache 2.0. Pode usar, estudar, modificar e redistribuir, nos
+termos delas.
 
 ## Autoria
 

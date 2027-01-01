@@ -242,7 +242,7 @@ fn escrever(log: &AnyLog, total: u64, caminho: &Path) -> io::Result<fs::File> {
     com_ordem.unir(&cascas);
     if com_ordem != mandados {
         return Err(io::Error::other(format!(
-            "snapshot de {total} episódios: a retenção descartou registos depois dele; é preciso outro"
+            "snapshot de {total} episódios: a retenção descartou registros depois dele; é preciso outro"
         )));
     }
     saida.write_all(FECHO)?;

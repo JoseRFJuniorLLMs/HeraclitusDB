@@ -193,10 +193,17 @@ pub fn dist_sph(u: &[f32], v: &[f32], k2: f64) -> f64 {
         return f64::INFINITY;
     }
     let (nu, nv) = (norm_f32(u), norm_f32(v));
-    if nu == 0.0 || nv == 0.0 {
-        return 0.0;
+    // Auditoria 2027-01-01: norma zero numa componente PRESENTE não é
+    // "igual a tudo" — é um ponto degenerado sem direcção. Devolver 0.0
+    // fazia dele o vizinho mais próximo universal. (Componente ausente é
+    // o `is_empty` acima, que continua a não contribuir.)
+    if nu == 0.0 || nv == 0.0 || !nu.is_finite() || !nv.is_finite() {
+        return f64::INFINITY;
     }
     let cos = (dot_f32(u, v) / (nu * nv)).clamp(-1.0, 1.0);
+    if !cos.is_finite() {
+        return f64::INFINITY;
+    }
     cos.acos() / k2.sqrt()
 }
 
@@ -214,6 +221,10 @@ pub fn dist_euc(u: &[f32], v: &[f32]) -> f64 {
     for (x, y) in u.iter().zip(v) {
         let t = *x as f64 - *y as f64;
         s += t * t;
+    }
+    // NaN/infinito quantiza para a chave mínima a jusante: recusar aqui.
+    if !s.is_finite() {
+        return f64::INFINITY;
     }
     s.sqrt()
 }
@@ -270,18 +281,30 @@ impl CorteHiperbolico {
         }
     }
 
-    /// `q` é o ponto com que isto se fez, e `norma` a de `v`, sem recorte.
-    /// Pergunta primeiro às normas, que evitam ler `v`.
+    /// O que `|q - v|²` não pode passar. Um ponto recortado (ou com `NaN`) fica à
+    /// borda, estas contas não são as dele, e não há limite.
+    #[inline]
+    fn limite(&self, norma: f64) -> f64 {
+        if norma < self.max_norm {
+            self.limite * (1.0 - self.c * norma * norma)
+        } else {
+            f64::INFINITY
+        }
+    }
+
+    /// Só pela norma do outro ponto, sem recorte: evita ir lê-lo.
+    #[inline]
+    #[must_use]
+    pub fn longe_pela_norma(&self, norma: f64) -> bool {
+        let d = self.norma - norma;
+        d * d > self.limite(norma)
+    }
+
+    /// `q` é o ponto com que isto se fez, e `norma` a de `v`.
     #[inline]
     #[must_use]
     pub fn longe(&self, q: &[f32], v: &[f32], norma: f64) -> bool {
-        // Um ponto recortado fica à borda, e estas contas não são as dele.
-        if norma.is_nan() || norma >= self.max_norm {
-            return false;
-        }
-        let limite = self.limite * (1.0 - self.c * norma * norma);
-        let d = self.norma - norma;
-        d * d > limite || dist_euc2(q, v) > limite
+        dist_euc2(q, v) > self.limite(norma)
     }
 }
 
@@ -479,10 +502,14 @@ impl PreparedQuery {
             return f64::INFINITY;
         }
         let nv = prepared.sph_norm;
-        if self.norma_sph == 0.0 || nv == 0.0 {
-            return 0.0;
+        // Idem `dist_sph`: zero/NaN numa componente presente é degenerado.
+        if self.norma_sph == 0.0 || nv == 0.0 || !self.norma_sph.is_finite() || !nv.is_finite() {
+            return f64::INFINITY;
         }
         let cos = (dot_f32(&self.sph, v) / (self.norma_sph * nv)).clamp(-1.0, 1.0);
+        if !cos.is_finite() {
+            return f64::INFINITY;
+        }
         cos.acos() * self.inv_sqrt_k2
     }
 }
@@ -675,6 +702,31 @@ mod tests {
             project_to_ball(&mut v);
             v
         })
+    }
+
+    #[test]
+    fn esferico_zero_ou_nan_e_infinitamente_longe() {
+        // Auditoria 2027-01-01: norma esférica zero devolvia distância 0
+        // ("mais próximo de todos") e NaN propagava como NaN.
+        assert_eq!(dist_sph(&[1.0, 0.0], &[0.0, 0.0], 1.0), f64::INFINITY);
+        assert_eq!(dist_sph(&[0.0, 0.0], &[1.0, 0.0], 1.0), f64::INFINITY);
+        assert_eq!(dist_sph(&[1.0, 0.0], &[f32::NAN, 0.0], 1.0), f64::INFINITY);
+        assert_eq!(dist_euc(&[1.0], &[f32::NAN]), f64::INFINITY);
+        // Componente ausente (consulta parcial) continua a não contribuir.
+        assert_eq!(dist_sph(&[], &[], 1.0), 0.0);
+        let m = ProductMetric::default();
+        let q = ProductPoint {
+            hyp: vec![0.0],
+            sph: vec![1.0, 0.0],
+            euc: vec![0.0],
+        };
+        let zero = ProductPoint {
+            hyp: vec![0.0],
+            sph: vec![0.0, 0.0],
+            euc: vec![0.0],
+        };
+        assert_eq!(m.dist(&q, &zero), f64::INFINITY);
+        assert_eq!(PreparedQuery::new(&m, &q).dist2(&zero), f64::INFINITY);
     }
 
     #[test]

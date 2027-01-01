@@ -64,14 +64,14 @@ async fn segue_a_base_e_da_o_alarme_quando_ela_muda() {
     let (c, t) = correr(dir, &s.addr, &["check"]).await;
     assert_eq!(c, 0, "{t}");
     assert!(
-        t.contains("PRIMEIRO ESTADO guardado, com 4 registos"),
+        t.contains("PRIMEIRO ESTADO guardado, com 4 registros"),
         "{t}"
     );
     gravar(&s, 3).await;
     let (c, t) = correr(dir, &s.addr, &["check"]).await;
     assert_eq!(c, 0, "{t}");
     assert!(
-        t.contains("os 4 registos") && t.contains("agora são 7"),
+        t.contains("os 4 registros") && t.contains("agora são 7"),
         "{t}"
     );
     let addr = s.addr.clone();

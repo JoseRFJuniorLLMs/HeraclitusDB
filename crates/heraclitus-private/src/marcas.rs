@@ -130,7 +130,7 @@ pub fn do_texto(k: &hmac::Key, texto: &str) -> Result<BTreeMap<String, String>, 
     let p = palavras(texto);
     if p.len() > MAX_PALAVRAS {
         return Err(format!(
-            "o texto tem {} palavras diferentes, e marcam-se no máximo {MAX_PALAVRAS} por registo: \
+            "o texto tem {} palavras diferentes, e marcam-se no máximo {MAX_PALAVRAS} por registro: \
              divida-o",
             p.len()
         ));

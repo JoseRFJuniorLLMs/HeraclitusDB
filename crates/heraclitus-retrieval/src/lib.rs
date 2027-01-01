@@ -251,7 +251,10 @@ pub fn retrieve(
 
     let mut out: Vec<(Candidate, f32)> = fused
         .into_iter()
-        .take(RECALL_N)
+        // Auditoria recursiva 2027-01-01 (#7): o corte da fusão tem de
+        // acompanhar o k pedido — com k > RECALL_N, cortar em RECALL_N
+        // devolvia 200 em silêncio fosse qual fosse o pedido.
+        .take(RECALL_N.max(k))
         .map(|(id, rrf)| {
             let lsn = vec_by
                 .get(&id)
@@ -624,5 +627,24 @@ mod tests {
                 );
             }
         }
+    }
+    /// Auditoria recursiva 2027-01-01 (#7): `RECALL` com k acima de
+    /// `RECALL_N` devolvia no máximo 200 candidatos em silêncio, mesmo com
+    /// canais cheios — o corte da fusão ignorava o k pedido.
+    #[test]
+    fn retrieve_respeita_k_acima_do_recall_n() {
+        let texto: Vec<(EventId, f32)> = (0..1_000).map(|_| (EventId::new(), 1.0)).collect();
+        let saida = retrieve(
+            "q",
+            lote_texto(texto, Vec::new()),
+            &reranker_de_texto(),
+            1_000,
+        );
+        assert_eq!(
+            saida.len(),
+            1_000,
+            "k=1000 com 1000 candidatos devolveu {} (teto silencioso)",
+            saida.len()
+        );
     }
 }

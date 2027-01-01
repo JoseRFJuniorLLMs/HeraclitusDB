@@ -32,17 +32,16 @@ pub struct No {
     morreu: tokio::sync::Notify,
 }
 
+/// Este processo já teve nós simulados.
+static HA_NOS: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static ACTUAL: RefCell<Vec<Arc<No>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Já se ligou algum nó inventado neste processo. Com a feature e sem nenhum, como nos
-/// testes com todas as features, o consenso corre como em produção.
-static HA_NOS: AtomicBool = AtomicBool::new(false);
-
 impl No {
     pub fn ligar(maquina: Maquina, disco: Disco, origem: Instant) -> Arc<Self> {
-        HA_NOS.store(true, Ordering::SeqCst);
+        HA_NOS.store(true, Ordering::Relaxed);
         Arc::new(Self {
             maquina,
             disco,
@@ -228,9 +227,10 @@ impl rand::RngCore for Sorte {
     }
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
-        // Fora de um nó simulado (os testes normais) sorteia o sistema.
         if !mundo::acaso::encher(dest) {
-            assert!(!HA_NOS.load(Ordering::SeqCst), "sorteio fora de um nó");
+            // Sem nenhum nó simulado é um cluster de verdade, compilado com isto.
+            let simula = HA_NOS.load(Ordering::Relaxed);
+            assert!(!simula, "sorteio fora de um nó");
             rand::thread_rng().fill_bytes(dest);
         }
     }

@@ -87,7 +87,7 @@ impl Chave {
             .strip_prefix(PREFIXO_CHAVE)
             .and_then(|b| URL_SAFE_NO_PAD.decode(b).ok())
             .filter(|b| b.len() == 32)
-            .ok_or("o ficheiro não é um chaveiro: cada linha tem de ser hdbpriv1_...")?;
+            .ok_or("o arquivo não é um chaveiro: cada linha tem de ser hdbpriv1_...")?;
         let k = chave_hmac(&k);
         let derivar =
             |para: &str| hmac::sign(&k, format!("heraclitusdb private v1 {para}").as_bytes());
@@ -233,7 +233,7 @@ impl Chaveiro {
         let claro = chave
             .cifra(sal)?
             .open_in_place(sem_nonce(), contexto(agente), &mut cifrado)
-            .map_err(|_| "o envelope não abre: foi alterado, ou é do registo de outro titular")?;
+            .map_err(|_| "o envelope não abre: foi alterado, ou é do registro de outro titular")?;
         let j: EmJson = serde_json::from_slice(claro).map_err(|e| e.to_string())?;
         let content = match (j.content, j.content_base64) {
             (Some(t), None) => t.into_bytes(),

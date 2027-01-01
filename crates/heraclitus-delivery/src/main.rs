@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// Entrega cada registo do HeraclitusDB a outro sistema, por ordem, e só avança depois
+/// Entrega cada registro do HeraclitusDB a outro sistema, por ordem, e só avança depois
 /// de ele confirmar. Parado e arrancado outra vez, retoma onde ficou.
 ///
 /// O token de acesso só precisa do papel Reader, e o alcance dele vale aqui.
@@ -40,11 +40,11 @@ enum Cmd {
         /// O endereço que recebe.
         #[arg(long)]
         to: String,
-        /// Ficheiro com o segredo que assina cada pedido, de `new-secret`. Obrigatório
+        /// Arquivo com o segredo que assina cada pedido, de `new-secret`. Obrigatório
         /// fora do próprio computador.
         #[arg(long)]
         secret_file: Option<PathBuf>,
-        /// Ficheiro com um token Bearer, se quem recebe o pede.
+        /// Arquivo com um token Bearer, se quem recebe o pede.
         #[arg(long)]
         bearer_file: Option<PathBuf>,
         /// Autoridade do certificado de quem recebe, se não for uma das do sistema.
@@ -57,7 +57,7 @@ enum Cmd {
         #[arg(long)]
         state: PathBuf,
         /// Junta a cada lote o pacote de evidência, para quem recebe conferir com o
-        /// heraclitus-verify. Os registos AuditQuery ficam de fora.
+        /// heraclitus-verify. Os registros AuditQuery ficam de fora.
         #[arg(long)]
         evidence: bool,
         #[command(flatten)]
@@ -65,11 +65,11 @@ enum Cmd {
         #[command(flatten)]
         avisos: Avisos,
     },
-    /// Entrega numa tabela do PostgreSQL. Cada registo fica lá uma só vez.
+    /// Entrega numa tabela do PostgreSQL. Cada registro fica lá uma só vez.
     Postgres {
         #[command(flatten)]
         servidor: Servidor,
-        /// Ficheiro com a ligação, como postgresql://utilizador:senha@servidor/base.
+        /// Arquivo com a ligação, como postgresql://usuário:senha@servidor/base.
         /// Também pode vir em HERACLITUS_PG_DSN.
         #[arg(long)]
         dsn_file: Option<PathBuf>,
@@ -101,7 +101,7 @@ struct Avisos {
     /// volta.
     #[arg(long, env = "HERACLITUS_DELIVERY_ALERT", hide_env_values = true)]
     alert: Option<String>,
-    /// Ficheiro com o token Bearer do endereço de avisos.
+    /// Arquivo com o token Bearer do endereço de avisos.
     #[arg(long)]
     alert_token_file: Option<PathBuf>,
     /// Segundos parada antes de avisar.
@@ -157,7 +157,7 @@ async fn entregar<D: Destino>(
     aviso: Aviso,
 ) -> Result<Option<String>, String> {
     if provas && opcoes.filtro.kinds.iter().any(|k| k == registo::CONSULTA) {
-        return Err("com --evidence não se entregam registos AuditQuery".into());
+        return Err("com --evidence não se entregam registros AuditQuery".into());
     }
     if opcoes.from != "now" && opcoes.from.parse::<u64>().is_err() {
         return Err("--from tem de ser um LSN ou `now`".into());

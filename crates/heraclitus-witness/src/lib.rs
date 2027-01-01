@@ -66,7 +66,7 @@ impl std::fmt::Display for Recusa {
         match self {
             Self::Ilegivel(m) | Self::NaoAssinado(m) | Self::NaoContinua(m) => f.write_str(m),
             Self::Desconhecida => f.write_str("esta testemunha não conhece essa base"),
-            Self::OutroTamanho(n) => write!(f, "o último estado visto tem {n} registos"),
+            Self::OutroTamanho(n) => write!(f, "o último estado visto tem {n} registros"),
             Self::Avaria(m) => write!(f, "avaria da testemunha: {m}"),
         }
     }
@@ -252,7 +252,7 @@ impl Testemunha {
         })?;
         if antigo > novo.tamanho {
             return Err(Recusa::Ilegivel(format!(
-                "a prova parte de {antigo} registos, e o estado tem {}",
+                "a prova parte de {antigo} registros, e o estado tem {}",
                 novo.tamanho
             )));
         }
@@ -271,7 +271,7 @@ impl Testemunha {
                 self.guardar_contradicao(origem, &d, nota);
             }
             return Err(Recusa::NaoContinua(format!(
-                "este estado, com {} registos, não continua o último que se viu, com {antigo}",
+                "este estado, com {} registros, não continua o último que se viu, com {antigo}",
                 novo.tamanho
             )));
         }

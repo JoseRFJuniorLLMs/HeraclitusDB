@@ -176,48 +176,48 @@ pub enum ContentLink {
 pub fn content_link(p: &StorageProof, evidence: &AgentEvidenceV1) -> ContentLink {
     use ContentLink::{Bound, Broken, Unverifiable};
     let (Some(hlc), Some(payload)) = (p.record_hlc, &p.record_payload) else {
-        return Unverifiable("a prova não traz o registo gravado (pacote de versão anterior)");
+        return Unverifiable("a prova não traz o registro gravado (pacote de versão anterior)");
     };
     let Some(payload) = unhex(payload) else {
-        return Broken("o registo gravado não é hexadecimal");
+        return Broken("o registro gravado não é hexadecimal");
     };
     match heraclitus_log::canonical_hash_storage_payload_v6(p.lsn, hlc, &payload) {
         Ok(folha) if hex32(&folha) == p.canonical_record_hash => {}
-        _ => return Broken("o registo gravado não corresponde à folha provada"),
+        _ => return Broken("o registro gravado não corresponde à folha provada"),
     }
     let Ok(ep) =
         heraclitus_log::decode_episode_payload(heraclitus_log::format::FORMAT_VERSION, &payload)
     else {
-        return Broken("o registo gravado não se descodifica");
+        return Broken("o registro gravado não se descodifica");
     };
     if !matches!(&ep.kind, EventKind::Custom(k) if k == AGENT_EVIDENCE_KIND) {
-        return Broken("o registo provado não é uma evidência de agente");
+        return Broken("o registro provado não é uma evidência de agente");
     }
     if let Some(gravada) = episode_to_evidence(&ep) {
         return if &gravada == evidence {
             Bound
         } else {
-            Broken("o conteúdo não é o que está no registo provado")
+            Broken("o conteúdo não é o que está no registro provado")
         };
     }
     if !ep.attrs.contains_key(heraclitus_log::ENCRYPTED_FIELDS_ATTR) {
-        return Broken("o registo provado não contém uma evidência legível");
+        return Broken("o registro provado não contém uma evidência legível");
     }
     let Some(compromisso) = ep.attrs.get(EVIDENCE_COMMITMENT_ATTR) else {
-        return Unverifiable("registo cifrado gravado por uma versão sem compromisso de conteúdo");
+        return Unverifiable("registro cifrado gravado por uma versão sem compromisso de conteúdo");
     };
     let Some(sal) = p
         .commitment_salt
         .as_deref()
         .and_then(crate::canonical::unhex32)
     else {
-        return Unverifiable("registo cifrado e o pacote não traz o sal do compromisso");
+        return Unverifiable("registro cifrado e o pacote não traz o sal do compromisso");
     };
     let recalculado = evidence_commitment(&sal, &canonical_evidence_hash(evidence));
     if hex32(&recalculado) == *compromisso {
         Bound
     } else {
-        Broken("o conteúdo não abre o compromisso do registo provado")
+        Broken("o conteúdo não abre o compromisso do registro provado")
     }
 }
 

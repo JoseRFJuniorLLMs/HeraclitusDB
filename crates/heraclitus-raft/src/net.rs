@@ -45,6 +45,16 @@ const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
 /// se a alocação falhar). Um snapshot real de episódios cabe folgadamente aqui.
 const MAX_FRAME: usize = 256 * 1024 * 1024;
 
+/// Auditoria recursiva 2027-01-01 (#8): ligações simultâneas sem limite,
+/// cada uma com task própria à espera de frame. Os pares ligam por RPC e
+/// são poucos; acima disto é abuso ou fuga, e fecha-se de imediato.
+const MAX_LIGACOES: usize = 64;
+
+/// Prazo para um frame inteiro chegar. Um par legítimo manda heartbeats
+/// e chunks de snapshot muito abaixo disto; uma ligação muda não segura
+/// vaga nem memória para sempre.
+const PRAZO_FRAME: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }
@@ -125,8 +135,19 @@ async fn read_frame<S: tokio::io::AsyncRead + Unpin>(sock: &mut S) -> std::io::R
             format!("frame de {len} bytes excede o teto {MAX_FRAME}"),
         ));
     }
-    let mut buf = vec![0u8; len];
-    sock.read_exact(&mut buf).await?;
+    // Sem pré-alocar `len`: o header vem do fio e declarar 256 MiB não
+    // pode custar 256 MiB antes de chegar um byte do payload (auditoria
+    // recursiva 2027-01-01, #8). Lê-se aos pedaços, alocando só o que
+    // realmente chegou.
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    let mut restante = len;
+    let mut pedaco = [0u8; 16 * 1024];
+    while restante > 0 {
+        let quer = restante.min(pedaco.len());
+        sock.read_exact(&mut pedaco[..quer]).await?;
+        buf.extend_from_slice(&pedaco[..quer]);
+        restante -= quer;
+    }
     Ok(buf)
 }
 
@@ -145,17 +166,30 @@ async fn atender(rpc: RaftRpc, raft: HeraclitusRaft) -> RaftRpcResp {
 /// Serve RPCs de raft para os grupos locais sobre um listener já ligado. Uma task
 /// por ligação; cada ligação processa um fluxo de pedidos enquadrados.
 pub fn serve(listener: TcpListener, grupos: Grupos) -> tokio::task::JoinHandle<()> {
+    // Auditoria recursiva 2027-01-01 (#8): este transporte NÃO autentica
+    // o par — quem chega à porta injeta Vote/AppendEntries. A config já
+    // recusa TCP fora de loopback (produção exige gRPC mTLS); aqui
+    // impõe-se o mesmo no transporte, para um bind descuidado não abrir
+    // o consenso à rede. Processo local continua a poder injetar: fechar
+    // isso pede HMAC/mTLS neste transporte, fica pendente documentado.
+    let vagas = Arc::new(tokio::sync::Semaphore::new(MAX_LIGACOES));
     tokio::spawn(async move {
         loop {
             // Erros de accept transitórios (ECONNABORTED, EMFILE por esgotamento
             // de FDs sob carga) NÃO devem matar o servidor — se saíssemos, o nó
             // caía do cluster para sempre. Recua brevemente e continua.
-            let (mut sock, _) = match listener.accept().await {
+            let (mut sock, par) = match listener.accept().await {
                 Ok(pair) => pair,
                 Err(_) => {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     continue;
                 }
+            };
+            if !par.ip().is_loopback() {
+                continue; // fecha ao largar o socket
+            }
+            let Ok(vaga) = vagas.clone().try_acquire_owned() else {
+                continue; // acima do teto: fecha de imediato
             };
             // SPEC-0073 §31 — TCP_NODELAY no RPC do Raft.
             //
@@ -172,12 +206,18 @@ pub fn serve(listener: TcpListener, grupos: Grupos) -> tokio::task::JoinHandle<(
             let _ = sock.set_nodelay(true);
             let grupos = grupos.clone();
             tokio::spawn(async move {
+                let _vaga = vaga;
                 loop {
-                    let req = match read_frame(&mut sock).await {
-                        Ok(b) => b,
-                        Err(_) => break, // par fechou a ligação
+                    let req = match tokio::time::timeout(PRAZO_FRAME, read_frame(&mut sock)).await {
+                        Ok(Ok(b)) => b,
+                        _ => break, // par fechou, ou frame não chegou no prazo
                     };
-                    let rpc: RaftRpc = match bincode::serde::decode_from_slice(&req, BINCODE_CFG) {
+                    // Decode com limite: um comprimento interno forjado não
+                    // aloca além do teto do frame.
+                    let rpc: RaftRpc = match bincode::serde::decode_from_slice(
+                        &req,
+                        bincode::config::standard().with_limit::<MAX_FRAME>(),
+                    ) {
                         Ok((r, _)) => r,
                         Err(_) => break,
                     };
@@ -276,9 +316,12 @@ impl TcpConnection {
         let resp = read_frame(&mut sock)
             .await
             .map_err(|e| Unreachable::new(&e))?;
-        bincode::serde::decode_from_slice(&resp, BINCODE_CFG)
-            .map(|(r, _)| r)
-            .map_err(|e| Unreachable::new(&io_err(e)))
+        bincode::serde::decode_from_slice(
+            &resp,
+            bincode::config::standard().with_limit::<MAX_FRAME>(),
+        )
+        .map(|(r, _)| r)
+        .map_err(|e| Unreachable::new(&io_err(e)))
     }
 }
 
@@ -685,5 +728,37 @@ mod tests {
         for t in tcp {
             t.server.abort();
         }
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): o servidor TCP aceitava
+    /// ligações sem limite, cada uma com uma task à espera de frame — e o
+    /// primeiro frame podia declarar 256 MiB e alocar isso tudo de uma vez.
+    /// Acima do teto, a ligação é fechada de imediato.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn servidor_tcp_limita_ligacoes_simultaneas() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(
+            AnyLog::open(
+                crate::formato_de_teste(),
+                dir.path(),
+                1 << 20,
+                FsyncPolicy::Always,
+            )
+            .unwrap(),
+        );
+        let node = spawn_node_tcp(0, log, cfg()).await.unwrap();
+        let mut ligacoes = Vec::new();
+        for _ in 0..65 {
+            ligacoes.push(TcpStream::connect(&node.addr).await.unwrap());
+        }
+        // Margem para o accept loop processar todas.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut ultima = ligacoes.pop().unwrap();
+        let mut buf = [0u8; 1];
+        let lido = tokio::time::timeout(Duration::from_secs(2), ultima.read(&mut buf)).await;
+        assert!(
+            matches!(lido, Ok(Ok(0)) | Ok(Err(_))),
+            "a 65.ª ligação ficou aberta sem limite: {lido:?}"
+        );
+        node.server.abort();
     }
 }

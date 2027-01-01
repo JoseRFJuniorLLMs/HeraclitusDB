@@ -163,7 +163,7 @@ async fn do_pedido_a_prova() {
     let (estado, registos) = conferir(&prova, &base).unwrap();
     let registo = ChavePublica::ler(&registo.publica().to_string()).unwrap();
     let autores = conferir_autoria(&registos, &estado.origem, &[registo]).unwrap();
-    assert_eq!(autores.len(), 3, "os dois registos e a inscrição");
+    assert_eq!(autores.len(), 3, "os dois registros e a inscrição");
     for a in &autores[..2] {
         assert_eq!(a.as_ref().unwrap().autor, "maria");
     }

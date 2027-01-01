@@ -1162,7 +1162,7 @@ mod tests {
         assert_eq!(
             h.blocos_validos_em(5),
             vec![0],
-            "nao se conhece o valid time do registo opaco: nao pode ser excluido"
+            "nao se conhece o valid time do registro opaco: nao pode ser excluido"
         );
     }
 

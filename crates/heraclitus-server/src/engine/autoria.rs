@@ -88,7 +88,7 @@ impl Engine {
     fn autores(&self) -> Result<&Autores, HeraclitusError> {
         self.autores.as_ref().ok_or_else(|| {
             HeraclitusError::Query(
-                "este servidor não aceita registos assinados por quem os envia; ver [authors] na \
+                "este servidor não aceita registros assinados por quem os envia; ver [authors] na \
                  configuração"
                     .into(),
             )
@@ -106,7 +106,7 @@ impl Engine {
         let tipo = kind.label();
         if a.exigidos.iter().any(|t| t == "*" || *t == tipo) {
             return Err(HeraclitusError::Forbidden(format!(
-                "um registo do tipo {tipo} só entra assinado por quem o envia"
+                "um registro do tipo {tipo} só entra assinado por quem o envia"
             )));
         }
         Ok(())
@@ -122,7 +122,8 @@ impl Engine {
         validar_nome(&a.autor).map_err(|e| HeraclitusError::Query(e.to_string()))?;
         if a.envio.is_empty() {
             return Err(HeraclitusError::Query(
-                "um registo assinado precisa de idempotency_key: faz parte do que se assina".into(),
+                "um registro assinado precisa de idempotency_key: faz parte do que se assina"
+                    .into(),
             ));
         }
         if a.hora > agora().saturating_add(ADIANTADO_MS) {
@@ -161,7 +162,7 @@ impl Engine {
         };
         if !a.conferir(&autores.base, &Envio::de(e), chave) {
             return Err(HeraclitusError::Forbidden(format!(
-                "a assinatura não é da chave ativa de {}, a {}, sobre este registo na base {}",
+                "a assinatura não é da chave ativa de {}, a {}, sobre este registro na base {}",
                 a.autor,
                 chave.identificacao(),
                 autores.base
@@ -178,8 +179,8 @@ impl Engine {
                 "este servidor arrancou sem índices e não sabe que chaves tem cada autor".into(),
             ));
         }
-        let indice = self.attr.read().unwrap_or_else(|e| e.into_inner());
-        Ok(indice.lookup(ATRIBUTO_CHAVE, autor).to_vec())
+        // Uma declaração que não se lesse podia ser o cancelamento da chave.
+        self.no_indice(|i| i.lookup(ATRIBUTO_CHAVE, autor).to_vec())
     }
 
     fn ler_declaracao(&self, lsn: Lsn) -> Result<(Episode, Declaracao, String), HeraclitusError> {
@@ -251,7 +252,7 @@ impl Engine {
             Ok(Vec::new())
         })?;
         v.pop()
-            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registo".into()))
+            .ok_or_else(|| HeraclitusError::StorageEngine("gravação sem registro".into()))
     }
 
     /// `lsns` e as declarações dos autores deles até ao LSN `ate`: sem elas não se
@@ -262,11 +263,7 @@ impl Engine {
         ate: Lsn,
     ) -> Result<Vec<Lsn>, HeraclitusError> {
         let mut todos = lsns.to_vec();
-        let ha_autores = self
-            .attr
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .conhece_campo(ATRIBUTO_CHAVE);
+        let ha_autores = self.no_indice(|i| i.conhece_campo(ATRIBUTO_CHAVE))?;
         if ha_autores {
             let mut vistos = std::collections::BTreeSet::new();
             for lsn in lsns {
@@ -789,6 +786,61 @@ mod tests {
         let lote = vec![b.pedido(&k, "e3", "x"), mau];
         recusado(b.engine.gravar_junto(&b.quem, lote), "não é da chave ativa");
         assert_eq!(b.engine.head(), 6);
+    }
+
+    /// As declarações de uma chave podem estar em ficheiros diferentes do índice. Se um
+    /// deles não se lê, ninguém fica a saber se a chave foi cancelada, e nada entra.
+    #[test]
+    fn com_o_indice_em_disco_e_um_ficheiro_dele_estragado() {
+        let b = Banca::nova(|_| {});
+        let selar = |b: &Banca| b.engine.attr.write().unwrap().selar();
+        let (k, outra) = (b.chave("k", "maria"), b.chave("o", "rui"));
+        b.inscrever(&k);
+        b.inscrever(&outra);
+        selar(&b);
+        let g = b.gravar(b.pedido(&k, "e1", "x")).unwrap();
+        selar(&b);
+        b.declarar(Acto::Cancelar { desde: None }, &k, &[&b.registo])
+            .unwrap();
+        selar(&b);
+        recusado(b.gravar(b.pedido(&k, "e2", "x")), "foi cancelada");
+        b.gravar(b.pedido(&outra, "e3", "x")).unwrap();
+        assert!(b.conferir(&[g.lsn]).unwrap()[0].is_some());
+        b.engine.checkpoint_attr().unwrap();
+        let Banca {
+            dir,
+            cfg,
+            engine,
+            quem,
+            registo,
+        } = b;
+        drop(engine);
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let b = Banca {
+            dir,
+            cfg,
+            engine,
+            quem,
+            registo,
+        };
+        recusado(b.gravar(b.pedido(&k, "e2", "x")), "foi cancelada");
+
+        let mut em_disco: Vec<_> = std::fs::read_dir(&b.engine.attr_dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|f| f.to_string_lossy().contains("attr_seg_"))
+            .collect();
+        em_disco.sort();
+        assert_eq!(em_disco.len(), 3);
+        let f = std::fs::File::options().write(true).open(&em_disco[2]);
+        f.unwrap().set_len(10).unwrap();
+        let antes = b.engine.head();
+        for k in [&k, &outra] {
+            let r = b.gravar(b.pedido(k, "e4", "x"));
+            assert!(matches!(r, Err(HeraclitusError::Storage(_))), "{r:?}");
+        }
+        assert!(b.engine.chaves_do_autor("maria").is_err());
+        assert_eq!(b.engine.head(), antes);
     }
 
     /// O registo de um ficheiro não se assina, e nem por isso escapa à exigência.

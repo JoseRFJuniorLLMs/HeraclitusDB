@@ -27,6 +27,14 @@ pub struct RegistoPersistido {
     pub abertura: Option<Abertura>,
 }
 
+impl RegistoPersistido {
+    /// O hash canónico, que é a folha dele na árvore.
+    pub fn folha(&self) -> Hash {
+        self.descartado
+            .unwrap_or_else(|| hash_canonico(&self.canonico))
+    }
+}
+
 /// Sal e registo em claro de um registo cifrado.
 #[derive(Debug, Clone)]
 pub struct Abertura {
@@ -202,7 +210,7 @@ impl V6Log {
                 if !arvore.corrigir(&picos, &trocas)? {
                     return Err(corrupt(
                         "árvore de histórico",
-                        "os registos que estão no log não são os que foram gravados",
+                        "os registros que estão no log não são os que foram gravados",
                     ));
                 }
                 let n = trocas.len() as u64;
@@ -222,13 +230,13 @@ impl V6Log {
             let arvore = self.arvore()?;
             for (lsn, hash) in &hashes {
                 if *lsn != proximo {
-                    return Err(corrupt("árvore de histórico", "faltam registos no log"));
+                    return Err(corrupt("árvore de histórico", "faltam registros no log"));
                 }
                 arvore.comparar_nos(&mut picos, hash, &mut trocas)?;
                 proximo += 1;
             }
             if hashes.is_empty() {
-                return Err(corrupt("árvore de histórico", "faltam registos no log"));
+                return Err(corrupt("árvore de histórico", "faltam registros no log"));
             }
         }
     }
@@ -266,7 +274,7 @@ impl V6Log {
             if arvore.proximo_lsn() < duravel {
                 arvore.raiz(0)?;
                 return Err(HeraclitusError::NotReady(format!(
-                    "a árvore de histórico ainda está a ser construída: {} de {duravel} registos",
+                    "a árvore de histórico ainda está a ser construída: {} de {duravel} registros",
                     arvore.proximo_lsn()
                 )));
             }
@@ -300,16 +308,14 @@ impl V6Log {
                 let indice = lsn.checked_sub(estado.base).ok_or_else(|| {
                     HeraclitusError::Query(format!("o LSN {lsn} é anterior à árvore"))
                 })?;
-                let hash = registo
-                    .descartado
-                    .unwrap_or_else(|| hash_canonico(&registo.canonico));
+                let hash = registo.folha();
                 // Se a folha está certa e o registo não é o dela, mudou o registo.
                 let caminho = self.com_a_arvore(|a| {
                     let caminho = a.inclusao(indice, estado.tamanho)?;
                     if !a.confere(lsn, &hash)? {
                         return Err(corrupt(
                             "árvore de histórico",
-                            format!("o registo {lsn} não é o que foi gravado"),
+                            format!("o registro {lsn} não é o que foi gravado"),
                         ));
                     }
                     Ok(caminho)
@@ -317,6 +323,11 @@ impl V6Log {
                 Ok(Provado { registo, caminho })
             })
             .collect()
+    }
+
+    /// O hash canónico do registo `lsn`: o que lá está, ou o que lá esteve.
+    pub fn folha(&self, lsn: Lsn) -> Result<Option<Hash>, HeraclitusError> {
+        Ok(self.registo_persistido(lsn)?.map(|r| r.folha()))
     }
 
     /// Relê até `max` registos a seguir aos que `p` já leu e compara-os com a

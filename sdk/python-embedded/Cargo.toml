@@ -2,6 +2,7 @@
 name = "heraclitusdb-embedded"
 version = "0.1.0"
 edition = "2021"
+# Com a permissão adicional de ../../GPL-EXCEPTION.md.
 license = "GPL-2.0-only"
 repository = "https://github.com/JoseRFJuniorLLMs/HeraclitusDB"
 description = "Embedded HeraclitusDB for Python (PyO3) — the full engine in-process, no gRPC"

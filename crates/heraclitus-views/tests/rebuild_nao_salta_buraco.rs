@@ -90,7 +90,7 @@ fn rebuild_falha_alto_em_vez_de_saltar_registo_corrompido() {
     let seen = st.lock().unwrap().clone();
     assert!(
         r.is_err(),
-        "rebuild devolveu Ok saltando o registo corrompido (views aplicadas: {seen:?})"
+        "rebuild devolveu Ok saltando o registro corrompido (views aplicadas: {seen:?})"
     );
 
     // E a leitura pontual continua a reportar a corrupcao (os dois caminhos

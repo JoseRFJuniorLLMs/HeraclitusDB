@@ -8,7 +8,7 @@ authors.workspace = true
 description = "A ligação a um PostgreSQL, com TLS, para os programas que levam eventos de e para o HeraclitusDB"
 
 [dependencies]
-# O protocolo do PostgreSQL e o TLS dele. Só o heraclitus-intake e o
+# O protocolo do PostgreSQL e o TLS dele. Só o heraclitus-carontes e o
 # heraclitus-delivery os levam: o servidor continua sem saber que o PostgreSQL existe.
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }

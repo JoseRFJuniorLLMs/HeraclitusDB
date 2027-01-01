@@ -219,7 +219,9 @@ impl ComplianceDashboardSnapshot {
             as_of_lsn,
             |error| ComplianceDashboardError::Storage(error.to_string()),
             |_, episode| {
-                if episode.kind.label() == "SecurityModelActivation" {
+                if episode.kind.label() == "SecurityModelActivation"
+                    && crate::varrimento::e_episodio_de_compliance(&episode)
+                {
                     activations += 1;
                 }
                 Ok(())

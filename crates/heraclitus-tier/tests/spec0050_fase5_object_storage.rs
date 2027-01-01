@@ -391,3 +391,66 @@ async fn sidecar_hrki_acompanha_a_geracao_quando_existe() {
     let store = tier.store();
     assert!(store.head(&ObjPath::from(hrki)).await.is_ok());
 }
+
+/// Auditoria 2027-01-01: o recall por intervalo só tinha CRC32C entre o
+/// bucket e o leitor — e CRC recalcula-se. Um bloco adulterado com CRC
+/// refeito passava no range recall; o recall autenticado (raiz lógica
+/// recalculada sobre o objecto inteiro) tem de recusar.
+#[tokio::test]
+async fn bloco_adulterado_com_crc_refeito_falha_no_recall_autenticado() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_raw, packed, esperado) = segmento_real(dir.path());
+    let tier = ColdTierV6::open_local(dir.path().join("bucket")).unwrap();
+    let recibo = tier.publish_generation(&packed, 1, None, 1).await.unwrap();
+    let key = recibo.key().unwrap();
+    let store = tier.store();
+    let path = ObjPath::from(recibo.object_path.clone());
+    let mut bytes = store
+        .get(&path)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec();
+
+    // Adulterar um byte do payload do primeiro bloco e refazer o CRC32C
+    // do header (offset 56..60), como faria quem controla o bucket.
+    let local = open_packed(&packed, 1 << 20).unwrap();
+    let entrada = local.directory.entries[0];
+    let inicio = entrada.offset as usize;
+    let stored_len = entrada.stored_len as usize;
+    // O conteúdo é incompressível: aparece em claro dentro do bloco.
+    // Localizar os bytes do último registo do bloco e adulterar um.
+    let alvo = &esperado[entrada.last_lsn as usize].1.content[..64];
+    let pos = bytes[inicio..inicio + 64 + stored_len]
+        .windows(alvo.len())
+        .position(|w| w == alvo)
+        .map(|i| inicio + i)
+        .expect("conteúdo em claro não encontrado no bloco");
+    bytes[pos + 10] ^= 0xFF;
+    let mut header = bytes[inicio..inicio + 64].to_vec();
+    header[56..60].copy_from_slice(&[0, 0, 0, 0]);
+    let mut crc = heraclitus_log::cpm::Crc32c::new();
+    crc.update(&header);
+    crc.update(&bytes[inicio + 64..inicio + 64 + stored_len]);
+    bytes[inicio + 56..inicio + 60].copy_from_slice(&crc.finalize().to_le_bytes());
+    store.delete(&path).await.unwrap();
+    store.put(&path, bytes.into()).await.unwrap();
+
+    // O range recall (não autenticado, documentado como tal) aceita os
+    // bytes adulterados: é exactamente o defeito.
+    let ultimo = entrada.last_lsn;
+    let (relido, _) = tier.recall_lsn_range(&key, ultimo, ultimo).await.unwrap();
+    assert_ne!(
+        relido[0].1.content, esperado[ultimo as usize].1.content,
+        "o bloco adulterado tinha de atravessar o range recall"
+    );
+    // O autenticado recusa.
+    assert!(
+        tier.recall_lsn_range_authenticated(&key, ultimo, ultimo)
+            .await
+            .is_err(),
+        "recall autenticado aceitou conteúdo adulterado"
+    );
+}

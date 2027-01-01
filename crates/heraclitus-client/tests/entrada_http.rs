@@ -22,7 +22,7 @@ impl Http {
             format!("Authorization: Bearer {}\r\n", token(self.quem))
         };
         let pedido = format!(
-            "{linha} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
+            "{linha} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
             corpo.len()
         );
         s.write_all(pedido.as_bytes()).await.unwrap();
@@ -207,7 +207,7 @@ async fn administra_e_segue_o_log() {
     }
     let mut l = tokio::net::TcpStream::connect(&s.rest).await.unwrap();
     let pedido = format!(
-        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\n\r\n",
+        "GET /v1/events?from_lsn=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\n\r\n",
         token("leitor")
     );
     l.write_all(pedido.as_bytes()).await.unwrap();
@@ -246,6 +246,8 @@ async fn a_documentacao_diz_a_verdade() {
     let (c, api) = como("").cru("GET /openapi.json", "", "").await;
     assert_eq!(c, 200);
     assert_eq!(como("").cru("GET /docs", "", "").await.0, 200);
+    // Uma rota que não existe não diz isso a quem não tem credencial.
+    assert_eq!(como("").cru("GET /nada", "", "").await.0, 401);
     let um = |r: &Value| {
         let nome = r["$ref"].as_str().and_then(|r| r.strip_prefix("#/"));
         nome.map_or(r.clone(), |n| {
@@ -253,7 +255,7 @@ async fn a_documentacao_diz_a_verdade() {
         })
     };
     let chefe = como("chefe");
-    let primeiro = json!({"agent_id": "a", "content": "o registo 0"});
+    let primeiro = json!({"agent_id": "a", "content": "o registro 0"});
     assert_eq!(chefe.post("/v1/events", primeiro).await.0, 201);
     let mut n = 0;
     // Do fim para o princípio: as partes de um arquivo antes de o concluir.

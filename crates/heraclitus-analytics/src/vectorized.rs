@@ -333,7 +333,7 @@ impl VecExecutor {
         let p = self
             .predicates
             .get(pid as usize)
-            .ok_or_else(|| AnalyticsError::Arrow(format!("predicate {pid} não registado")))?
+            .ok_or_else(|| AnalyticsError::Arrow(format!("predicate {pid} não registrado")))?
             .clone();
         let cpus = self.capabilities.logical_cpus.max(1);
         // SPEC-026: decisão capability-driven — paralelo só quando o host tem
@@ -428,7 +428,7 @@ impl VecExecutor {
             pids.iter()
                 .map(|p| {
                     self.predicates.get(*p as usize).cloned().ok_or_else(|| {
-                        AnalyticsError::Arrow(format!("predicate {p} não registado"))
+                        AnalyticsError::Arrow(format!("predicate {p} não registrado"))
                     })
                 })
                 .collect::<Result<_, _>>()?;

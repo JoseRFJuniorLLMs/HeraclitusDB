@@ -15,7 +15,7 @@ use heraclitus_query::alcance::Alcance;
 use heraclitus_query::ast::Value;
 use heraclitus_query::backend::{EventLookup, QueryBackend};
 
-const FORA: &str = "os atributos deste registo não cabem no alcance desta credencial";
+const FORA: &str = "os atributos deste registro não cabem no alcance desta credencial";
 
 impl Principal {
     /// O alcance em que o registo cabe. `Err` se a credencial é limitada e ele

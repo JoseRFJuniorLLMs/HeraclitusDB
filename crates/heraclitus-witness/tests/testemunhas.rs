@@ -155,7 +155,7 @@ async fn as_provas_trazem_quem_as_viu() {
     assert_eq!(e.code(), heraclitus_client::tonic::Code::Unavailable);
     let (codigo, t) = recolher(&s.addr, dir, &[&a, &b], &["--out", "nota.txt"]).await;
     assert_eq!(codigo, 0, "{t}");
-    assert!(t.contains("PRONTO: 5 registos"), "{t}");
+    assert!(t.contains("PRONTO: 5 registros"), "{t}");
 
     let pacote = c.prove_witnessed(&[0, 4]).await.unwrap();
     assert_eq!(conferir(&pacote, &k).unwrap().1.len(), 2);
@@ -227,7 +227,7 @@ async fn as_provas_trazem_quem_as_viu() {
     }
 
     let (_, t) = b.comando(&["status"]).await;
-    assert!(t.contains(": 99 registos, vistos em 20"), "{t}");
+    assert!(t.contains(": 99 registros, vistos em 20"), "{t}");
     s.parar().await;
 }
 
@@ -248,7 +248,7 @@ async fn nao_assinam_um_historico_que_contradiz_o_que_viram() {
     };
     let antes = guardado();
     for (n, diz) in [
-        (3, "já viu 7 registos, e a base só mostra 3"),
+        (3, "já viu 7 registros, e a base só mostra 3"),
         (7, "não continua o último"),
         (12, "não continua o último"),
     ] {

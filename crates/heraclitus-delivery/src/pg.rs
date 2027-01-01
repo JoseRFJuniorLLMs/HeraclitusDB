@@ -10,7 +10,7 @@ use heraclitus_pg::{porque, Endereco};
 use std::borrow::Cow;
 
 /// O que prepara a base de destino. Pode correr-se outra vez.
-pub const SQL: &str = r#"-- heraclitus-delivery: o que recebe os registos. Pode correr-se outra vez.
+pub const SQL: &str = r#"-- heraclitus-delivery: o que recebe os registros. Pode correr-se outra vez.
 create schema if not exists heraclitus;
 
 create table if not exists heraclitus.records (

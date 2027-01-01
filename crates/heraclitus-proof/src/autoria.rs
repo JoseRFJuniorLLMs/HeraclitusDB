@@ -224,7 +224,7 @@ fn conferir(
 ) -> Result<Autoria, Erro> {
     let falso = |m: String| Err(Erro::Falso(m));
     let (Some(autor), Some(prova)) = (r.atributos.get(AUTOR), r.atributos.get(PROVA)) else {
-        return falso("o registo diz-se assinado e não traz a assinatura".into());
+        return falso("o registro diz-se assinado e não traz a assinatura".into());
     };
     let partes: Vec<&str> = prova.split(' ').collect();
     let [envio, hora, da_chave, assinatura] = partes[..] else {

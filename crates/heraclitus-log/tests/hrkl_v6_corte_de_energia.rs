@@ -127,7 +127,7 @@ fn perder_confirmados_recusa_o_arranque_ate_o_operador_decidir() {
         ("zeros por cima de um confirmado", |b, c| {
             b[c - 100..].fill(0)
         }),
-        ("cortado numa fronteira de registo", |b, c| {
+        ("cortado numa fronteira de registro", |b, c| {
             let registo = (c - 64) / 10;
             b.truncate(c - registo)
         }),

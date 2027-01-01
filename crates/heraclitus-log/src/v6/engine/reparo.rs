@@ -225,7 +225,7 @@ fn pedir(mut de: Lsn, ate: Lsn, trazer: &mut Trazer<'_>, r: &mut Registos) -> V6
     if ate - de <= 1 {
         return Err(corrupt(
             CTX,
-            format!("não há quem dê o registo {de}: {erro}"),
+            format!("não há quem dê o registro {de}: {erro}"),
         ));
     }
     let meio = de + (ate - de) / 2;
@@ -281,7 +281,7 @@ fn remendar(
     if !no_sitio || fim.is_some_and(|f| f != certo.len() as u64) {
         return Err(corrupt(
             CTX,
-            "a outra cópia já descartou o conteúdo de um dos registos que aqui faltam",
+            "a outra cópia já descartou o conteúdo de um dos registros que aqui faltam",
         ));
     }
     let no_disco = heraclitus_core::mundo::fs::read(path)?;
@@ -394,13 +394,13 @@ impl Obra<'_> {
                 }])?;
             }
             if w.seal()?.logical_root != d.logical_root {
-                return Err(corrupt(CTX, "os registos não são os que foram gravados"));
+                return Err(corrupt(CTX, "os registros não são os que foram gravados"));
             }
             if let Some(lsn) = exame.sem_ordem(self.fora).next() {
                 return Err(corrupt(
                     CTX,
                     format!(
-                        "o registo {lsn} perdeu o conteúdo sem uma ordem da retenção que se \
+                        "o registro {lsn} perdeu o conteúdo sem uma ordem da retenção que se \
                          consiga ler, e não há quem o dê inteiro"
                     ),
                 ));
@@ -598,7 +598,7 @@ impl V6Log {
             trazidos = completar(lsns, &mut registos, trazer)?;
         }
         if raiz_de(&registos)? != raiz {
-            return Err(corrupt(CTX, "os registos não são os que foram gravados"));
+            return Err(corrupt(CTX, "os registros não são os que foram gravados"));
         }
         let trocados = remendar(&path, &cabecalho, &registos, &onde, Some(fim))?;
         Ok((trocados > 0).then_some(Reparo {
@@ -832,7 +832,7 @@ fn reparar_o_aberto_parado(root: &Path, fontes: &mut [Fonte]) -> V6Result<Option
     if let Some(lsn) = falta {
         return tentativa(Err(corrupt(
             CTX,
-            format!("não há quem dê o registo {lsn} do segmento aberto"),
+            format!("não há quem dê o registro {lsn} do segmento aberto"),
         )));
     }
     if trazidos == 0 {
@@ -867,7 +867,7 @@ mod tests {
 
     fn encher(log: &V6Log, n: usize) {
         for i in 0..n {
-            let texto = format!("registo {i} {}", "x".repeat(i % 90));
+            let texto = format!("registro {i} {}", "x".repeat(i % 90));
             log.append(Episode::new("a", EventKind::Observation, texto.into()))
                 .unwrap();
         }

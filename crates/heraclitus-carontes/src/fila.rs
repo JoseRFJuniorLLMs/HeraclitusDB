@@ -8,6 +8,7 @@
 use crate::envio::{Falha, Grupo, Origem};
 use heraclitus_proto::json::Evento;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -122,6 +123,7 @@ impl Fila {
             fila: fila.clone(),
             cursor,
             lido: cursor,
+            quarentenadas: HashSet::new(),
         };
         // Conta o que ficou de trás.
         let (mut n, mut bytes) = (0, 0);
@@ -223,6 +225,10 @@ pub struct Leitor {
     cursor: Cursor,
     /// Até aqui, já se entregou a quem envia.
     lido: Cursor,
+    /// Linhas veneno já postas em quarentena neste processo, por
+    /// (ficheiro, byte inicial): reler a fila não as duplica em
+    /// `rejeitados.jsonl`.
+    quarentenadas: HashSet<(u64, u64)>,
 }
 
 /// Fim do grupo, bytes que ocupa e eventos que tem.
@@ -237,13 +243,33 @@ impl Leitor {
             let mut r = BufReader::new(File::open(caminho(&self.fila.dir, self.lido.ficheiro))?);
             r.seek(SeekFrom::Start(self.lido.byte))?;
             while self.lido < fim && eventos < max {
+                let inicio = self.lido;
                 let mut linha = Vec::new();
                 let n = r.read_until(b'\n', &mut linha)? as u64;
                 if n == 0 {
                     break;
                 }
                 self.lido.byte += n;
-                let l: Linha = serde_json::from_slice(&linha)?;
+                let l: Linha = match serde_json::from_slice(&linha) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        // Linha veneno: completa mas ilegível (corrupção,
+                        // mudança de esquema). Falhar como Passageira
+                        // encravava a fila para sempre atrás dela. Vai para
+                        // quarentena com o motivo, como um grupo recusado, e
+                        // segue-se para a linha seguinte.
+                        if self.quarentenadas.insert((inicio.ficheiro, inicio.byte)) {
+                            self.guardar_cru(&linha, &e.to_string())?;
+                        }
+                        if self.cursor == inicio {
+                            // Nada por confirmar antes dela: o cursor pode
+                            // passar já, para um reinício não a rever.
+                            let marca = (self.lido, 0, 0);
+                            self.avancar(&[marca])?;
+                        }
+                        continue;
+                    }
+                };
                 eventos += l.events.len();
                 v.push(Grupo {
                     marca: (self.lido, n, l.events.len() as u64),
@@ -274,12 +300,22 @@ impl Leitor {
         std::fs::rename(&tmp, dir.join("cursor"))?;
         sincronizar(dir)?;
         for n in self.cursor.ficheiro..novo.ficheiro {
-            std::fs::remove_file(caminho(dir, n))?;
+            // Idempotente: se uma tentativa anterior apagou este e falhou
+            // no seguinte, a repetição não pode encravar no já apagado.
+            match std::fs::remove_file(caminho(dir, n)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
-        self.cursor = *novo;
-        for (_, bytes, eventos) in marcas {
-            self.fila.sairam(*eventos, *bytes);
+        // Só desconta uma vez: repetir um avanço já aplicado não pode
+        // fazer os contadores dar a volta.
+        if *novo > self.cursor {
+            for (_, bytes, eventos) in marcas {
+                self.fila.sairam(*eventos, *bytes);
+            }
         }
+        self.cursor = (*novo).max(self.cursor);
         Ok(())
     }
 
@@ -298,6 +334,23 @@ impl Leitor {
         f.sync_all()?;
         let n = g.eventos.len() as u64;
         self.fila.rejeitados.fetch_add(n, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Uma linha ilegível, tal como estava, para `rejeitados.jsonl`.
+    fn guardar_cru(&self, linha: &[u8], motivo: &str) -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(self.fila.dir.join("rejeitados.jsonl"))?;
+        let mut registo = serde_json::to_vec(&serde_json::json!({
+            "error": format!("linha ilegível na fila: {motivo}"),
+            "raw": String::from_utf8_lossy(linha).trim_end(),
+        }))?;
+        registo.push(b'\n');
+        f.write_all(&registo)?;
+        f.sync_all()?;
+        self.fila.rejeitados.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -399,5 +452,63 @@ mod tests {
         assert_eq!((n, f.pendentes()), (7, 0));
         assert!(!caminho(d.path(), 0).exists());
         f.acrescentar(vec![grande()], false).unwrap();
+    }
+
+    #[test]
+    fn avancar_repetido_nao_encrava_nos_ficheiros_ja_apagados() {
+        // Auditoria 2027-01-01: `avancar` apagava os ficheiros gastos sem
+        // tolerar NotFound. Se apagar o segundo falhasse depois de apagar o
+        // primeiro, a repetição (Falha::Passageira) esbarrava para sempre no
+        // primeiro, já apagado, e a fila encravava.
+        let d = tempfile::tempdir().unwrap();
+        let (_f, mut l) = Fila::abrir(d.path(), 1 << 20).unwrap();
+        // Estado a meio de uma repetição: o ficheiro 0 já foi apagado, o 1
+        // ainda está lá, e o cursor em memória ainda aponta para o 0.
+        std::fs::remove_file(caminho(d.path(), 0)).unwrap();
+        std::fs::write(caminho(d.path(), 1), b"").unwrap();
+        let marca = (
+            Cursor {
+                ficheiro: 2,
+                byte: 0,
+            },
+            0,
+            0,
+        );
+        l.avancar(&[marca]).unwrap();
+        assert!(!caminho(d.path(), 1).exists());
+        // Repetir o mesmo avanço também tem de ser inofensivo.
+        l.avancar(&[marca]).unwrap();
+    }
+
+    #[test]
+    fn linha_veneno_vai_para_quarentena_e_nao_encrava_a_fila() {
+        // Auditoria 2027-01-01: uma linha completa mas ilegível (corrupção,
+        // mudança de esquema) fazia `ler` falhar como Passageira para
+        // sempre, bloqueando tudo o que vinha atrás dela.
+        let d = tempfile::tempdir().unwrap();
+        {
+            let (f, _l) = Fila::abrir(d.path(), 1 << 20).unwrap();
+            f.acrescentar(vec![ev(0)], false).unwrap();
+        }
+        let mut c = OpenOptions::new()
+            .append(true)
+            .open(caminho(d.path(), 0))
+            .unwrap();
+        c.write_all(b"isto nao e json\n").unwrap();
+        let boa = serde_json::to_vec(&Linha {
+            atomic: false,
+            events: vec![ev(1)],
+        })
+        .unwrap();
+        c.write_all(&boa).unwrap();
+        c.write_all(b"\n").unwrap();
+        drop(c);
+
+        let (f, mut l) = Fila::abrir(d.path(), 1 << 20).unwrap();
+        assert_eq!(f.pendentes(), 2);
+        assert_eq!(quem(&l.ler(100).unwrap()), ["0", "1"]);
+        let rejeitados = std::fs::read_to_string(d.path().join("rejeitados.jsonl")).unwrap();
+        assert!(rejeitados.contains("isto nao e json"), "{rejeitados}");
+        assert_eq!(f.rejeitados(), 1);
     }
 }

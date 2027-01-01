@@ -38,13 +38,13 @@ Num cluster, copie um nó de cada vez; qualquer um serve.
 heraclitus backup verify /copias/dados/<cópia>
 ```
 
-Confere os resumos e relê o log copiado, registo a registo. Uma cópia que não
+Confere os resumos e relê o log copiado, registro a registro. Uma cópia que não
 passa não serve: deite-a fora e repita. Se a mandar para outro sítio, confira
 outra vez lá.
 
 ## Guardar também um estado assinado
 
-O estado assinado diz quantos registos havia e a raiz deles. Guardado fora do
+O estado assinado diz quantos registros havia e a raiz deles. Guardado fora do
 servidor, é o que mostra, meses depois, que a cópia reposta não perdeu nem trocou
 nada. O `heraclitus-auditor` já o guarda no seu `heraclitus-auditor.json`.
 
@@ -57,18 +57,10 @@ nada. O `heraclitus-auditor` já o guarda no seu `heraclitus-auditor.json`.
 | `backup verify` | em cada cópia |
 | restore de ensaio, até responder a uma consulta | todos os meses |
 
-Linux, com o `cron`:
+Com o `cron`:
 
 ```text
 0 2 * * *  root  heraclitus backup create /var/lib/heraclitusdb --to /copias/dados --incremental
-```
-
-Windows, com o Agendador de Tarefas:
-
-```powershell
-$h = "$env:ProgramFiles\HeraclitusDB\heraclitus.exe"
-$a = New-ScheduledTaskAction -Execute $h -Argument "backup create `"$env:ProgramData\HeraclitusDB\data`" --to E:\copias\dados --incremental"
-Register-ScheduledTask HeraclitusBackup -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 2am) -User SYSTEM
 ```
 
 ## O que ainda não existe

@@ -63,7 +63,7 @@ impl TravaDoLog {
                         return Err(HeraclitusError::StorageEngine(format!(
                             "o log em {} já está aberto por outro processo (servidor ou \
                              ferramenta de linha de comando). Dois escritores no mesmo \
-                             directório perdem registos confirmados; pare o outro \
+                             directório perdem registros confirmados; pare o outro \
                              processo antes de abrir este",
                             dir.display()
                         )));

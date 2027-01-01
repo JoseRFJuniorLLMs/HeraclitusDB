@@ -27,12 +27,7 @@ impl Busca {
     pub fn esquecer_recentes(&self) {
         match *self {}
     }
-    pub fn chaves_dos_vetores(
-        &self,
-        _: Lsn,
-        _: Lsn,
-        _: &dyn Fn(&ProductPoint, f64) -> Option<f64>,
-    ) -> heraclitus_query::backend::ResidentVectorKeys {
+    pub fn ver_vetores(&self, _: Lsn, _: Lsn, _: &mut dyn FnMut(Lsn, &ProductPoint, f64)) {
         match *self {}
     }
     #[allow(clippy::type_complexity)]

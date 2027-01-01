@@ -51,10 +51,11 @@ pub fn init_credentials(
     let parent = output.parent().ok_or_else(|| {
         HeraclitusError::Config("diretório de credenciais precisa de pai explícito".into())
     })?;
-    // Um nome só, sem pasta, é na pasta onde se está.
-    let parent = match parent.as_os_str().is_empty() {
-        true => std::path::Path::new("."),
-        false => parent,
+    // Só com o nome, o pai vem vazio: é a pasta atual.
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
     };
     std::fs::create_dir_all(parent)?;
     let output = std::fs::canonicalize(parent)?.join(name);
@@ -187,7 +188,7 @@ pub fn reparar(
         let onde = format!("segmento {}, LSN {} a {}", t.segmento, t.de, t.ate - 1);
         linhas.push(match &t.resultado {
             Ok(r) => format!(
-                "{onde}: reparado, {} registos vieram de outra cópia",
+                "{onde}: reparado, {} registros vieram de outra cópia",
                 r.trazidos
             ),
             Err(e) => format!("{onde}: POR REPARAR: {e}"),
@@ -218,7 +219,7 @@ pub fn recuperar_cauda(
     };
     let descrever = |d: &duravel::CaudaDanificada| {
         format!(
-            "segmento {}: {}\nperdem-se os registos a partir do LSN {} ({} bytes a partir do offset {})",
+            "segmento {}: {}\nperdem-se os registros a partir do LSN {} ({} bytes a partir do offset {})",
             d.segmento, d.motivo, d.primeiro_lsn_perdido, d.bytes, d.offset
         )
     };
@@ -227,7 +228,7 @@ pub fn recuperar_cauda(
             None => "o fim do log não tem dano que impeça o arranque; nada a fazer".into(),
             Some(d) => format!(
                 "{}\nNada foi alterado. Se houver cópia ou réplica, restaure-a. Para continuar \
-                 sem estes registos, repita com --accept-loss.",
+                 sem estes registros, repita com --accept-loss.",
                 descrever(&d)
             ),
         });
@@ -258,7 +259,7 @@ fn tem_segmentos_legados(dir: &std::path::Path) -> std::io::Result<bool> {
 
 fn sem_registos(dir: &std::path::Path) -> heraclitus_core::HeraclitusError {
     heraclitus_core::HeraclitusError::Config(format!(
-        "o log em {} não tem nenhum registo: nada foi verificado",
+        "o log em {} não tem nenhum registro: nada foi verificado",
         dir.display()
     ))
 }
@@ -305,13 +306,13 @@ fn log_inspect_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
             hex32(&s.logical_root)
         );
     }
-    out += &format!("registos ainda por selar: {}\n", a.registos_por_selar);
+    out += &format!("registros ainda por selar: {}\n", a.registos_por_selar);
     Ok(out)
 }
 
 pub fn verify(dir: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
     let raiz = match raiz_do_log(dir)? {
-        RaizDoLog::V6(raiz) => return verify_raiz_v6(&raiz),
+        RaizDoLog::V6(raiz) => return ler_raiz_v6(&raiz)?.ok_or_else(|| sem_registos(&raiz)),
         RaizDoLog::Legado(raiz) => raiz,
     };
     let log = Log::open(&raiz, segmento(), FsyncPolicy::Always)?;
@@ -408,13 +409,14 @@ pub fn trocar_chave_de_estado_para(
 }
 
 /// Relê a base v6 inteira sem escrever nela, com o servidor parado ou não.
-fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::HeraclitusError> {
+/// `None` se não tem registo nenhum.
+fn ler_raiz_v6(raiz: &std::path::Path) -> Result<Option<String>, heraclitus_core::HeraclitusError> {
     let a = auditar_raiz(raiz)?;
     if a.registos() == 0 {
-        return Err(sem_registos(raiz));
+        return Ok(None);
     }
     let mut out = format!(
-        "HRKL v6: conferência completa de {}\nregistos lidos: {}\n",
+        "HRKL v6: conferência completa de {}\nregistros lidos: {}\n",
         raiz.display(),
         a.registos()
     );
@@ -422,13 +424,13 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
         out += "segmentos selados: 0 — nenhuma raiz para conferir\n";
     } else {
         out += &format!(
-            "segmentos selados: {} ({} ficheiros), com {} registos; raízes recalculadas e iguais às do catálogo\n",
+            "segmentos selados: {} ({} arquivos), com {} registros; raízes recalculadas e iguais às do catálogo\n",
             a.segmentos_selados, a.geracoes, a.registos_selados
         );
     }
     if a.registos_por_selar > 0 {
         out += &format!(
-            "por selar: {} registos, só com CRC e sem prova até o segmento fechar\n",
+            "por selar: {} registros, só com CRC e sem prova até o segmento fechar\n",
             a.registos_por_selar
         );
     }
@@ -437,7 +439,7 @@ fn verify_raiz_v6(raiz: &std::path::Path) -> Result<String, heraclitus_core::Her
     }
     out += "Isto prova coerência interna. Uma reescrita total da base só se detecta contra selos \
             guardados fora dela: use `verify-receipts --receipts <pasta>`.";
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// O catálogo de um log cujos registos acabaram de ser conferidos contra ele.
@@ -449,7 +451,7 @@ fn catalogo_conferido(dir: &std::path::Path) -> Result<(DatabaseManifest, String
                 return Err(sem_registos(&raiz).to_string());
             }
             let resumo = format!(
-                "segmentos {} · registos selados {} · por selar {}",
+                "segmentos {} · registros selados {} · por selar {}",
                 a.segmentos_selados, a.registos_selados, a.registos_por_selar
             );
             Ok((a.manifesto.unwrap_or_default(), resumo))
@@ -462,7 +464,7 @@ fn catalogo_conferido(dir: &std::path::Path) -> Result<(DatabaseManifest, String
                 return Err(sem_registos(&raiz).to_string());
             }
             let resumo = format!(
-                "segmentos {} · registos {} · merkle recalculado {}",
+                "segmentos {} · registros {} · merkle recalculado {}",
                 r.segments, r.records, r.merkle_ok
             );
             Ok((heraclitus_log::EpisodeLog::manifest(&log), resumo))
@@ -507,7 +509,13 @@ pub fn verify_target_with_level(
             bancos.sort();
             for b in bancos.iter().filter(|b| b.join("log").is_dir()) {
                 let nome = b.file_name().unwrap_or_default().to_string_lossy();
-                texto += &format!("\n\nbanco '{nome}'\n{}", verify(b)?);
+                // Um banco acabado de criar ainda não tem nada, e isso não é um defeito.
+                let lido = match raiz_do_log(b)? {
+                    RaizDoLog::V6(raiz) => ler_raiz_v6(&raiz)?,
+                    RaizDoLog::Legado(_) => Some(verify(b)?),
+                };
+                let lido = lido.unwrap_or_else(|| "sem registros".into());
+                texto += &format!("\n\nbanco '{nome}'\n{lido}");
             }
         }
         return Ok(texto);
@@ -516,7 +524,7 @@ pub fn verify_target_with_level(
         return verify_v6(target, logical);
     }
     Err(heraclitus_core::HeraclitusError::Config(format!(
-        "alvo de verify não existe ou não é ficheiro/directório: {}",
+        "alvo de verify não existe ou não é arquivo/directório: {}",
         target.display()
     )))
 }
@@ -826,7 +834,7 @@ origem:  {}
 destino: {}
 namespace: {}
 segmentos: {}
-registos: {}
+registros: {}
 lsn: [{}, {}]
 manifest generation: {}
 cauda activa legada selada: {}
@@ -854,7 +862,7 @@ equivalencia verificada: {}
     );
     for s in &relatorio.segments {
         out.push_str(&format!(
-            "segment {:>6}  v{}  lsn [{}, {}]  registos {:>8}  raiz legada {}  recibo {}
+            "segment {:>6}  v{}  lsn [{}, {}]  registros {:>8}  raiz legada {}  recibo {}
 ",
             s.segment_id,
             s.legacy_format,
@@ -1159,7 +1167,7 @@ pub fn anchor(
                 .map_err(|e| format!("trust store `{}`: {e}", dir.display()))?;
             if store.is_empty() {
                 return Err(format!(
-                    "trust store `{}` sem âncoras utilizáveis ({} ficheiro(s) vistos)",
+                    "trust store `{}` sem âncoras utilizáveis ({} arquivo(s) vistos)",
                     dir.display(),
                     relatorio.files_seen
                 ));
@@ -1178,7 +1186,7 @@ pub fn anchor(
                     .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
                 if crls.is_empty() {
                     return Err(format!(
-                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                         cd.display(),
                         rel.files_seen
                     ));
@@ -1273,7 +1281,7 @@ pub fn verify_receipts(
                 .map_err(|e| format!("trust store `{}` não carrega: {e}", d.display()))?;
             if store.is_empty() {
                 return Err(format!(
-                    "trust store `{}` não tem âncoras utilizáveis ({} ficheiro(s) vistos): sem âncoras não há cadeia contra que validar",
+                    "trust store `{}` não tem âncoras utilizáveis ({} arquivo(s) vistos): sem âncoras não há cadeia contra que validar",
                     d.display(),
                     relatorio.files_seen
                 ));
@@ -1285,7 +1293,7 @@ pub fn verify_receipts(
                     .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
                 if crls.is_empty() {
                     return Err(format!(
-                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                        "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                         cd.display(),
                         rel.files_seen
                     ));
@@ -2009,7 +2017,7 @@ pub fn trust_store_listar(dir: &std::path::Path) -> Result<String, String> {
         TrustStore::load_dir(dir).map_err(|e| format!("trust store `{}`: {e}", dir.display()))?;
 
     let mut out = format!(
-        "trust store: {}\n  {} ficheiro(s) vistos · {} âncora(s) carregada(s) · {} recusado(s)\n\n",
+        "trust store: {}\n  {} arquivo(s) vistos · {} âncora(s) carregada(s) · {} recusado(s)\n\n",
         dir.display(),
         relatorio.files_seen,
         relatorio.anchors_loaded,
@@ -2065,7 +2073,7 @@ pub fn verify_token(
         .map_err(|e| format!("trust store `{}`: {e}", trust_store_dir.display()))?;
     if store.is_empty() {
         return Err(format!(
-            "trust store `{}` sem âncoras utilizáveis ({} ficheiro(s) vistos): sem âncoras não \
+            "trust store `{}` sem âncoras utilizáveis ({} arquivo(s) vistos): sem âncoras não \
              há nada contra que validar",
             trust_store_dir.display(),
             relatorio.files_seen
@@ -2078,7 +2086,7 @@ pub fn verify_token(
             .map_err(|e| format!("CRLs `{}`: {e}", cd.display()))?;
         if crls.is_empty() {
             return Err(format!(
-                "pasta de CRLs `{}` sem CRLs utilizáveis ({} ficheiro(s) vistos)",
+                "pasta de CRLs `{}` sem CRLs utilizáveis ({} arquivo(s) vistos)",
                 cd.display(),
                 rel.files_seen
             ));
@@ -2186,7 +2194,7 @@ mod testes_operador {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lixo.pem"), b"nao sou um certificado").unwrap();
         let out = trust_store_listar(dir.path()).unwrap();
-        assert!(out.contains("1 ficheiro(s) vistos"), "{out}");
+        assert!(out.contains("1 arquivo(s) vistos"), "{out}");
         assert!(out.contains("RECUSADOS"), "{out}");
         assert!(out.contains("lixo.pem"), "{out}");
         assert!(out.contains("NENHUMA ÂNCORA UTILIZÁVEL"), "{out}");

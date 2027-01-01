@@ -398,7 +398,7 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
         // Nos dois sentidos: um registo a mais é tão grave como um a menos.
         missing_records = manifest.record_count.abs_diff(rows.len() as u64);
         problems.push(format!(
-            "o manifesto declara {} registos e a timeline tem {}",
+            "o manifesto declara {} registros e a timeline tem {}",
             manifest.record_count,
             rows.len()
         ));
@@ -476,7 +476,7 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
             None => {
                 proofs_bad += 1;
                 problems.push(format!(
-                    "há prova para {evidence_id} mas o registo não está na timeline"
+                    "há prova para {evidence_id} mas o registro não está na timeline"
                 ));
                 continue;
             }
@@ -514,12 +514,12 @@ pub fn verify_bundle_bytes_with(bytes: &[u8], opts: &VerifyOptions) -> VerifyRep
     }
     for (motivo, n) in &sem_ligacao {
         problems.push(format!(
-            "{n} registo(s) com o conteúdo por ligar à prova: {motivo}"
+            "{n} registro(s) com o conteúdo por ligar à prova: {motivo}"
         ));
     }
     if manifest.omitted_by_limit > 0 {
         problems.push(format!(
-            "o pacote declara {} registo(s) deixado(s) de fora pelo tecto da exportação",
+            "o pacote declara {} registro(s) deixado(s) de fora pelo tecto da exportação",
             manifest.omitted_by_limit
         ));
     }

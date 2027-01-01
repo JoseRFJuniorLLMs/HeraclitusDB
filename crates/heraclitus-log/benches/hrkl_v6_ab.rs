@@ -501,7 +501,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .sum();
     if packed_records != config.events as u64 {
         return Err(io::Error::other(format!(
-            "recibos cobrem {packed_records} registos; esperados {}",
+            "recibos cobrem {packed_records} registros; esperados {}",
             config.events
         ))
         .into());

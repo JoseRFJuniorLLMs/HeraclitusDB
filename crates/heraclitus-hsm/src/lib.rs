@@ -68,7 +68,7 @@ impl Acesso {
             .map_err(|e| erro(format!("{}: {e}", pin.display())))?;
         let pin = Zeroizing::new(texto.trim_end_matches(['\r', '\n']).to_string());
         if pin.is_empty() {
-            return Err(erro("o ficheiro do PIN está vazio"));
+            return Err(erro("o arquivo do PIN está vazio"));
         }
         Ok(Self {
             modulo: modulo.into(),

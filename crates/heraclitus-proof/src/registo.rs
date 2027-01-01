@@ -74,7 +74,7 @@ struct Leitor<'a>(&'a [u8]);
 impl<'a> Leitor<'a> {
     fn bytes(&mut self, n: usize) -> Result<&'a [u8], Erro> {
         if n > self.0.len() {
-            return Err(Erro::Formato("registo cortado".into()));
+            return Err(Erro::Formato("registro cortado".into()));
         }
         let (a, b) = self.0.split_at(n);
         self.0 = b;
@@ -115,7 +115,7 @@ impl<'a> Leitor<'a> {
         usize::try_from(self.varint()?)
             .ok()
             .filter(|n| n.checked_mul(tamanho).is_some_and(|t| t <= self.0.len()))
-            .ok_or_else(|| Erro::Formato("contagem maior do que o registo".into()))
+            .ok_or_else(|| Erro::Formato("contagem maior do que o registro".into()))
     }
     fn blob(&mut self) -> Result<&'a [u8], Erro> {
         let n = self.contagem(1)?;
@@ -167,7 +167,7 @@ pub fn ler(canonico: &[u8]) -> Result<Registo, Erro> {
             6 => "DemotionReceipt".into(),
             7 => l.texto()?,
             8 => "SystemMetric".into(),
-            t => return Err(Erro::Formato(format!("tipo de registo desconhecido: {t}"))),
+            t => return Err(Erro::Formato(format!("tipo de registro desconhecido: {t}"))),
         },
         conteudo: l.blob()?.to_vec(),
         vetor: if l.presenca()? {
@@ -195,7 +195,7 @@ pub fn ler(canonico: &[u8]) -> Result<Registo, Erro> {
         valido_ate: l.opcional()?,
     };
     if !l.0.is_empty() {
-        return Err(Erro::Formato("bytes a mais no fim do registo".into()));
+        return Err(Erro::Formato("bytes a mais no fim do registro".into()));
     }
     Ok(r)
 }

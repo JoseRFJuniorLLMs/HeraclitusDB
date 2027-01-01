@@ -154,6 +154,27 @@ def correr(base, trabalho):
         r.returncode == 0 and "falhou" not in r.stdout, "o passeio de exemplo", r.stdout + r.stderr
     )
 
+    # Bancos, utilizadores e prazos: o banco primeiro, que os utilizadores entram nele.
+    bancos, usuarios, prazos = (
+        blocos(seccao(s), "bash")[0].splitlines()
+        for s in ("Um banco por órgão", "Quem pode o quê", "Prazo de guarda")
+    )
+    for linha in bancos[:1] + usuarios + bancos[1:] + prazos:
+        r = shell(linha)
+        conferir(r.returncode == 0, linha, r.stdout[-300:] + r.stderr[-300:])
+
+    (trabalho / "laudo.pdf").write_bytes(os.urandom(9_000_000))
+    enviar, buscar = blocos(seccao("Arquivos grandes"), "bash")[0].splitlines()
+    r = shell(enviar)
+    conferir(r.returncode == 0, enviar, r.stderr[-300:])
+    r = shell(buscar.replace("get 42", "get " + re.search(r"\d+", r.stdout + "0").group()))
+    conferir(
+        r.returncode == 0
+        and (trabalho / "copia.pdf").read_bytes() == (trabalho / "laudo.pdf").read_bytes(),
+        buscar,
+        r.stderr[-300:],
+    )
+
     # As cópias, linha a linha: o nome de cada uma só existe depois de feita.
     for linha in blocos(seccao("Cópias de segurança"), "bash")[0].replace("\\\n", "").splitlines():
         for marca, pasta in (("<cópia>", "copias/dados"), ("<chaves>", "cofre/chaves")):
@@ -189,8 +210,8 @@ def correr(base, trabalho):
         "heraclitus signing show /var/lib/heraclitusdb",
         "heraclitus repair nova",
         "openssl rand -hex 32 | tr -d '\\n' > saude.token; heraclitus-server --credential-hash-stdin < saude.token",
-        "heraclitus-intake postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
-        "heraclitus-auditor --help; heraclitus-intake http --help; heraclitus-intake postgres --help",
+        "heraclitus-carontes postgres-sql public.contratos:id public.pagamentos:id > captura.sql; test -s captura.sql",
+        "heraclitus-auditor --help; heraclitus-carontes http --help; heraclitus-carontes postgres --help",
     ):
         r = shell(comando)
         conferir(r.returncode == 0, comando[:90], r.stderr[-300:])

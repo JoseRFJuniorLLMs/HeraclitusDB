@@ -47,7 +47,7 @@ impl Service {
         let r = req.into_inner();
         let mut registo = r
             .record
-            .ok_or_else(|| Status::invalid_argument("falta o registo do ficheiro"))?;
+            .ok_or_else(|| Status::invalid_argument("falta o registro do arquivo"))?;
         limitar("name", r.name.len(), 1024)?;
         limitar("media_type", r.media_type.len(), 256)?;
         if registo.kind.is_empty() {
@@ -99,7 +99,7 @@ impl Service {
             engine
                 .audit_query(&texto, f.is_some(), &quem.name)
                 .map_err(|e| Status::unavailable(e.to_string()))?;
-            f.ok_or_else(|| Status::not_found(format!("não há nenhum ficheiro no LSN {lsn}")))
+            f.ok_or_else(|| Status::not_found(format!("não há nenhum arquivo no LSN {lsn}")))
         })
         .await
         .map_err(internal)?
@@ -156,7 +156,7 @@ impl Service {
         let tamanho = f.ficheiro.size;
         if r.offset > tamanho {
             return Err(Status::out_of_range(format!(
-                "o ficheiro tem {tamanho} bytes"
+                "o arquivo tem {tamanho} bytes"
             )));
         }
         let ate = match r.length {

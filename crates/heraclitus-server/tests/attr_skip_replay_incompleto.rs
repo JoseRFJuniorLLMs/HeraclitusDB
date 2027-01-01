@@ -29,7 +29,7 @@ fn episodio(i: usize) -> Episode {
     let mut e = Episode::new(
         "ana",
         EventKind::Custom("Foo".into()),
-        format!("registo {i}").into_bytes(),
+        format!("registro {i}").into_bytes(),
     );
     e.attrs.insert("dossie".into(), "alfa".into());
     e

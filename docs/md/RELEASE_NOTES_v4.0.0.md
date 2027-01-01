@@ -22,7 +22,8 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - **Lote tudo ou nada**, que uma queda não deixa pela metade.
 - **Gravação com condição:** só grava se o documento não mudou desde que foi lido.
 - **Entrada por HTTP**, com fila em disco, e **a partir do PostgreSQL**, tabela por tabela
-  (`heraclitus-intake`).
+  (`heraclitus-intake`). Quem instalou a captura do PostgreSQL com uma versão de teste da 4 deve
+  rodar de novo o SQL de `heraclitus-intake postgres-sql`, que cria um índice na tabela de saída.
 
 **Consulta**
 
@@ -61,6 +62,7 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
 - A busca por texto ficava várias vezes mais lenta com gravações ao mesmo tempo.
 - Um corte de energia logo depois de criar uma base podia levar os primeiros registros, já confirmados, e um corte ao criar ou fechar um segmento podia impedir o servidor de voltar.
 - Em cluster, um nó que caísse em certos momentos não voltava sozinho, um nó atrasado podia ficar repetindo a cópia sem terminar, e perder o líder no meio de uma gravação dizia que ela não tinha entrado quando podia ter entrado.
+- Em cluster, a cópia que um nó atrasado recebe agora leva um resumo no fim e é conferida antes de ser usada.
 - O servidor não parava enquanto alguém estivesse lendo os registros ao vivo.
 - O número de arquivos abertos crescia com o tamanho da base.
 - A busca por distância entre vetores (`ORDER BY DIST_HYP(...)`) recusava bases com mais de 250 mil registros, e ficou mais rápida.
@@ -69,6 +71,8 @@ Data: 2026-12-31. Recomendamos a atualização a todos. Quem vem da versão 3 de
   JSON. As exceções que restam estão explicadas na [política de segurança](../../SECURITY.md).
 - O arquivo de citação e o pacote Python embutido indicavam licenças antigas. Todo o projeto é
   GPL-2.0-only.
+- A licença ganhou uma [exceção](../../GPL-EXCEPTION.md) que permite ligar e distribuir o programa
+  junto com bibliotecas sob a Apache 2.0. O resto da GPL 2.0 não muda.
 - Mais de vinte falhas menores de conferência, de limites e de mensagens de erro.
 
 ## O que muda ao atualizar
@@ -83,6 +87,13 @@ O [guia de migração](MIGRACAO_v4.md) tem a lista completa. O essencial:
 - o cliente Python passa à 2.0.0. Os clientes gRPC da 3 continuam funcionando.
 
 É possível voltar para a 3.0.6 ou a 3.1.0 sem converter a base.
+
+## Limitação conhecida
+
+- Só com réplicas: cada envio entre servidores tem 250 ms para chegar. Um registro muito grande em uma
+  rede lenta (por exemplo, 4 MB em 100 Mbps) não passa nesse tempo, e o cluster deixa de aceitar
+  gravações. Nada confirmado se perde. Use rede rápida entre os servidores ou divida os arquivos
+  grandes; a correção fica para a versão 5.
 
 ## O que não foi testado
 

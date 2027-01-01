@@ -36,7 +36,7 @@ Depois aponte `data_dir` para a pasta nova e arranque.
 | armazenamento | `heraclitus storage doctor $DATA` | catálogo e ficheiros não batem |
 | não falta nada | `heraclitus-auditor check`, com o estado de antes | histórico encolhido ou trocado |
 | recibos de carimbo | `heraclitus verify-receipts $DATA` | cadeia jurídica partida |
-| lê-se | uma consulta de um registo conhecido | faltam as chaves |
+| lê-se | uma consulta de um registro conhecido | faltam as chaves |
 | grava-se | uma gravação de ensaio | arrancou, mas não serve |
 
 Um `[key missing]` no conteúdo é uma chave que não foi reposta. Um `[shredded]` é
@@ -55,11 +55,11 @@ nó reposto com votos antigos podia votar duas vezes. Para trocar um nó, ver
 [node-replacement.md](node-replacement.md); se o cluster todo se perdeu, ver
 [disaster-recovery.md](disaster-recovery.md).
 
-## Registar
+## Registrar
 
 Escreva os dois números **medidos**:
 
-- **RPO**: entre o último registo reposto e o último que existia;
+- **RPO**: entre o último registro reposto e o último que existia;
 - **RTO**: desde o início até a tabela acima passar.
 
 Para ensaiar numa máquina vazia, com a evidência selada:

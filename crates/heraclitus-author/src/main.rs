@@ -11,7 +11,7 @@ use heraclitus_proto::v1::{AppendBatchRequest, AppendRequest};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// A chave de quem envia registos ao HeraclitusDB.
+/// A chave de quem envia registros ao HeraclitusDB.
 ///
 /// O autor cria a chave (`new-key`), pede que a inscrevam (`enroll`) e assina o que
 /// envia (`send`, ou `sign` para enviar por outro meio). Quem inscreve confere quem fez
@@ -45,7 +45,7 @@ enum Cmd {
     },
     /// Quem inscreve aprova um pedido, depois de confirmar com a pessoa.
     Approve {
-        /// O ficheiro com o pedido.
+        /// O arquivo com o pedido.
         request: PathBuf,
         /// A chave de quem inscreve.
         #[arg(long)]
@@ -107,7 +107,7 @@ struct Assinar {
     file: PathBuf,
     #[arg(long)]
     key: PathBuf,
-    /// A chave pública da base, @ficheiro com ela, ou só o nome. Não a peça ao
+    /// A chave pública da base, @arquivo com ela, ou só o nome. Não a peça ao
     /// próprio servidor: uma assinatura feita para outra base serve lá.
     #[arg(long)]
     database_key: String,

@@ -321,7 +321,7 @@ impl ColdTier {
             return Err(HeraclitusError::Corruption {
                 context: "tier compact_cold".into(),
                 detail: format!(
-                    "objeto frio {} não bate com o recibo de origem                      (registos {count}/{}, raiz {}/{}) — recusa recompactar corrupção",
+                    "objeto frio {} não bate com o recibo de origem                      (registros {count}/{}, raiz {}/{}) — recusa recompactar corrupção",
                     receipt.object_path,
                     receipt.record_count,
                     hex(&root),
@@ -494,7 +494,7 @@ impl ColdTier {
             return Err(HeraclitusError::Corruption {
                 context: receipt.object_path.clone(),
                 detail: format!(
-                    "objeto cold não confere com o recibo (registos {count}≠{}; root {}≠{})",
+                    "objeto cold não confere com o recibo (registros {count}≠{}; root {}≠{})",
                     receipt.record_count,
                     hex(&root),
                     receipt.blake3_root
@@ -646,8 +646,12 @@ fn segment_to_parquet(bytes: &[u8]) -> Result<Vec<u8>, HeraclitusError> {
     .map_err(|e| serr(e.to_string()))?;
 
     let mut buf = Vec::new();
+    // ZSTD como no exportador lakehouse: o default é UNCOMPRESSED.
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+        .build();
     let mut writer =
-        ArrowWriter::try_new(&mut buf, schema, None).map_err(|e| serr(e.to_string()))?;
+        ArrowWriter::try_new(&mut buf, schema, Some(props)).map_err(|e| serr(e.to_string()))?;
     writer.write(&batch).map_err(|e| serr(e.to_string()))?;
     writer.close().map_err(|e| serr(e.to_string()))?;
     Ok(buf)

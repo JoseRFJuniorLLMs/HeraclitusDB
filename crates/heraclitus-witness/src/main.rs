@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 /// Testemunhas do histórico de uma base HeraclitusDB.
 ///
-/// Do lado de quem testemunha: `init`, `trust` e `serve`. Vê quantos registos há e
+/// Do lado de quem testemunha: `init`, `trust` e `serve`. Vê quantos registros há e
 /// um resumo deles, nunca o que dizem.
 ///
 /// Do lado da base: `collect`, que leva o estado às testemunhas e entrega as
@@ -46,7 +46,7 @@ enum Cmd {
     Trust {
         #[command(flatten)]
         pasta: Pasta,
-        /// A chave pública da base, ou @ficheiro com ela. Peça-a ao dono da base por
+        /// A chave pública da base, ou @arquivo com ela. Peça-a ao dono da base por
         /// um canal em que confie.
         #[arg(long)]
         key: String,
@@ -82,10 +82,10 @@ struct Pasta {
 struct Recolher {
     #[command(flatten)]
     servidor: Servidor,
-    /// A chave pública da base, ou @ficheiro com ela.
+    /// A chave pública da base, ou @arquivo com ela.
     #[arg(long)]
     key: String,
-    /// Ficheiro com as testemunhas: um endereço e uma chave por linha.
+    /// Arquivo com as testemunhas: um endereço e uma chave por linha.
     #[arg(long)]
     witnesses: PathBuf,
     /// Autoridade que assinou os certificados das testemunhas, se não for uma das do
@@ -110,7 +110,7 @@ struct Recolher {
     /// Endereço que recebe os avisos, por POST em JSON.
     #[arg(long, env = "HERACLITUS_WITNESS_WEBHOOK", hide_env_values = true)]
     webhook: Option<String>,
-    /// Ficheiro com o token Bearer do webhook.
+    /// Arquivo com o token Bearer do webhook.
     #[arg(long)]
     webhook_token_file: Option<PathBuf>,
 }
@@ -167,7 +167,7 @@ async fn correr(cli: Cli) -> Result<u8, String> {
             for b in t.bases().map_err(|e| e.to_string())? {
                 match b.ultimo {
                     Some((n, hora)) => println!(
-                        "{}: {n} registos, vistos em {}",
+                        "{}: {n} registros, vistos em {}",
                         b.origem,
                         data_ms(hora * 1000)
                     ),
@@ -206,7 +206,7 @@ fn dizer(r: &Recolha) {
         }
     }
     match &r.motivo {
-        None => println!("PRONTO: {} registos, com testemunhas", r.tamanho),
+        None => println!("PRONTO: {} registros, com testemunhas", r.tamanho),
         Some(m) => println!("SEM TESTEMUNHAS: {m}"),
     }
 }

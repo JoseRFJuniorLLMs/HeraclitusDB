@@ -1,5 +1,8 @@
 //! M6 end-to-end: real server on an ephemeral port, real client.
 
+#[path = "comum/portas.rs"]
+mod portas;
+
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::HeraclitusConfig;
 use heraclitus_server::modulos::Presenca;
@@ -7,15 +10,7 @@ use heraclitus_server::modulos::Presenca;
 #[tokio::test]
 async fn grpc_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    // Pick free ports by binding momentarily.
-    let grpc_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let rest_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let [grpc, rest] = portas::livres();
     let com_busca = heraclitus_core::Module::Search.compilado();
     let config = HeraclitusConfig {
         modules: com_busca
@@ -23,8 +18,8 @@ async fn grpc_roundtrip() {
             .into_iter()
             .collect(),
         data_dir: dir.path().to_path_buf(),
-        grpc_addr: format!("127.0.0.1:{grpc_port}"),
-        rest_addr: format!("127.0.0.1:{rest_port}"),
+        grpc_addr: grpc.clone(),
+        rest_addr: rest,
         ..HeraclitusConfig::default()
     };
 
@@ -35,7 +30,7 @@ async fn grpc_roundtrip() {
 
     // Connect with retry while the server boots — bounded, and failing with the
     // reason if the server already gave up.
-    let addr = format!("http://127.0.0.1:{grpc_port}");
+    let addr = format!("http://{grpc}");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut client = loop {
         match Client::connect(addr.clone()).await {

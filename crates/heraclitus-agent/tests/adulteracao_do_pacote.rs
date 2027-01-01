@@ -258,7 +258,7 @@ fn com_cifra_o_pacote_nao_entrega_a_chave_nem_o_texto_do_registo() {
         let v: serde_json::Value = json(&f, &p);
         let hex = v["record_payload"].as_str().unwrap();
         let texto: String = "evidence_id".bytes().map(|b| format!("{b:02x}")).collect();
-        assert!(!hex.contains(&texto), "o registo devia ir cifrado");
+        assert!(!hex.contains(&texto), "o registro devia ir cifrado");
         editar_prova(&mut f, &p, |p| {
             p.as_object_mut().unwrap().remove("commitment_salt");
         });

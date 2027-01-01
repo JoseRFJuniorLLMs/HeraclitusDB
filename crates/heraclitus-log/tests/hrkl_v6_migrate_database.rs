@@ -47,6 +47,14 @@ fn base_legada(dir: &std::path::Path) -> Vec<(Lsn, Episode)> {
     let esperado = log.scan(0, head).unwrap();
     assert_eq!(esperado.len() as u64, N);
     drop(log);
+    // Um fio do log ainda pode estar a acabar um ficheiro auxiliar, e segura a
+    // trava até lá. Só depois a base está parada.
+    let trava = std::fs::File::options()
+        .write(true)
+        .open(dir.join(".heraclitus.lock"))
+        .unwrap();
+    trava.lock().unwrap();
+    trava.unlock().unwrap();
     esperado
 }
 
@@ -105,7 +113,7 @@ fn uma_base_legada_migra_e_abre_como_v6_com_a_mesma_historia() {
     let novo = V6Log::open(&v6, 1 << 20, FsyncPolicy::Always).unwrap();
     assert_eq!(novo.head(), esperado.last().unwrap().0 + 1);
     let lido = novo.scan(0, novo.head()).unwrap();
-    assert_eq!(lido.len(), esperado.len(), "contagem de registos mudou");
+    assert_eq!(lido.len(), esperado.len(), "contagem de registros mudou");
     for ((lsn_a, a), (lsn_b, b)) in esperado.iter().zip(&lido) {
         assert_eq!(lsn_a, lsn_b);
         assert_eq!(a.id, b.id, "EventId mudou no LSN {lsn_a}");

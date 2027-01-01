@@ -1,11 +1,11 @@
 [package]
-name = "heraclitus-intake"
+name = "heraclitus-carontes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Entrada de eventos no HeraclitusDB por HTTP e a partir do PostgreSQL, com fila, retomada e sem duplicar"
+description = "Carontes: entrada de eventos no HeraclitusDB por HTTP e a partir do PostgreSQL, com fila, retomada e sem duplicar"
 
 [dependencies]
 heraclitus-client = { workspace = true }
@@ -29,3 +29,12 @@ heraclitus-core = { workspace = true }
 heraclitus-log = { workspace = true }
 heraclitus-proof = { workspace = true }
 tempfile = { workspace = true }
+
+[[bin]]
+name = "heraclitus-carontes"
+path = "src/main.rs"
+
+# Compatibilidade: instalacoes existentes chamam o nome antigo.
+[[bin]]
+name = "heraclitus-intake"
+path = "src/main.rs"
