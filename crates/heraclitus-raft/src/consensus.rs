@@ -1393,6 +1393,20 @@ pub enum SubmitOutcome {
     NotLeader(Option<NodeId>),
 }
 
+/// Recusa a entrada que o log do consenso não guarda. É um limite do pedido e não
+/// uma avaria: repetir igual dá o mesmo.
+pub fn cabe_no_consenso(entrada: &[u8]) -> Result<(), heraclitus_core::HeraclitusError> {
+    let teto = crate::durable::MAX_ENTRADA_BYTES;
+    if entrada.len() <= teto {
+        return Ok(());
+    }
+    Err(heraclitus_core::HeraclitusError::Query(format!(
+        "a escrita ocupa {} bytes e o grupo de servidores aceita até {teto} de cada vez: \
+         divida o lote, ou mande o conteúdo em partes",
+        entrada.len()
+    )))
+}
+
 /// Submete um episódio (já serializado) ao líder do raft. Traduz o
 /// `ForwardToLeader` do openraft num `NotLeader` limpo; outros erros → `Err`.
 pub async fn submit_episode(
@@ -1400,6 +1414,7 @@ pub async fn submit_episode(
     bytes: Vec<u8>,
 ) -> Result<SubmitOutcome, String> {
     use openraft::error::ClientWriteError;
+    cabe_no_consenso(&bytes).map_err(|e| e.to_string())?;
     // O openraft responde `ForwardToLeader` em dois casos opostos: recusou a
     // escrita à entrada, ou aceitou-a e perdeu a liderança antes de a comitar. No
     // segundo a entrada pode estar noutro nó e vir a ser comitada, e quem

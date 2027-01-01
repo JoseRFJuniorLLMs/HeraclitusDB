@@ -135,6 +135,7 @@ impl ReplRouter for ReplicationHandle {
 impl ReplicationHandle {
     /// `None` se a entrada foi comitada mas a condição dela não se verificava.
     fn submeter(&self, entrada: Vec<u8>) -> Result<Option<Lsn>, HeraclitusError> {
+        consensus::cabe_no_consenso(&entrada)?;
         let (tx, rx) = std::sync::mpsc::channel();
         // `try_send` e não `send`: o canal passou a ser limitado, e quando
         // enche a resposta certa é recusar depressa em vez de acumular. Um
@@ -747,6 +748,32 @@ mod tests {
         })
         .await;
 
+        for s in todos {
+            s.registo.abort();
+            s.bancos.fechar_todos().await;
+            s.tasks.abort();
+        }
+    }
+
+    /// Um registo que não cabe no log do consenso recusa-se, e o grupo continua a andar.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn um_registo_grande_demais_nao_para_o_grupo() {
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let todos = servidores(RaftTransport::Tcp, &dirs).await;
+        let motores: Vec<_> = todos.iter().map(|s| s.bancos.principal().clone()).collect();
+        write_via_cluster(&motores, obs("a", "antes")).await;
+        // Cabe num pedido, e por isso chega aqui: o que o consenso lhe junta é que não.
+        let grande = vec![b'x'; crate::grpc::MAX_REQUEST_BYTES - 100];
+        for e in &motores {
+            let (e, ep) = (
+                e.clone(),
+                Episode::new("a", EventKind::Observation, grande.clone()),
+            );
+            let r = tokio::task::spawn_blocking(move || e.append(ep)).await;
+            let erro = r.unwrap().unwrap_err();
+            assert!(matches!(erro, HeraclitusError::Query(_)), "{erro}");
+        }
+        write_via_cluster(&motores, obs("a", "depois")).await;
         for s in todos {
             s.registo.abort();
             s.bancos.fechar_todos().await;

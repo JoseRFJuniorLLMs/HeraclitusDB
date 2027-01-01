@@ -40,6 +40,10 @@ const WAL_MAGIC: &[u8; 4] = b"HRW2";
 const WAL_NAME: &str = "entries.v2.wal";
 const FRAME_HEADER: usize = 12;
 const MAX_WAL_RECORD_BYTES: usize = 64 << 20;
+/// O maior pedido de escrita que cabe num registo, com a folga do que o consenso
+/// lhe junta (termo, nó, índice). Um maior recusa-se antes de entrar: depois, o
+/// openraft toma a recusa por disco estragado e para o nó.
+pub const MAX_ENTRADA_BYTES: usize = MAX_WAL_RECORD_BYTES - 1024;
 
 /// Um registo do WAL do raft-log.
 #[derive(serde::Serialize, serde::Deserialize)]
