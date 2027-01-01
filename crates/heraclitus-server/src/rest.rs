@@ -1335,10 +1335,11 @@ async fn flight_events(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let as_of = q.get("as_of").and_then(|v| v.parse::<u64>().ok());
-    let log = engine.log.clone();
     // Materialização em spawn_blocking: nunca no executor async.
     let body = tokio::task::spawn_blocking(move || {
-        heraclitus_analytics::flight::events_as_single_ipc(&log, as_of)
+        heraclitus_analytics::flight::events_as_single_ipc(&engine.log, as_of, &|lsn, e| {
+            engine.a_vista(lsn, e)
+        })
     })
     .await;
     match body {
@@ -1451,17 +1452,18 @@ fn sql_timeout_secs() -> u64 {
 /// 400; falha interna (scan/join) = 500; orçamento excedido = 413.
 #[cfg(feature = "analytics")]
 async fn run_sql(
-    engine: &Engine,
+    engine: &Arc<Engine>,
     query: String,
     as_of: Option<u64>,
 ) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
-    let log = engine.log.clone();
+    let engine = engine.clone();
     let analytics = tokio::task::spawn_blocking(move || {
-        heraclitus_analytics::LogAnalytics::from_log_capped(
-            &log,
+        heraclitus_analytics::LogAnalytics::from_log_visible(
+            &engine.log,
             as_of,
             SQL_MAX_ROWS,
             SQL_MAX_BYTES,
+            &|lsn, e| engine.a_vista(lsn, e),
         )
     })
     .await
@@ -2117,13 +2119,13 @@ mod sql_tests {
     use super::*;
     use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
 
-    fn engine_in(dir: &std::path::Path) -> Engine {
+    fn engine_in(dir: &std::path::Path) -> Arc<Engine> {
         let cfg = HeraclitusConfig {
             data_dir: dir.to_path_buf(),
             fsync: FsyncPolicy::Always,
             ..crate::modulos::configuracao_com_tudo()
         };
-        Engine::open(&cfg).unwrap()
+        Arc::new(Engine::open(&cfg).unwrap())
     }
 
     /// Gate: a via ligada (`run_sql`) devolve o mesmo que chamar o `LogAnalytics`

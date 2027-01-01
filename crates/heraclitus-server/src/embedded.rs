@@ -87,7 +87,13 @@ impl Embedded {
         &self,
         as_of: Option<Lsn>,
     ) -> Result<heraclitus_analytics::LogAnalytics, heraclitus_analytics::AnalyticsError> {
-        heraclitus_analytics::LogAnalytics::from_log(&self.engine.log, as_of)
+        heraclitus_analytics::LogAnalytics::from_log_visible(
+            &self.engine.log,
+            as_of,
+            heraclitus_analytics::DEFAULT_MAX_ROWS,
+            heraclitus_analytics::DEFAULT_MAX_BYTES,
+            &|lsn, e| self.engine.a_vista(lsn, e),
+        )
     }
 }
 

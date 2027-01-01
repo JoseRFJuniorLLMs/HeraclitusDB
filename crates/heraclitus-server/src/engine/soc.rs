@@ -94,7 +94,7 @@ impl Engine {
                 break;
             }
             let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
+            for (lsn, episode) in linhas.into_iter().filter(|(l, e)| self.a_vista(*l, e)) {
                 if encontrados.len() >= limite {
                     break;
                 }
@@ -126,7 +126,7 @@ impl Engine {
                 break;
             }
             let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
+            for (lsn, episode) in linhas.into_iter().filter(|(l, e)| self.a_vista(*l, e)) {
                 if let Some(v) = SecurityEventView::projectar(lsn, &episode) {
                     contagens.contar(&v);
                 }
@@ -452,7 +452,7 @@ impl Engine {
                 break;
             }
             let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (lsn, episode) in linhas {
+            for (lsn, episode) in linhas.into_iter().filter(|(l, e)| self.a_vista(*l, e)) {
                 if let Some(env) = heraclitus_case::do_episodio(&episode) {
                     if env.case_id == case_id {
                         onde.entry(env.command_id.clone()).or_insert(lsn);
@@ -479,7 +479,7 @@ impl Engine {
                 break;
             }
             let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (_, episode) in linhas {
+            for (_, episode) in linhas.into_iter().filter(|(l, e)| self.a_vista(*l, e)) {
                 if let Some(id) = episode.attrs.get("case.id") {
                     ids.insert(id.clone());
                 }
@@ -809,7 +809,7 @@ impl Engine {
                 break;
             }
             let ultimo = linhas.last().map(|(lsn, _)| *lsn).unwrap_or(cursor);
-            for (_, episode) in linhas {
+            for (_, episode) in linhas.into_iter().filter(|(l, e)| self.a_vista(*l, e)) {
                 if let Some(env) = heraclitus_content::do_episodio(&episode) {
                     envelopes.push(env);
                 }

@@ -61,6 +61,23 @@ async fn flight_client_does_doget_over_real_grpc() {
     assert!(client.do_get(Ticket::new("hack")).await.is_err());
 }
 
+/// O que o servidor diz que não se vê, como o que a retenção mandou sair, não se exporta.
+#[tokio::test]
+async fn flight_nao_exporta_o_que_nao_se_ve() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = Arc::new(Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap());
+    for i in 0..100u8 {
+        log.append(Episode::new("alice", EventKind::Observation, vec![i]))
+            .unwrap();
+    }
+    let guard = aberto().with_visivel(Arc::new(|lsn, _| lsn % 4 != 0));
+    let (addr, _handle) = serve_flight(log, "127.0.0.1:0", guard).await.unwrap();
+    let mut client = cliente(addr, None).await;
+    let stream = client.do_get(Ticket::new("events")).await.unwrap();
+    let batches: Vec<_> = stream.try_collect().await.unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 75);
+}
+
 #[tokio::test]
 async fn unauthenticated_flight_cannot_bind_public_interface() {
     let dir = tempfile::tempdir().unwrap();

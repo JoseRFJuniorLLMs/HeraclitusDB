@@ -2097,10 +2097,10 @@ impl Engine {
             .ok_or_else(|| {
                 HeraclitusError::Query(format!("sem recibo de demote para o segmento {segment_id}"))
             })?;
-        match receipt {
+        let mut lidos = match receipt {
             heraclitus_tier::AnyDemotionReceipt::V1(v1) => {
                 let cold = self.open_cold_tier()?;
-                cold.fetch_cold(&v1).await
+                cold.fetch_cold(&v1).await?
             }
             heraclitus_tier::AnyDemotionReceipt::V2(v2) => {
                 let cold = self.open_cold_tier_v6()?;
@@ -2109,9 +2109,12 @@ impl Engine {
                     .fetch_add(stats.requests, std::sync::atomic::Ordering::Relaxed);
                 self.cold_bytes_downloaded
                     .fetch_add(stats.bytes_fetched, std::sync::atomic::Ordering::Relaxed);
-                Ok(events)
+                events
             }
-        }
+        };
+        // O objecto frio é imutável e fica com o que a retenção levou do log.
+        lidos.retain(|(lsn, e)| self.a_vista(*lsn, e));
+        Ok(lidos)
     }
 
     /// §3.9 — um tick de consolidação (distill): agrupa os episódios de
@@ -2527,7 +2530,8 @@ impl Engine {
             for (lsn, ep) in &lote {
                 let agent_evidence =
                     matches!(&ep.kind, EventKind::Custom(k) if k == "AgentEvidence");
-                let fora = agent_evidence || vm_bridge::is_hvm(ep) || parte(ep);
+                let fora =
+                    agent_evidence || vm_bridge::is_hvm(ep) || parte(ep) || self.descartado(*lsn);
                 if ep.agent_id == agent_id && !fora {
                     lsns.push(*lsn);
                 }
@@ -3990,19 +3994,23 @@ impl Engine {
     ) -> Result<serde_json::Value, HeraclitusError> {
         let rows: Vec<serde_json::Value> = self
             .busca()?
-            .recall_hidratado(&self.log, &self.graph, text, k.min(MAX_TOP_K))?
+            .recall_hidratado(
+                &self.log,
+                &self.graph,
+                &|l| self.descartado(l),
+                text,
+                k.min(MAX_TOP_K),
+            )?
             .into_iter()
-            .filter(|(_, _, episodio, _)| episodio.as_ref().is_none_or(ve))
-            .map(|(id, lsn, episodio, score)| match episodio {
-                Some(ep) => serde_json::json!({
+            // Sem o episódio não se sabe se quem pergunta o pode ver.
+            .filter_map(|(_, lsn, episodio, score)| {
+                let ep = episodio.filter(|ep| ve(ep))?;
+                Some(serde_json::json!({
                     "lsn": lsn,
                     "id": ep.id.to_string(),
                     "content": crate::rest::bytes_str(&ep.content),
                     "score": score,
-                }),
-                None => serde_json::json!({
-                    "id": id.to_string(), "lsn": lsn, "score": score
-                }),
+                }))
             })
             .collect();
         Ok(serde_json::Value::Array(rows))
@@ -4236,7 +4244,7 @@ impl QueryBackend for Engine {
 
     fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
         // O(1) via o índice de offset por-LSN do log (seek directo).
-        self.log.read(lsn)
+        Ok(self.log.read(lsn)?.filter(|(l, e)| self.a_vista(*l, e)))
     }
 
     /// `agent_id = x` pelo índice de atributos (v8): `_agent` cobre todos os
@@ -4386,9 +4394,13 @@ impl QueryBackend for Engine {
             // já trouxe, em vez de reler o mesmo LSN do log — mesmo ranking,
             // mesmos scores, mesma resolução de `lsn == 0` pelo índice de
             // grafo e mesmo filtro de id.
-            let candidatos = self
-                .busca()?
-                .recall_hidratado(&self.log, &self.graph, text, fetch)?;
+            let candidatos = self.busca()?.recall_hidratado(
+                &self.log,
+                &self.graph,
+                &|l| self.descartado(l),
+                text,
+                fetch,
+            )?;
             let devolvidos = candidatos.len();
             let mut out = Vec::new();
             for (_id, lsn, episodio, score) in candidatos {
@@ -4397,16 +4409,10 @@ impl QueryBackend for Engine {
                         continue;
                     }
                 }
-                match episodio {
-                    Some(ep) => out.push((lsn, ep, score)),
-                    // Ramo de fallback preservado tal e qual, incluindo a
-                    // leitura SEM filtro de id: aqui o `lsn` é o `cand.lsn`
-                    // cru, que pode ser 0 e devolver outro episódio.
-                    None => {
-                        if let Some((l, e)) = self.log.read(lsn)? {
-                            out.push((l, e, score));
-                        }
-                    }
+                // Um candidato que já não se acha no log (a retenção levou-o) não
+                // tem linha: lia-se o LSN 0 e saía outro registo no lugar dele.
+                if let Some(ep) = episodio {
+                    out.push((lsn, ep, score));
                 }
             }
             let esgotado = devolvidos < fetch || fetch >= MAX_TOP_K.saturating_mul(4);
@@ -4424,7 +4430,8 @@ impl QueryBackend for Engine {
         k: usize,
         as_of: Option<Lsn>,
     ) -> Result<Vec<(Lsn, Episode, f32)>, HeraclitusError> {
-        self.busca()?.nearest(&self.log, vector, k, as_of)
+        self.busca()?
+            .nearest(&self.log, &|l| self.descartado(l), vector, k, as_of)
     }
 
     fn read_event(
@@ -4441,7 +4448,7 @@ impl QueryBackend for Engine {
         };
         let lsn = self.graph.read().unwrap().lsn_of(&id);
         Ok(match lsn {
-            Some(lsn) => match self.log.read(lsn)? {
+            Some(lsn) => match QueryBackend::read_lsn(self, lsn)? {
                 Some((lsn, e)) => EventLookup::Found(lsn, Box::new(e)),
                 None => EventLookup::Absent,
             },

@@ -23,7 +23,7 @@ use datafusion::arrow::array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
-use heraclitus_core::{EventKind, HeraclitusError, Lsn};
+use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_log::EpisodeLog;
 use std::sync::Arc;
 
@@ -156,6 +156,17 @@ impl LogAnalytics {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<Self, AnalyticsError> {
+        Self::from_log_visible(log, as_of, max_rows, max_bytes, &|_, _| true)
+    }
+
+    /// Como [`Self::from_log_capped`], só com as linhas que `ve` aceita.
+    pub fn from_log_visible<L: EpisodeLog + ?Sized>(
+        log: &L,
+        as_of: Option<Lsn>,
+        max_rows: usize,
+        max_bytes: usize,
+        ve: &dyn Fn(Lsn, &Episode) -> bool,
+    ) -> Result<Self, AnalyticsError> {
         static ADMISSION: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
             std::sync::OnceLock::new();
         let admission = ADMISSION
@@ -186,7 +197,7 @@ impl LogAnalytics {
             let Some(&(last, _)) = batch.last() else {
                 break;
             };
-            for (lsn, e) in &batch {
+            for (lsn, e) in batch.iter().filter(|(l, e)| ve(*l, e)) {
                 let content = String::from_utf8_lossy(&e.content).into_owned();
                 let attrs = serde_json::to_string(&e.attrs).unwrap_or_else(|_| "{}".into());
                 // As MESMAS codificações do Parquet do cold tier

@@ -19,7 +19,7 @@ use datafusion::arrow::array::{RecordBatch, StringArray};
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::writer::StreamWriter;
 use heraclitus_core::flight::{BatchBytes, FlightService, Ticket};
-use heraclitus_core::{Episode, EventKind};
+use heraclitus_core::{Episode, EventKind, Lsn};
 use heraclitus_log::EpisodeLog;
 use std::sync::Arc;
 
@@ -51,6 +51,7 @@ pub fn ipc_to_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>, AnalyticsError> 
 pub fn events_as_single_ipc<L: EpisodeLog + ?Sized>(
     log: &L,
     as_of: Option<u64>,
+    ve: &dyn Fn(Lsn, &Episode) -> bool,
 ) -> Result<Vec<u8>, AnalyticsError> {
     let to = as_of.unwrap_or(u64::MAX).min(log.head());
     let mut buf = BoundedIpc(Vec::new());
@@ -58,7 +59,7 @@ pub fn events_as_single_ipc<L: EpisodeLog + ?Sized>(
         let schema = crate::vectorized::batch_schema();
         let mut writer = StreamWriter::try_new(&mut buf, schema.as_ref())
             .map_err(|e| AnalyticsError::Arrow(e.to_string()))?;
-        visit_batches(log, to, |batch| {
+        visit_batches(log, to, ve, |batch| {
             writer
                 .write(&batch)
                 .map_err(|e| AnalyticsError::Arrow(e.to_string()))
@@ -92,6 +93,7 @@ impl std::io::Write for BoundedIpc {
 fn visit_batches<L: EpisodeLog + ?Sized>(
     log: &L,
     to: u64,
+    ve: &dyn Fn(Lsn, &Episode) -> bool,
     mut visit: impl FnMut(RecordBatch) -> Result<(), AnalyticsError>,
 ) -> Result<(), AnalyticsError> {
     let mut cur = 0u64;
@@ -102,7 +104,7 @@ fn visit_batches<L: EpisodeLog + ?Sized>(
         let Some(&(last, _)) = window.last() else {
             break;
         };
-        for row in window {
+        for row in window.into_iter().filter(|(lsn, e)| ve(*lsn, e)) {
             let charge = row.1.resident_bytes();
             if !pending.is_empty()
                 && (pending.len() >= BATCH_ROWS || resident.saturating_add(charge) > 16 << 20)
@@ -156,7 +158,7 @@ impl FlightService for IpcFlightService {
         let to = as_of.unwrap_or(u64::MAX).min(self.log.head());
         let mut streams = Vec::new();
         let mut total = 0usize;
-        visit_batches(self.log.as_ref(), to, |batch| {
+        visit_batches(self.log.as_ref(), to, &|_, _| true, |batch| {
             let bytes = batch_to_ipc(&batch)?;
             total = total.saturating_add(bytes.len());
             if total > MAX_IPC_BYTES {
@@ -267,7 +269,7 @@ mod tests {
     #[test]
     fn single_ipc_stream_carries_all_batches() {
         let (_d, log) = seeded_log(2500);
-        let body = events_as_single_ipc(&log, None).unwrap();
+        let body = events_as_single_ipc(&log, None, &|_, _| true).unwrap();
         let rows: usize = ipc_to_batches(&body)
             .unwrap()
             .iter()

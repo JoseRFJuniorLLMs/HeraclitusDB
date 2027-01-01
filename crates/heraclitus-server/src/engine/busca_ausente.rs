@@ -35,6 +35,7 @@ impl Busca {
         &self,
         _: &AnyLog,
         _: &RwLock<GraphIndex>,
+        _: &dyn Fn(Lsn) -> bool,
         _: &str,
         _: usize,
     ) -> Result<Vec<(heraclitus_core::EventId, Lsn, Option<Episode>, f32)>, HeraclitusError> {
@@ -43,6 +44,7 @@ impl Busca {
     pub fn nearest(
         &self,
         _: &AnyLog,
+        _: &dyn Fn(Lsn) -> bool,
         _: &[f32],
         _: usize,
         _: Option<Lsn>,

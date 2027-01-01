@@ -49,8 +49,8 @@ pub(super) struct Retencao {
     fora: RwLock<Intervalos>,
     /// Há ordens cujo conteúdo ainda não saiu todo do disco.
     por_apagar: AtomicBool,
-    /// Uma passagem de cada vez.
-    vez: Mutex<()>,
+    /// Uma passagem de cada vez. Diz quantos registos os índices em disco já largaram.
+    vez: Mutex<u64>,
 }
 
 impl Regra {
@@ -173,6 +173,12 @@ impl Engine {
     /// `true` se a retenção mandou sair o registo `lsn`.
     pub fn descartado(&self, lsn: Lsn) -> bool {
         self.retencao.fora().contem(lsn)
+    }
+
+    /// O que uma consulta pode mostrar: nem o que a retenção mandou sair, que ainda
+    /// pode estar no disco, nem a casca que fica no lugar dele.
+    pub(crate) fn a_vista(&self, lsn: Lsn, e: &Episode) -> bool {
+        !self.descartado(lsn) && !descartado(e)
     }
 
     /// Quantos registos a retenção já mandou sair.
@@ -399,7 +405,7 @@ impl Engine {
         if !self.retencao.por_apagar.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let _vez = self.retencao.vez.lock().unwrap_or_else(|e| e.into_inner());
+        let mut largados = self.retencao.vez.lock().unwrap_or_else(|e| e.into_inner());
         let log = self.log.so_v6()?;
         self.retencao.por_apagar.store(false, Ordering::Release);
         let r = (|| {
@@ -409,29 +415,19 @@ impl Engine {
                 self.log.flush()?;
                 fora
             };
+            // Os índices vão primeiro: num cluster, o log pode ter de esperar por um nó
+            // parado, e cada nova tentativa não os volta a gravar.
+            if *largados != fora.quantos() {
+                self.tirar_dos_indices()?;
+                *largados = fora.quantos();
+            }
             if let Some(router) = self.replication.get() {
                 if !router.pronto_a_descartar(log.head())? {
                     self.retencao.por_apagar.store(true, Ordering::Release);
                     return Ok(None);
                 }
             }
-            let feito = log.descartar(&fora)?;
-            // Os índices em disco também têm o conteúdo.
-            {
-                let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
-                let obras = self.views.lock().unwrap().obras_da_retencao();
-                match obras {
-                    Some(obras) if obras.is_empty() => {}
-                    Some(obras) => self.refazer_ao_lado(obras, None)?,
-                    None => self.views.lock().unwrap().refazer_as_marcadas(&self.log)?,
-                }
-            }
-            self.checkpoint_views()?;
-            self.checkpoint_attr()?;
-            // Só agora: uma selagem começada antes da ordem já acabou.
-            let sujos = self.attr.read().unwrap().por_limpar();
-            sujos.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
-            Ok(Some(feito))
+            Ok(Some(log.descartar(&fora)?))
         })();
         // Suspensões levantadas, ficheiros que alguém ainda lia e erros: da próxima.
         let resta = match &r {
@@ -443,6 +439,25 @@ impl Engine {
             self.retencao.por_apagar.store(true, Ordering::Release);
         }
         r
+    }
+
+    /// Os índices em disco também têm o conteúdo do que saiu.
+    fn tirar_dos_indices(&self) -> Result<(), HeraclitusError> {
+        {
+            let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
+            let obras = self.views.lock().unwrap().obras_da_retencao();
+            match obras {
+                Some(obras) if obras.is_empty() => {}
+                Some(obras) => self.refazer_ao_lado(obras, None)?,
+                None => self.views.lock().unwrap().refazer_as_marcadas(&self.log)?,
+            }
+        }
+        self.checkpoint_views()?;
+        self.checkpoint_attr()?;
+        // Só agora: uma selagem começada antes da ordem já acabou.
+        let sujos = self.attr.read().unwrap().por_limpar();
+        sujos.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
+        Ok(())
     }
 }
 
@@ -687,6 +702,195 @@ mod tests {
             })
             .unwrap(),
         );
+    }
+
+    /// Um cluster com um nó parado: o log espera.
+    struct NoParado(std::sync::Weak<Engine>);
+
+    impl ReplRouter for NoParado {
+        fn append(&self, e: Episode) -> Result<Lsn, HeraclitusError> {
+            Ok(self.append_lote(vec![e], Vec::new())?.unwrap())
+        }
+        fn append_lote(
+            &self,
+            episodios: Vec<Episode>,
+            _: Vec<Condicao>,
+        ) -> Result<Option<Lsn>, HeraclitusError> {
+            let engine = self.0.upgrade().unwrap();
+            let primeiro = engine.log.head();
+            for e in episodios {
+                let lsn = engine.log.append_replicated(engine.log.head(), e.clone())?;
+                engine.index_applied(lsn, &e);
+            }
+            Ok(Some(primeiro))
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+        fn lidera(&self) -> bool {
+            true
+        }
+        fn pronto_a_descartar(&self, _: Lsn) -> Result<bool, HeraclitusError> {
+            Ok(false)
+        }
+    }
+
+    fn com_tudo(dir: &std::path::Path) -> Engine {
+        Engine::open(&HeraclitusConfig {
+            data_dir: dir.into(),
+            ..crate::modulos::configuracao_com_tudo()
+        })
+        .unwrap()
+    }
+
+    fn com_vetor(kind: &str, n: u64, conteudo: &str, x: f32) -> Episode {
+        let mut r = registo(kind, n);
+        r.content = conteudo.into();
+        r.embedding = Some(heraclitus_core::ProductPoint {
+            hyp: vec![0.1, x],
+            ..Default::default()
+        });
+        r
+    }
+
+    /// Da ordem em diante nenhum caminho de leitura devolve o conteúdo, mesmo que o
+    /// disco tenha de esperar.
+    #[test]
+    fn o_que_saiu_nao_se_le_por_nenhum_caminho() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(com_tudo(dir.path()));
+        let mut ids = Vec::new();
+        for n in 0..4 {
+            let r = com_vetor("Sessao", n, &format!("segredo numero{n}"), 0.1 * n as f32);
+            ids.push(r.id.to_string());
+            e.append(r).unwrap();
+        }
+        let perguntas = [
+            "MATCH (n) WHERE n.lsn = 2 RETURN n".to_string(),
+            format!("MATCH (n) WHERE n.id = \"{}\" RETURN n", ids[2]),
+            "MATCH (n) WHERE n.agent_id = \"orgao-2\" RETURN n".to_string(),
+            "RECALL(\"numero2\", 5)".to_string(),
+            "NEAREST([0.1, 0.2], 5)".to_string(),
+            "FUSE(\"numero2\", [0.1, 0.2], \"orgao-2\", 5)".to_string(),
+        ];
+        // Os caminhos por onde se lê o registo 2.
+        let por_onde = || {
+            let mut viram = Vec::new();
+            for q in &perguntas {
+                let r = format!("{:?}", execute(q, &*e).map(|v| v.to_string()));
+                // O `FUSE` diz só quais, e isso já diz o que tinham dentro.
+                if r.contains("segredo") || r.contains("lsn\\\":2,") {
+                    viram.push(q.clone());
+                }
+            }
+            // `HISTORY` repete o que se perguntou.
+            let r = execute("HISTORY(\"p-2\", \"processo\")", &*e).unwrap();
+            if !r.to_string().contains("\"total_versions\":0") {
+                viram.push("HISTORY".into());
+            }
+            let prova = e.evidencia(&[2]).map(|p| p.to_string());
+            if format!("{prova:?}").contains("record\\\":\\\"") {
+                viram.push("prove".into());
+            }
+            #[cfg(feature = "analytics")]
+            {
+                let ve = |lsn, ep: &Episode| e.a_vista(lsn, ep);
+                let rt = tokio::runtime::Runtime::new().unwrap();
+                let a = heraclitus_analytics::LogAnalytics::from_log_visible(
+                    &e.log,
+                    None,
+                    1000,
+                    1 << 20,
+                    &ve,
+                );
+                let r = rt.block_on(a.unwrap().sql("SELECT content FROM events"));
+                if format!("{:?}", r.unwrap()).contains("segredo") {
+                    viram.push("SQL".into());
+                }
+                let ipc =
+                    heraclitus_analytics::flight::events_as_single_ipc(&e.log, None, &ve).unwrap();
+                if ipc
+                    .windows(8)
+                    .any(|b| b == b"orgao-2\0" || b == b"orgao-2o")
+                {
+                    viram.push("flight".into());
+                }
+            }
+            viram
+        };
+        let antes = por_onde();
+        // Sem a feature `search` não há as três buscas; sem `analytics`, nem SQL nem Flight.
+        let buscas = 3 * usize::from(cfg!(feature = "search"));
+        let exporta = 2 * usize::from(cfg!(feature = "analytics"));
+        assert_eq!(
+            antes.len(),
+            5 + buscas + exporta,
+            "só se lia por {antes:#?}"
+        );
+
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert_eq!(por_onde(), [""; 0], "depois da ordem");
+        e.apagar_descartados().unwrap().unwrap();
+        assert_eq!(por_onde(), [""; 0], "depois de sair do disco");
+    }
+
+    /// Um nó parado faz o log esperar, mas não os índices.
+    #[test]
+    fn os_indices_largam_o_conteudo_sem_esperar_pelo_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(com_tudo(dir.path()));
+        for n in 0..4 {
+            e.append(com_vetor("Sessao", n, "segredoso", 0.1)).unwrap();
+        }
+        e.checkpoint_views().unwrap();
+        e.checkpoint_attr().unwrap();
+        let nos_indices = || {
+            let tem = |p: &std::path::Path| {
+                let bytes = std::fs::read(p).unwrap();
+                ["segredoso", "p-2"]
+                    .iter()
+                    .any(|t| bytes.windows(t.len()).any(|b| b == t.as_bytes()))
+            };
+            let pasta = std::fs::read_dir(&e.attr_dir).unwrap();
+            let ficheiros = pasta.map(|f| f.unwrap().path()).filter(|p| p.is_file());
+            ficheiros.filter(|p| tem(p)).collect::<Vec<_>>()
+        };
+        assert!(!nos_indices().is_empty());
+        e.set_replication(Arc::new(NoParado(Arc::downgrade(&e))));
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        assert!(e.apagar_descartados().unwrap().is_none());
+        assert_eq!(nos_indices(), Vec::<std::path::PathBuf>::new());
+        assert!(e.retencao.por_apagar.load(Ordering::Acquire));
+        // Enquanto espera não os volta a gravar.
+        assert_eq!(*e.retencao.vez.lock().unwrap(), 4);
+    }
+
+    /// Os que saíram não ocupam o lugar dos que ficaram.
+    #[cfg(feature = "search")]
+    #[test]
+    fn a_busca_acha_o_que_ficou_atras_do_que_saiu() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = com_tudo(dir.path());
+        for n in 0..3 {
+            let texto = format!("comum no meio de outras palavras {n}");
+            e.append(com_vetor("Processo", n, &texto, 0.5)).unwrap();
+        }
+        for n in 0..300 {
+            e.append(com_vetor("Sessao", n, "comum comum", 0.001 * n as f32))
+                .unwrap();
+        }
+        e.definir_retencao("jose", &regra("sessoes", "Sessao", 1))
+            .unwrap();
+        e.passar_retencao_em(agora_ms() + DEPOIS, false).unwrap();
+        // Os dois registos da própria retenção são os mais recentes, e contam.
+        for q in ["RECALL(\"comum\", 5)", "NEAREST([0.1, 0.1], 3)"] {
+            let r = execute(q, &e).unwrap().to_string();
+            assert_eq!(r.matches("no meio de outras").count(), 3, "{q}: {r}");
+        }
     }
 
     /// A queda entre a ordem e o disco: o arranque ainda encontra o conteúdo.

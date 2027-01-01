@@ -13,6 +13,10 @@ anterior. A base abre sem conversão e a API não muda. Uma coisa muda de fábri
 - **Gravações paradas enquanto se apaga um titular.** Apagar uma pessoa relê a base inteira e refaz os índices, e
   até aqui ninguém gravava durante esse tempo. Com 1 milhão de registros, a maior espera de uma gravação caiu
   de 47,9 para 0,08 segundo. Quem pede o apagamento ainda espera por ele: 36 segundos na mesma base.
+- **Retenção: o que já se mandou sair ainda aparecia.** Entre a ordem de descarte e a limpeza do disco, a busca por
+  texto, a busca por vetor, o `/sql`, a exportação Arrow e a leitura da camada fria ainda mostravam esses registros.
+  Agora deixam de mostrar na hora da ordem. Num cluster com um servidor parado, os índices em disco já não esperam
+  por ele para largar o conteúdo; o histórico ainda espera.
 - **Uma credencial gravava sem teto.** Os limites por cliente existiam, mas vinham desligados.
 - **Consultas SQL caras**, na edição completa. Já eram interrompidas aos 30 segundos; agora
   `HERACLITUS_SQL_TIMEOUT_SECS` deixa apertar esse limite, e um teste confere que o trabalho para mesmo.
