@@ -486,6 +486,42 @@ impl AgentPolicyDocument {
     }
 }
 
+const CHAVES_DA_REGRA: &[&str] = &[
+    "id",
+    "description",
+    "match",
+    "decision",
+    "approval",
+    "result",
+    "rate_limit",
+    "sandbox_profile",
+    "reason_code",
+];
+const CHAVES_DO_ALVO: &[&str] = &[
+    "server",
+    "tool",
+    "agent",
+    "environment",
+    "protocol",
+    "conditions",
+];
+
+fn so_estas_chaves(v: &Value, chaves: &[&str], regra: &str) -> Result<(), PolicyError> {
+    let Some(mapa) = v.as_object() else {
+        return Err(PolicyError::Invalid(format!(
+            "regra `{regra}`: esperava {} e está `{v}`",
+            chaves.join(", ")
+        )));
+    };
+    match mapa.keys().find(|k| !chaves.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => Err(PolicyError::Invalid(format!(
+            "regra `{regra}`: não conheço `{k}`; aqui vale {}",
+            chaves.join(", ")
+        ))),
+    }
+}
+
 fn parse_rule(v: &Value, index: usize) -> Result<AgentPolicyRule, PolicyError> {
     let id = v
         .get("id")
@@ -502,34 +538,38 @@ fn parse_rule(v: &Value, index: usize) -> Result<AgentPolicyRule, PolicyError> {
         ))
     })?;
 
-    let m = v.get("match");
+    // Um alvo que não se percebe não se ignora: sem ele a regra passava a valer para
+    // mais do que foi escrito, e numa regra de `allow` isso é deixar passar.
+    so_estas_chaves(v, CHAVES_DA_REGRA, &id)?;
+    let m = match v.get("match") {
+        None => None,
+        Some(m) => {
+            so_estas_chaves(m, CHAVES_DO_ALVO, &id)?;
+            Some(m)
+        }
+    };
+    let alvo = |nome: &str| match m.and_then(|m| m.get(nome)) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(outro) => Err(PolicyError::Invalid(format!(
+            "regra `{id}`: `match.{nome}` tem de ser um nome, e é `{outro}`; para vários, \
+             escreva uma regra para cada um"
+        ))),
+    };
     let mut matcher = PolicyMatch {
-        server: m
-            .and_then(|x| x.get("server"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        tool: m
-            .and_then(|x| x.get("tool"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        agent: m
-            .and_then(|x| x.get("agent"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        environment: m
-            .and_then(|x| x.get("environment"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        protocol: m
-            .and_then(|x| x.get("protocol"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        server: alvo("server")?,
+        tool: alvo("tool")?,
+        agent: alvo("agent")?,
+        environment: alvo("environment")?,
+        protocol: alvo("protocol")?,
         conditions: Vec::new(),
     };
-    if let Some(conds) = m
-        .and_then(|x| x.get("conditions"))
-        .and_then(Value::as_array)
-    {
+    if let Some(conds) = m.and_then(|m| m.get("conditions")) {
+        let conds = conds.as_array().ok_or_else(|| {
+            PolicyError::Invalid(format!(
+                "regra `{id}`: `match.conditions` tem de ser uma lista"
+            ))
+        })?;
         if conds.len() > MAX_CONDITIONS {
             return Err(PolicyError::Invalid(format!(
                 "regra `{id}` com {} condições excede o tecto de {MAX_CONDITIONS}",
@@ -555,6 +595,13 @@ fn parse_rule(v: &Value, index: usize) -> Result<AgentPolicyRule, PolicyError> {
             if op != ConditionOp::Exists && value.is_none() {
                 return Err(PolicyError::Invalid(format!(
                     "regra `{id}`: a condição `{field} {op_str}` precisa de `value`"
+                )));
+            }
+            use ConditionOp::{Gt, Gte, Lt, Lte};
+            let ordena = matches!(op, Lt | Lte | Gt | Gte);
+            if ordena && value.as_ref().and_then(numeric).is_none() {
+                return Err(PolicyError::Invalid(format!(
+                    "regra `{id}`: `{field} {op_str}` compara-se com um número"
                 )));
             }
             matcher
@@ -768,10 +815,19 @@ impl DeterministicAgentPolicyEngine {
     pub fn evaluate(&self, input: &PolicyInput) -> PolicyEvaluation {
         let projection = input.projection_hash();
         for rule in &self.document.rules {
-            if !matches_rule(rule, input) {
-                continue;
-            }
+            let indeciso = match matches_rule(rule, input) {
+                Some(false) => continue,
+                Some(true) => false,
+                // Um `allow` que não se consegue decidir não se aplica. Uma regra que
+                // trava, sim: saltá-la deixava passar o que ela existe para travar.
+                None if !rule.decision.blocks() => continue,
+                None => true,
+            };
             let decision = match rule.decision {
+                _ if indeciso => AgentPolicyDecisionV1::Deny {
+                    reason_code: VALUE_NOT_COMPARABLE.to_string(),
+                    rule_id: Some(rule.id.clone()),
+                },
                 RuleDecision::Allow => AgentPolicyDecisionV1::Allow,
                 RuleDecision::Deny => AgentPolicyDecisionV1::Deny {
                     reason_code: rule
@@ -828,7 +884,11 @@ impl DeterministicAgentPolicyEngine {
                 policy_version: self.document.revision.clone(),
                 policy_hash: self.hash.clone(),
                 rule_id: Some(rule.id.clone()),
-                reason_code: rule.reason_code.clone(),
+                reason_code: if indeciso {
+                    Some(VALUE_NOT_COMPARABLE.to_string())
+                } else {
+                    rule.reason_code.clone()
+                },
                 input_projection_hash: projection,
             };
         }
@@ -852,63 +912,71 @@ impl DeterministicAgentPolicyEngine {
     }
 }
 
-fn matches_rule(rule: &AgentPolicyRule, input: &PolicyInput) -> bool {
+/// O campo existe, mas não é um número que se compare com o limite da regra.
+const VALUE_NOT_COMPARABLE: &str = "VALUE_NOT_COMPARABLE";
+
+/// `None`: o que se sabe corresponde, e há um valor que não se compara com o limite.
+fn matches_rule(rule: &AgentPolicyRule, input: &PolicyInput) -> Option<bool> {
     let m = &rule.matcher;
     if let Some(s) = &m.server {
         if s != &input.server_id {
-            return false;
+            return Some(false);
         }
     }
     if let Some(t) = &m.tool {
         if t != &input.tool_name {
-            return false;
+            return Some(false);
         }
     }
     if let Some(a) = &m.agent {
         if a != &input.agent_subject {
-            return false;
+            return Some(false);
         }
     }
     if let Some(env) = &m.environment {
         if input.environment.as_deref() != Some(env.as_str()) {
-            return false;
+            return Some(false);
         }
     }
     if let Some(p) = &m.protocol {
         if input.protocol.as_deref() != Some(p.as_str()) {
-            return false;
+            return Some(false);
         }
     }
-    m.conditions
-        .iter()
-        .all(|c| evaluate_condition(c, &input.fields))
+    let mut tudo = Some(true);
+    for c in &m.conditions {
+        match evaluate_condition(c, &input.fields) {
+            Some(false) => return Some(false),
+            None => tudo = None,
+            Some(true) => {}
+        }
+    }
+    tudo
 }
 
-fn evaluate_condition(c: &PolicyCondition, fields: &BTreeMap<String, PolicyValueV1>) -> bool {
+fn evaluate_condition(
+    c: &PolicyCondition,
+    fields: &BTreeMap<String, PolicyValueV1>,
+) -> Option<bool> {
     let actual = fields.get(&c.field);
     if c.op == ConditionOp::Exists {
         let want = matches!(c.value, Some(PolicyValueV1::Bool(false)));
-        return actual.is_some() != want;
+        return Some(actual.is_some() != want);
     }
     // Campo ausente NUNCA satisfaz uma condição. É a leitura fail-closed: uma
     // regra "amount <= 5000" não pode passar sobre uma acção que não declarou
     // `amount` nenhum.
     let (Some(actual), Some(expected)) = (actual, c.value.as_ref()) else {
-        return false;
+        return Some(false);
     };
-    match c.op {
+    let ordem = || compare(actual, expected);
+    Some(match c.op {
         ConditionOp::Eq => values_equal(actual, expected),
         ConditionOp::Neq => !values_equal(actual, expected),
-        ConditionOp::Lt => compare(actual, expected) == Some(std::cmp::Ordering::Less),
-        ConditionOp::Lte => matches!(
-            compare(actual, expected),
-            Some(std::cmp::Ordering::Less) | Some(std::cmp::Ordering::Equal)
-        ),
-        ConditionOp::Gt => compare(actual, expected) == Some(std::cmp::Ordering::Greater),
-        ConditionOp::Gte => matches!(
-            compare(actual, expected),
-            Some(std::cmp::Ordering::Greater) | Some(std::cmp::Ordering::Equal)
-        ),
+        ConditionOp::Lt => ordem()?.is_lt(),
+        ConditionOp::Lte => ordem()?.is_le(),
+        ConditionOp::Gt => ordem()?.is_gt(),
+        ConditionOp::Gte => ordem()?.is_ge(),
         ConditionOp::In => match expected {
             PolicyValueV1::Set(set) => set.contains(&actual.as_text()),
             other => values_equal(actual, other),
@@ -924,7 +992,7 @@ fn evaluate_condition(c: &PolicyCondition, fields: &BTreeMap<String, PolicyValue
             other => other.as_text().contains(&expected.as_text()),
         },
         ConditionOp::Exists => unreachable!("tratado acima"),
-    }
+    })
 }
 
 fn values_equal(a: &PolicyValueV1, b: &PolicyValueV1) -> bool {
@@ -983,6 +1051,11 @@ impl Decimal {
             b'+' => (false, &s[1..]),
             _ => (false, s),
         };
+        // `1e16` é como o JSON escreve os números grandes.
+        let (rest, expoente) = match rest.split_once(['e', 'E']) {
+            Some((r, e)) => (r, e.parse::<i32>().ok().filter(|e| e.abs() <= 1024)?),
+            None => (rest, 0),
+        };
         let (int_part, frac_part) = match rest.split_once('.') {
             Some((i, f)) => (i, f),
             None => (rest, ""),
@@ -995,6 +1068,16 @@ impl Decimal {
         {
             return None;
         }
+        let mut todos = format!("{int_part}{frac_part}");
+        let ponto = int_part.len() as i32 + expoente;
+        if ponto < 0 {
+            todos.insert_str(0, &"0".repeat(ponto.unsigned_abs() as usize));
+        }
+        let ponto = ponto.max(0) as usize;
+        while todos.len() < ponto {
+            todos.push('0');
+        }
+        let (int_part, frac_part) = todos.split_at(ponto);
         let int_digits = int_part.trim_start_matches('0').to_string();
         Some(Self {
             negative,

@@ -492,3 +492,83 @@ fn shell_destrutivo_e_negado() {
     assert_eq!(d.rule_id.as_deref(), Some("destructive-shell"));
     assert!(d.decision.blocks());
 }
+
+/// Uma regra de `allow` com o alvo mal escrito não pode passar a valer para tudo.
+#[test]
+fn um_alvo_mal_escrito_recusa_a_policy() {
+    for alvo in [
+        "tool: [\"ler\", \"listar\"]",
+        "tool: 123",
+        "tool:",
+        "toll: ler",
+        "conditions: barato",
+    ] {
+        let texto = format!(
+            "version: \"agent-policy-v1\"\nrules:\n  - id: leitura\n    match:\n      \
+             server: finance\n      {alvo}\n    decision: allow\n"
+        );
+        let r = DeterministicAgentPolicyEngine::parse(&texto)
+            .map(|e| e.evaluate(&input("finance", "apagar_tudo", &[])).decision);
+        assert!(r.is_err(), "{alvo}: {r:?}");
+    }
+    for regra in [
+        "mach:\n      tool: ler\n    decision: allow",
+        "match: ler\n    decision: allow",
+        "match:\n      tool: ler\n    conditions:\n      - field: amount\n        op: lte\n        \
+         value: 5\n    decision: allow",
+        "decision: deny\n    decision: allow",
+    ] {
+        let texto = format!("rules:\n  - id: leitura\n    {regra}\n");
+        let r = DeterministicAgentPolicyEngine::parse(&texto)
+            .map(|e| e.evaluate(&input("finance", "apagar_tudo", &[])).decision);
+        assert!(r.is_err(), "{regra}: {r:?}");
+    }
+}
+
+/// Um valor que passa do limite passa dele escrito de qualquer maneira, e um que não
+/// se compara com o limite não escapa à regra que o impõe.
+#[test]
+fn um_limite_nao_se_contorna_pela_forma_do_valor() {
+    let e = DeterministicAgentPolicyEngine::parse(
+        r#"
+rules:
+  - id: acima-do-limite
+    match:
+      tool: pagar
+      conditions:
+        - field: amount
+          op: gt
+          value: 5000
+    decision: require_approval
+    approval:
+      roles: ["cfo"]
+  - id: pagar
+    match:
+      tool: pagar
+    decision: allow
+"#,
+    )
+    .unwrap();
+    let com = |v: serde_json::Value| {
+        let v = PolicyValueV1::from_json(&v).unwrap();
+        e.evaluate(&input("finance", "pagar", &[("amount", v)]))
+            .decision
+    };
+    assert_eq!(com(serde_json::json!(4999)), AgentPolicyDecisionV1::Allow);
+    assert_eq!(
+        com(serde_json::json!("4.9e3")),
+        AgentPolicyDecisionV1::Allow
+    );
+    for v in [
+        serde_json::json!(5001),
+        serde_json::json!(1e300),
+        serde_json::json!("9e9"),
+        serde_json::json!("50001e-1"),
+        serde_json::json!("5.000.000,00"),
+        serde_json::json!("1e99999999999"),
+        serde_json::json!([9_000_000]),
+        serde_json::json!(true),
+    ] {
+        assert!(com(v.clone()).blocks(), "{v} passou");
+    }
+}
