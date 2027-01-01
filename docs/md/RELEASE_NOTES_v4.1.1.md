@@ -14,7 +14,9 @@ O formato da base, a configuração e a API não mudam em relação à [4.1.0](R
 - **Gravações paradas durante o salvamento dos índices.** De tempos em tempos o banco salva os
   índices no disco, e até aqui as gravações esperavam por isso. Agora elas continuam enquanto
   o índice da busca e o grafo são salvos. Com 2 milhões de registros, na mesma máquina, a maior
-  espera caiu de 6,1 para 0,4 segundo.
+  espera caiu de 6,1 para 0,4 segundo. Com 10 milhões, a maior espera foi de 0,55 segundo, e a
+  memória do servidor ficou em 1,4 GB. Essas medidas são de bases sem cifra em repouso; com ela,
+  veja a [limitação conhecida](#limitação-conhecida).
 - **Registro fora da busca depois de uma queda.** Na 4.1.0, uma queda logo depois de o banco levar
   uma parte do índice para o disco podia deixar um registro fora da busca por atributo. O registro
   continuava guardado e com a prova dele. Mas a busca não o encontrava, e o reenvio do mesmo pedido
@@ -47,6 +49,9 @@ Com vários servidores, faça um de cada vez e espere cada um voltar antes de pa
 
 ## Limitação conhecida
 
-Com a cifra em repouso ligada, o índice da busca por atributo continua inteiro na memória e cresce
-com a base. Sem cifra, ele fica no disco e a memória dele tem teto. Em bases cifradas de milhões de
-registros, acompanhe a memória do servidor.
+Com a cifra em repouso, o índice da busca por atributo não vai para o disco: ele fica inteiro na
+memória e cresce com a base. **A instalação padrão liga essa cifra.** Com 2 milhões de registros
+cifrados, todos conferidos, a maior espera foi de 0,5 segundo e o servidor usou 1,6 GB de memória.
+Cresce perto de 0,7 GB por milhão de registros. Por essa conta, 10 milhões pediriam de 7 a 8 GB; é
+uma estimativa, não uma medida. Reserve memória para isso em bases cifradas grandes. A correção fica
+para uma versão seguinte.

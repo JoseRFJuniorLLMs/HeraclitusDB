@@ -230,4 +230,8 @@ jobs:
           gh release create "$tag" --draft --target "$GITHUB_SHA" \
             --title "HeraclitusDB $tag" --notes-file "docs/md/RELEASE_NOTES_$tag.md" \
             "$RUNNER_TEMP/dist/"* --repo "$GITHUB_REPOSITORY"
-          gh release edit "$tag" --draft=false --latest --repo "$GITHUB_REPOSITORY"
+          # A fix for an older line must not take "latest" from a newer version.
+          atual="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" || atual=v0
+          nova=true
+          if [ "$(printf '%s\n' "$atual" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then nova=false; fi
+          gh release edit "$tag" --draft=false --latest="$nova" --repo "$GITHUB_REPOSITORY"
