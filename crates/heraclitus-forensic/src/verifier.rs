@@ -41,7 +41,12 @@ pub struct EvidenceVerifier {
 
 /// Trust material is supplied by the operator, never learned from a package.
 /// A successful integrity-only verification makes no institutional claim.
-#[derive(Default)]
+///
+/// Auditoria 2027-01-01: os defaults eram `require_signature=false`,
+/// `require_timestamp=false` — quem construía a política por omissão e
+/// chamava `verify_with_trust` recebia um Ok sem assinatura nem timestamp
+/// nenhuns, com o nome "trust" por cima. Os defaults passam a exigir os
+/// dois; relaxar é uma escolha explícita de quem chama.
 pub struct EvidenceTrustPolicy {
     pub signer_keys: std::collections::BTreeMap<String, Vec<u8>>,
     pub timestamp_authorities:
@@ -49,6 +54,18 @@ pub struct EvidenceTrustPolicy {
     pub require_signature: bool,
     pub require_timestamp: bool,
     pub now_unix_ms: u64,
+}
+
+impl Default for EvidenceTrustPolicy {
+    fn default() -> Self {
+        Self {
+            signer_keys: Default::default(),
+            timestamp_authorities: Default::default(),
+            require_signature: true,
+            require_timestamp: true,
+            now_unix_ms: 0,
+        }
+    }
 }
 
 pub fn evidence_signing_bytes(manifest: &EvidenceManifest) -> Result<Vec<u8>, serde_json::Error> {
@@ -65,8 +82,19 @@ impl EvidenceVerifier {
         }
     }
 
-    pub fn verify(&self) -> Result<EvidenceManifest, VerifierError> {
+    /// Verificação de INTEGRIDADE apenas: os ficheiros conferem com o
+    /// manifesto que os acompanha. É autorreferente por construção —
+    /// quem reconstrói o pacote recalcula manifest.sha256, merkle e
+    /// custódia — e NÃO prova origem, autoria nem data. Para isso é
+    /// [`Self::verify_with_trust`] com chaves/âncoras do operador.
+    pub fn verify_integrity_only(&self) -> Result<EvidenceManifest, VerifierError> {
         self.verify_inner(None)
+    }
+
+    /// Alias histórico de [`Self::verify_integrity_only`]. O nome curto
+    /// fazia um Ok de integridade passar por confiança institucional.
+    pub fn verify(&self) -> Result<EvidenceManifest, VerifierError> {
+        self.verify_integrity_only()
     }
 
     pub fn verify_with_trust(
@@ -374,6 +402,59 @@ impl EvidenceVerifier {
                 "invalid object commitment proof; this profile does not claim HRKL inclusion"
                     .into(),
             ));
+        }
+        // Completude: um ficheiro presente no pacote mas ausente do
+        // manifesto não foi verificado por ninguém — escondê-lo ao lado
+        // da evidência verificada é a forma barata de o fazer passar por
+        // parte dela. Symlinks também são recusados.
+        {
+            let mut esperados: std::collections::HashSet<String> = [
+                "manifest.json".to_string(),
+                "manifest.sha256".to_string(),
+                "proofs/merkle.json".to_string(),
+            ]
+            .into_iter()
+            .collect();
+            if manifest.custody_digest.is_empty() {
+                // Sem custódia declarada, um custody.jsonl presente é extra.
+            } else {
+                esperados.insert("provenance/custody.jsonl".to_string());
+            }
+            for obj in &manifest.objects {
+                esperados.insert(obj.relative_path.clone());
+            }
+            let mut pilha = vec![self.package_dir.clone()];
+            let mut vistos = 0usize;
+            while let Some(dir) = pilha.pop() {
+                for entrada in std::fs::read_dir(&dir)? {
+                    let entrada = entrada?;
+                    let tipo = entrada.file_type()?;
+                    let caminho = entrada.path();
+                    if tipo.is_symlink() {
+                        return Err(VerifierError::Invalid(format!(
+                            "symlink no pacote de evidência: {}",
+                            caminho.display()
+                        )));
+                    }
+                    if tipo.is_dir() {
+                        pilha.push(caminho);
+                        continue;
+                    }
+                    vistos += 1;
+                    if vistos > 100_003 {
+                        return Err(VerifierError::Invalid("pacote com ficheiros a mais".into()));
+                    }
+                    let relativo = caminho
+                        .strip_prefix(&self.package_dir)
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    if !esperados.contains(&relativo) {
+                        return Err(VerifierError::Invalid(format!(
+                            "ficheiro no pacote fora do manifesto: {relativo}"
+                        )));
+                    }
+                }
+            }
         }
         Ok(manifest)
     }

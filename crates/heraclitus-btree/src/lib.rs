@@ -2547,22 +2547,32 @@ impl BEpsilonTree {
             self.partial_flush_cascade(&mut node)?;
         }
 
-        let dirty_set = std::mem::take(&mut *self.dirty_page_table.lock().unwrap());
-        if !dirty_set.is_empty() {
-            for id in dirty_set {
-                let shard_idx = ((id ^ (id >> 16)) % NUM_SHARDS as u64) as usize;
-                let c = self.cache_shards[shard_idx].lock().unwrap();
-                if let Some(frame) = c.get(&id) {
-                    if frame.is_dirty.load(Ordering::Acquire) {
-                        let n = frame.node.read().unwrap();
-                        self.store.write_page(id, &n.serialize()?)?;
-                        self.metrics
-                            .write_amplification_count
-                            .fetch_add(1, Ordering::Relaxed);
-                        frame.is_dirty.store(false, Ordering::Release);
-                    }
+        // Não se faz `mem::take` da tabela antes de escrever: se um
+        // `write_page` falhasse a meio, as páginas por escrever saíam da
+        // tabela na mesma e a repetição do commit avançava o superbloco
+        // para páginas nunca escritas. Cada página só sai da tabela depois
+        // de escrita; em erro, ela e as seguintes ficam para a repetição.
+        let dirty_set: Vec<u64> = self
+            .dirty_page_table
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        for id in dirty_set {
+            let shard_idx = ((id ^ (id >> 16)) % NUM_SHARDS as u64) as usize;
+            let c = self.cache_shards[shard_idx].lock().unwrap();
+            if let Some(frame) = c.get(&id) {
+                if frame.is_dirty.load(Ordering::Acquire) {
+                    let n = frame.node.read().unwrap();
+                    self.store.write_page(id, &n.serialize()?)?;
+                    self.metrics
+                        .write_amplification_count
+                        .fetch_add(1, Ordering::Relaxed);
+                    frame.is_dirty.store(false, Ordering::Release);
                 }
             }
+            self.dirty_page_table.lock().unwrap().remove(&id);
         }
         // A44: os bits de sujo acabaram de cair — há de novo candidatos a
         // despejo. Rearma a evicção já, em vez de esperar o backoff esgotar.
@@ -3485,5 +3495,77 @@ mod slots_fantasma_tests {
             node.vals[i].is_empty(),
             "{onde}: valor grande ainda em memoria — o serialize volta a inline-iza-lo"
         );
+    }
+
+    /// Auditoria 2027-01-01: o `commit` fazia `mem::take` da dirty page
+    /// table ANTES de escrever. Se um `write_page` falhasse a meio, as
+    /// páginas por escrever saíam da tabela na mesma; a repetição do commit
+    /// não escrevia nada e avançava o superbloco para páginas nunca
+    /// escritas — corrupção durável silenciosa.
+    #[test]
+    fn commit_que_falha_a_escrever_nao_perde_as_paginas_sujas() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FalhaUmaVez {
+            inner: Arc<dyn PageStore>,
+            armado: AtomicBool,
+        }
+        impl PageStore for FalhaUmaVez {
+            fn read_page(&self, page_id: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.inner.read_page(page_id, buf)
+            }
+            fn write_page(&self, page_id: u64, buf: &[u8]) -> io::Result<()> {
+                // Só páginas de dados: os superblocos são 0 e 1.
+                if page_id > 1 && self.armado.swap(false, Ordering::SeqCst) {
+                    return Err(io::Error::other("falha injectada"));
+                }
+                self.inner.write_page(page_id, buf)
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+            fn total_pages(&self) -> io::Result<u64> {
+                self.inner.total_pages()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("commit-falha.hbt");
+        let mut t = BEpsilonTree::open(&path, 1000, 128).unwrap();
+        // Árvore de uma folha só: sem cascata nem splits a escrever páginas
+        // por fora do commit — a única escrita é a da página suja, e é nela
+        // que a falha injectada tem de cair.
+        for i in 0..10u32 {
+            t.upsert(format!("k{i:04}").into_bytes(), vec![b'v'; 100])
+                .unwrap();
+        }
+        t.commit().unwrap();
+        t.upsert(b"k0000".to_vec(), vec![b'w'; 100]).unwrap();
+        t.store = Arc::new(FalhaUmaVez {
+            inner: t.store.clone(),
+            armado: AtomicBool::new(true),
+        });
+        assert!(t.commit().is_err(), "a falha injectada tem de aparecer");
+        assert!(
+            !t.dirty_page_table.lock().unwrap().is_empty(),
+            "o commit falhado perdeu a dirty page table"
+        );
+        // A repetição tem de escrever o que ficou por escrever.
+        t.commit().unwrap();
+        drop(t);
+
+        let t2 = BEpsilonTree::load(&path).unwrap();
+        assert_eq!(
+            t2.get(b"k0000").as_deref(),
+            Some(&vec![b'w'; 100][..]),
+            "valor novo perdido depois de commit falhado + repetição"
+        );
+        for i in 1..10u32 {
+            assert_eq!(
+                t2.get(&format!("k{i:04}").into_bytes()).as_deref(),
+                Some(&vec![b'v'; 100][..]),
+                "chave {i} perdida depois de commit falhado + repetição"
+            );
+        }
     }
 }

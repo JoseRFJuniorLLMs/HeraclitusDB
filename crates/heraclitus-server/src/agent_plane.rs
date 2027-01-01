@@ -143,6 +143,9 @@ impl AgentPlane {
         if let Some(v) = var("HERACLITUS_AGENT_POLICY") {
             self.gateway.policy.active = v;
         }
+        if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_ENVIRONMENT") {
+            self.gateway.environment = v;
+        }
         Ok(())
     }
 
@@ -152,7 +155,15 @@ impl AgentPlane {
 
     /// Os gates de §23 da 0074 e §29 da 0075, contra o perfil do host.
     pub fn validate(&self, host: &HeraclitusConfig) -> Result<(), HeraclitusError> {
-        let tls = host.tls_cert_path.is_some() && host.tls_key_path.is_some();
+        // Auditoria 2027-01-01 #5: `tls_cert_path`/`tls_key_path` do host
+        // terminam TLS no gRPC do Core — os listeners do plano de agentes
+        // (Consola, OTLP/HTTP, proxy MCP) sao HTTP claro (axum::serve sem
+        // TLS). Passar esse `tls` aos gates fazia producao aceitar HTTP
+        // claro fora de loopback porque "ha TLS" noutra superficie. Ate
+        // existir terminacao TLS nestes listeners (ou declaracao de reverse
+        // proxy), o valor honesto e `false`: em producao, fora de loopback
+        // e recusado.
+        let tls = false;
 
         // AUTH TRUTH: cada superfície conta apenas a credencial que ela
         // realmente consome. `rest_basic_auth` nunca protege a Console/OTLP.
@@ -426,13 +437,14 @@ upstream_url = "http://mcp:9000"
             ..crate::modulos::configuracao_com_tudo()
         };
         host.tls_cert_path = None;
-        let plane = AgentPlane {
+        let mut plane = AgentPlane {
             black_box: AgentBlackBoxConfig {
                 enabled: true,
                 ..Default::default()
             },
             gateway: AgentGatewayConfig::default(),
         };
+        plane.black_box.otlp.http_addr = "0.0.0.0:4318".into();
         assert!(plane.validate(&host).is_err());
     }
 
@@ -456,7 +468,10 @@ upstream_url = "http://mcp:9000"
         assert!(err.contains("console.addr"), "{err}");
 
         plane.black_box.console.basic_auth = "admin:a-strong-local-password".into();
-        assert!(plane.validate(&host).is_ok(), "TLS + credencial é aceite");
+        assert!(
+            plane.validate(&host).is_err(),
+            "TLS do gRPC nao cobre a Consola HTTP clara: producao fora de loopback recusa (#5)"
+        );
 
         plane.black_box.console.basic_auth.clear();
         plane.black_box.console.addr = "127.0.0.1:8080".into();

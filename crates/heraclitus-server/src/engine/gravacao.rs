@@ -104,6 +104,24 @@ pub(super) fn chave_por_usar(chave: &str) -> Condicao {
     }
 }
 
+/// Atributo sintético da condição de dedupe por id do episódio: não é um
+/// atributo gravado, avalia-se pelo índice de grafo (id → LSN).
+pub(crate) const EPISODE_ID_ATTR: &str = "_episode_id";
+
+/// "Grava só se este episódio ainda não gravou nada." É o que torna um
+/// retry depois de um timeout ambíguo seguro mesmo sem chave de
+/// idempotência do cliente: o mesmo episódio, repetido, é recusado no
+/// apply em todos os nós (auditoria recursiva 2027-01-01, #8).
+#[cfg(feature = "replication")]
+pub(crate) fn episodio_por_gravar(id: &heraclitus_core::EventId) -> Condicao {
+    Condicao {
+        atributo: EPISODE_ID_ATTR.into(),
+        valor: id.to_string(),
+        ultimo: None,
+        alcance: Vec::new(),
+    }
+}
+
 impl Engine {
     /// Uma condição que o índice sabe avaliar. Confere-se ao receber o pedido: com
     /// réplicas, um erro ao aplicar não recusava o pedido, parava todos os nós.
@@ -122,8 +140,25 @@ impl Engine {
         Ok(())
     }
 
+    /// O LSN onde este episódio já gravou, se gravou (índice de grafo).
+    pub(crate) fn lsn_do_episodio(&self, id: &heraclitus_core::EventId) -> Option<Lsn> {
+        self.graph
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .lsn_of(id)
+    }
+
     /// O LSN da última versão que conta para `c`, ou `None` se não há nenhuma.
     pub(crate) fn ultima_versao(&self, c: &Condicao) -> Result<Option<Lsn>, HeraclitusError> {
+        if c.atributo == EPISODE_ID_ATTR {
+            // Dedupe por id: quem responde é o grafo, não o índice de
+            // atributos. Um id ilegível nunca gravou.
+            return Ok(c
+                .valor
+                .parse::<heraclitus_core::EventId>()
+                .ok()
+                .and_then(|id| self.lsn_do_episodio(&id)));
+        }
         if self.attr_incompleto() {
             return Err(HeraclitusError::NotReady(
                 "este servidor arrancou sem índices e não consegue avaliar condições".into(),

@@ -172,14 +172,31 @@ pub enum SovereigntyError {
 }
 
 /// Non-forgeable marker returned only after an allow decision was persisted.
+///
+/// Auditoria 2027-01-01: o permit só carregava o LSN da decisão — nada o
+/// ligava ao endpoint autorizado, portanto um permit obtido para um host
+/// allowlisted podia ser apresentado (ou simplesmente descartado, como o
+/// `GuardedTsaClient` fazia) enquanto a ligação real ia para outro lado.
+/// Agora carrega endpoint+componente e sabe dizer se autoriza ESTA ligação.
 #[derive(Debug)]
 pub struct EgressPermit {
     decision_lsn: Lsn,
+    endpoint: EgressEndpoint,
+    component: String,
 }
 
 impl EgressPermit {
     pub fn decision_lsn(&self) -> Lsn {
         self.decision_lsn
+    }
+
+    pub fn endpoint(&self) -> &EgressEndpoint {
+        &self.endpoint
+    }
+
+    /// Este permit autoriza exactamente esta ligação, por este componente?
+    pub fn autoriza(&self, endpoint: &EgressEndpoint, component: &str) -> bool {
+        &self.endpoint == endpoint && self.component == component
     }
 }
 
@@ -253,7 +270,11 @@ impl SovereigntyRuntime {
                 endpoint.host, endpoint.port, endpoint.purpose
             )));
         }
-        Ok(EgressPermit { decision_lsn: lsn })
+        Ok(EgressPermit {
+            decision_lsn: lsn,
+            endpoint: endpoint.clone(),
+            component: component.to_owned(),
+        })
     }
 
     pub fn authorize_model(
@@ -359,7 +380,7 @@ pub struct GuardedTsaClient<C> {
     component: String,
 }
 
-impl<C> GuardedTsaClient<C> {
+impl<C: TsaClient> GuardedTsaClient<C> {
     pub fn new(
         inner: C,
         runtime: SovereigntyRuntime,
@@ -373,6 +394,17 @@ impl<C> GuardedTsaClient<C> {
             return Err(SovereigntyError::Invalid(
                 "GuardedTsaClient exige purpose=timestamp_authority".into(),
             ));
+        }
+        // O endpoint declarado tem de ser o destino real do cliente. Sem
+        // este confronto a allowlist autorizava um host e o `stamp` ligava
+        // a outro — a guarda decidia sobre uma ligação que não acontecia.
+        if let Some(real) = inner.egress_endpoint() {
+            if real != endpoint {
+                return Err(SovereigntyError::Invalid(format!(
+                    "endpoint declarado {}:{} não é o destino real do cliente {}:{}",
+                    endpoint.host, endpoint.port, real.host, real.port
+                )));
+            }
         }
         Ok(Self {
             inner,
@@ -393,10 +425,21 @@ impl<C: TsaClient> TsaClient for GuardedTsaClient<C> {
     }
 
     fn stamp(&self, imprint: &[u8; 32]) -> Result<Vec<u8>, CompError> {
-        self.runtime
+        let permit = self
+            .runtime
             .authorize_egress(&self.endpoint, &self.component)
             .map_err(|error| CompError::Tsa(error.to_string()))?;
+        // O permit não é decorativo: tem de autorizar ESTA ligação.
+        if !permit.autoriza(&self.endpoint, &self.component) {
+            return Err(CompError::Tsa(
+                "permit de egress não autoriza este endpoint/componente".into(),
+            ));
+        }
         self.inner.stamp(imprint)
+    }
+
+    fn egress_endpoint(&self) -> Option<EgressEndpoint> {
+        Some(self.endpoint.clone())
     }
 
     // Auditoria recursiva 2026-10-03, iteração 2: a guarda reencaminha o
@@ -466,12 +509,7 @@ impl SovereigntyAuditState {
             log.head(),
             |error| SovereigntyError::Audit(error.to_string()),
             |lsn, episode| {
-                if episode
-                    .attrs
-                    .get("compliance.generated")
-                    .map(String::as_str)
-                    != Some("true")
-                {
+                if !crate::varrimento::e_episodio_de_compliance(&episode) {
                     return Ok(());
                 }
                 match episode.kind.label().as_str() {
@@ -539,6 +577,38 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(vec![0x30, 0])
         }
+    }
+
+    #[test]
+    fn replay_ignora_episodio_forjado_por_kind_e_atributo() {
+        // Auditoria 2027-01-01: o replay aceitava qualquer episódio com o
+        // kind certo e `compliance.generated=true`, sem assinatura nem
+        // agente interno — um append cru forjava uma decisão Allow.
+        let (_temp, log) = log();
+        let decision = EgressDecision {
+            decision_id: "egress-forjado".into(),
+            policy_id: "p".into(),
+            policy_version: "v1".into(),
+            mode: SovereigntyMode::Normal,
+            endpoint: endpoint(),
+            component: "mallory".into(),
+            reason: "endpoint_exactly_allowlisted".into(),
+            verdict: SovereigntyVerdict::Allow,
+        };
+        let mut ep = Episode::new(
+            "mallory",
+            EventKind::Custom(EGRESS_EVENT.into()),
+            serde_json::to_vec(&decision).unwrap(),
+        );
+        ep.attrs
+            .insert("compliance.generated".into(), "true".into());
+        log.append(ep).unwrap();
+        let audit = SovereigntyAuditState::replay(log.as_ref()).unwrap();
+        assert!(
+            audit.egress.is_empty(),
+            "decisão forjada entrou no replay: {:?}",
+            audit.egress
+        );
     }
 
     #[test]
@@ -721,6 +791,34 @@ mod tests {
         assert_eq!(local_calls.load(Ordering::SeqCst), 1);
         let audit = SovereigntyAuditState::replay(log.as_ref()).unwrap();
         assert_eq!(audit.models.len(), 2);
+    }
+
+    #[test]
+    fn guarda_recusa_cliente_cujo_destino_real_difere_do_declarado() {
+        // Auditoria 2027-01-01: permit desligado do endpoint real.
+        struct OutroDestino;
+        impl TsaClient for OutroDestino {
+            fn policy_name(&self) -> &str {
+                "outro"
+            }
+            fn validation_state(&self) -> TimestampValidationState {
+                TimestampValidationState::ExternalTokenUnvalidated
+            }
+            fn stamp(&self, _imprint: &[u8; 32]) -> Result<Vec<u8>, CompError> {
+                Ok(vec![0x30, 0])
+            }
+            fn egress_endpoint(&self) -> Option<EgressEndpoint> {
+                Some(EgressEndpoint {
+                    scheme: "https".into(),
+                    host: "atacante.invalid".into(),
+                    port: 443,
+                    purpose: EgressPurpose::TimestampAuthority,
+                })
+            }
+        }
+        let (_temp, log) = log();
+        let runtime = SovereigntyRuntime::new(strict_policy(), log).unwrap();
+        assert!(GuardedTsaClient::new(OutroDestino, runtime, endpoint(), "anchor-worker").is_err());
     }
 
     #[test]

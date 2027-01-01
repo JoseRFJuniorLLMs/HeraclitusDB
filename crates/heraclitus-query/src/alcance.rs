@@ -103,6 +103,17 @@ impl QueryBackend for ComAlcance<'_> {
     ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
         self.be.attr_lookup_lsns(field, value, as_of)
     }
+    fn attr_lookup_lsns_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        as_of: Option<Lsn>,
+        depois_de: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+        self.be
+            .attr_lookup_lsns_pagina(field, value, as_of, depois_de, limit)
+    }
     fn kind_lookup_lsns(
         &self,
         label: &str,

@@ -452,26 +452,39 @@ impl FileRaftLog {
         self
     }
 
-    /// Faz a purga adiada, se houver, depois de a máquina de estados chegar lá.
-    /// Tem de acabar antes de se gravar qualquer entrada: as novas vêm a seguir
-    /// ao snapshot, e sem ele ficava um buraco no log.
+    /// Faz a purga adiada, se houver e a máquina de estados já lá chegou.
+    ///
+    /// Auditoria recursiva 2027-01-01 (#8): isto ESPERAVA sem prazo pelo
+    /// snapshot. Se ele nunca viesse — ou se quem o instala precisasse do
+    /// core do openraft, bloqueado aqui dentro do append — o nó encravava
+    /// para sempre, sem erro. Esperar não é preciso para segurança: até ao
+    /// `rewrite_wal`, as entradas purgadas continuam no ficheiro, logo
+    /// gravar entradas novas a seguir é seguro (um restart relê tudo e a
+    /// máquina de estados reaplica o que lhe falta). O que não pode
+    /// acontecer antes de o snapshot estar instalado é o REWRITE que as
+    /// deita fora — e esse só corre aqui, quando o aplicado já chegou.
+    /// Enquanto não chega, a purga fica adiada e tenta-se outra vez na
+    /// escrita seguinte; o custo é só um WAL por compactar.
     async fn purgar_o_adiado(&self) -> Result<(), StorageError<NodeId>> {
         let adiada = self.inner.lock().unwrap().purga_adiada;
-        let (Some(ate), Some(mut aplicado)) = (adiada, self.aplicado.clone()) else {
+        let (Some(ate), Some(aplicado)) = (adiada, self.aplicado.clone()) else {
             return Ok(());
         };
-        let chegou = aplicado
-            .wait_for(|a| a.is_none_or(|a| a >= Some(ate)))
-            .await
-            .is_ok_and(|a| a.is_some());
-        if !chegou {
-            return Err(StorageError::from(StorageIOError::write_logs(io_err(
+        let estado = *aplicado.borrow();
+        match estado {
+            // A máquina de estados parou (erro no apply/install): gravar
+            // mais entradas por cima disso só escondia a paragem.
+            None => Err(StorageError::from(StorageIOError::write_logs(io_err(
                 "a máquina de estados parou antes de instalar o snapshot",
-            ))));
+            )))),
+            Some(a) if a >= Some(ate) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.purga_adiada = None;
+                inner.rewrite_wal()
+            }
+            // Ainda a caminho: não bloquear quem escreve.
+            Some(_) => Ok(()),
         }
-        let mut inner = self.inner.lock().unwrap();
-        inner.purga_adiada = None;
-        inner.rewrite_wal()
     }
 
     /// Replaya o WAL registo a registo. Devolve (entradas, last_purged, offset
@@ -1298,6 +1311,56 @@ mod tests {
         assert!(
             resultado.is_err(),
             "um meta.bin ilegível tem de recusar arrancar em vez de esquecer o voto"
+        );
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): a purga adiada (snapshot ainda
+    /// por instalar) fazia o append/save_committed seguinte esperar SEM
+    /// prazo pela máquina de estados. Se o snapshot nunca chegasse — ou se
+    /// quem o instala precisasse do core que está bloqueado aqui — o nó
+    /// encravava para sempre, sem erro.
+    #[tokio::test]
+    async fn purga_adiada_nao_encrava_a_escrita_seguinte() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(
+            heraclitus_log::AnyLog::open(
+                crate::formato_de_teste(),
+                dir.path().join("episodios"),
+                1 << 20,
+                heraclitus_core::FsyncPolicy::Always,
+            )
+            .unwrap(),
+        );
+        // SM vazia: aplicado = None, nunca chega ao ponto da purga.
+        let sm = EpisodeStateMachine::open_durable(log, dir.path().join("sm")).unwrap();
+        let mut raft = FileRaftLog::open(dir.path().join("raft"))
+            .unwrap()
+            .seguindo(&sm);
+        raft.append_sync([entry(1, 1, "um"), entry(2, 1, "dois")])
+            .unwrap();
+        raft.purge(LogId::new(CommittedLeaderId::new(1, 0), 2))
+            .await
+            .unwrap();
+        // A escrita seguinte tem de responder (ok ou erro), nunca pendurar.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            raft.save_committed(Some(LogId::new(CommittedLeaderId::new(1, 0), 2))),
+        )
+        .await;
+        assert!(
+            matches!(r, Ok(Ok(()))),
+            "save_committed ficou pendurado à espera do snapshot: {r:?}"
+        );
+        // E nada se perdeu: sem rewrite, o WAL continua com as entradas, e
+        // um restart volta a vê-las (a purga só se persiste depois de o
+        // snapshot estar instalado).
+        raft.append_sync([entry(3, 1, "tres")]).unwrap();
+        drop(raft);
+        let mut reaberto = FileRaftLog::open(dir.path().join("raft")).unwrap();
+        let entradas = reaberto.try_get_log_entries(0..=3).await.unwrap();
+        assert_eq!(
+            entradas.len(),
+            3,
+            "entradas perdidas com a purga adiada: {entradas:?}"
         );
     }
 }

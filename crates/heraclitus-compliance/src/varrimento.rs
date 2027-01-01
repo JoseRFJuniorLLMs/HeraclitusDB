@@ -80,3 +80,22 @@ where
     }
     Ok(())
 }
+
+/// Um episódio só é do motor de compliance se vier do agente interno E
+/// trouxer a marca de gerado. Auditoria 2027-01-01: os replays confiavam
+/// só no `kind` + atributo `compliance.generated`, ambos escolhíveis por
+/// quem escreve no log cru — um append forjava LegalHoldRelease, decisão
+/// de egress Allow ou âncora. O servidor já recusa estes namespaces no
+/// append externo (`is_compliance_reserved`); isto é a defesa em
+/// profundidade no replay, para logs escritos por outros caminhos
+/// (intake, réplica, ficheiro restaurado). Não é uma assinatura: quem tem
+/// escrita crua no log pode imitar o agente — fechar isso exige assinar
+/// os episódios derivados, que é trabalho de formato, não deste filtro.
+pub(crate) fn e_episodio_de_compliance(episode: &Episode) -> bool {
+    episode.agent_id == "gov-compliance"
+        && episode
+            .attrs
+            .get("compliance.generated")
+            .map(String::as_str)
+            == Some("true")
+}

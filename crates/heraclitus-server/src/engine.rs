@@ -239,6 +239,8 @@ const AUDIT_RESERVADO: &str =
     "os kinds AuditQuery/AuditAdmin/AuditDenied/IntegrityAlert e o agente heraclitus-audit são reservados à meta-auditoria";
 
 mod gravacao;
+#[cfg(feature = "replication")]
+pub(crate) use gravacao::episodio_por_gravar;
 pub use gravacao::{nome_da_base, Gravado, Pedido};
 #[cfg(feature = "search")]
 mod busca;
@@ -4082,6 +4084,37 @@ impl QueryBackend for Engine {
         Ok(Some(lsns))
     }
 
+    /// Auditoria 2027-01-01 #3: a página descodifica só `limit` postings
+    /// (streaming nos segmentos selados) sob o read-lock — o lookup completo
+    /// materializava o posting inteiro, com I/O, mesmo para `LIMIT 5`.
+    /// Mesmas guardas e mesmo `None` de `attr_lookup_lsns`.
+    fn attr_lookup_lsns_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        as_of: Option<Lsn>,
+        depois_de: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+        if value != value.trim() || !heraclitus_index_attr::valor_indexavel(value) {
+            return Ok(None);
+        }
+        if field == "_kind" && kind_fora_do_indice_attr(value) {
+            return Ok(None);
+        }
+        if self.attr_incompleto() {
+            return Ok(None);
+        }
+        let bound = as_of.unwrap_or_else(|| self.log.head());
+        let idx = self.attr.read().unwrap();
+        if !idx.conhece_campo(field) {
+            return Ok(None);
+        }
+        Ok(Some(
+            idx.lookup_pagina(field, value, depois_de, bound, limit),
+        ))
+    }
+
     fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
         // O(1) via o índice de offset por-LSN do log (seek directo).
         self.log.read(lsn)
@@ -6958,6 +6991,50 @@ mod tests {
             "o documento com o melhor BM25 do corpus foi cortado antes do reranker \
              ({} candidatos devolvidos)",
             ids.len()
+        );
+    }
+
+    /// Auditoria recursiva 2027-01-01 (#7): RECALL com k acima de 200
+    /// devolvia 200 em silêncio, e RECALL AS OF devolvia vazio havendo
+    /// matches antigos — os canais pediam sempre RECALL_N e o over-fetch
+    /// do AS OF marcava "esgotado" à primeira volta.
+    #[cfg(feature = "search")]
+    #[test]
+    fn recall_acima_de_200_e_as_of_com_matches_antigos() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = engine_in(dir.path());
+        for i in 0..10 {
+            engine
+                .append(Episode::new(
+                    "ag",
+                    EventKind::Observation,
+                    format!("fraude antiga {i}").into_bytes(),
+                ))
+                .unwrap();
+        }
+        for i in 0..300 {
+            engine
+                .append(Episode::new(
+                    "ag",
+                    EventKind::Observation,
+                    format!("fraude fraude fraude nova {i}").into_bytes(),
+                ))
+                .unwrap();
+        }
+        let v = engine.recall("fraude", 300).unwrap();
+        assert_eq!(
+            v.as_array().unwrap().len(),
+            300,
+            "k=300 devolveu {} (teto silencioso)",
+            v.as_array().unwrap().len()
+        );
+        let antigo =
+            heraclitus_query::execute("RECALL (\"fraude\", 10) AS OF LSN 10", &engine).unwrap();
+        assert_eq!(
+            antigo.as_array().unwrap().len(),
+            10,
+            "AS OF LSN 10 devolveu {} havendo 10 matches antigos",
+            antigo.as_array().unwrap().len()
         );
     }
 

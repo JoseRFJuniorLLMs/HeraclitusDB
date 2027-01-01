@@ -388,6 +388,15 @@ impl SecureTsaClient {
 }
 
 impl TsaClient for SecureTsaClient {
+    fn egress_endpoint(&self) -> Option<crate::sovereignty::EgressEndpoint> {
+        Some(crate::sovereignty::EgressEndpoint {
+            scheme: "https".into(),
+            host: self.host.clone(),
+            port: self.port,
+            purpose: crate::sovereignty::EgressPurpose::TimestampAuthority,
+        })
+    }
+
     fn policy_name(&self) -> &str {
         &self.policy_name
     }

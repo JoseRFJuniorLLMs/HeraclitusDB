@@ -49,7 +49,15 @@ use std::sync::Arc;
 
 use tokio::sync::broadcast;
 
-const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
+/// Com limite (auditoria 2027-01-01): sem ele, um prefixo de comprimento
+/// forjado num payload adulterado pede alocação gigante e aborta o processo
+/// (falha de alocação não é erro recuperável em Rust). 512 MiB é o mesmo
+/// teto já imposto ao registo na leitura; payload legítimo nunca o passa.
+const BINCODE_CFG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Varint,
+    bincode::config::Limit<{ 512 * 1024 * 1024 }>,
+> = bincode::config::standard().with_limit::<{ 512 * 1024 * 1024 }>();
 pub const ENCRYPTED_FIELDS_ATTR: &str = "__heraclitus_encrypted_fields_v1";
 const SHREDDED_ATTR: &str = "__heraclitus_shredded";
 
