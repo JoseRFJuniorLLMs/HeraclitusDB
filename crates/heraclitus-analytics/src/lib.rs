@@ -38,6 +38,12 @@ pub enum AnalyticsError {
         rows: usize,
         bytes: usize,
     },
+    /// A consulta passou do orçamento de TEMPO desta chamada e foi cancelada.
+    /// Ao contrário de um `spawn_blocking`, o futuro de `collect()` é mesmo
+    /// cancelado ao ser largado, portanto o trabalho PARA (CPU volta a zero).
+    Timeout {
+        secs: u64,
+    },
 }
 
 impl std::fmt::Display for AnalyticsError {
@@ -51,6 +57,11 @@ impl std::fmt::Display for AnalyticsError {
                 "orçamento de materialização excedido ({limit}): {rows} linhas, \
                  ~{bytes} bytes — restrinja com `as_of` (AS OF LSN) para limitar \
                  a janela do log materializada"
+            ),
+            AnalyticsError::Timeout { secs } => write!(
+                f,
+                "a consulta passou do orçamento de {secs}s e foi cancelada; \
+                 reduza o trabalho (LIMIT, WHERE, AS OF) ou suba HERACLITUS_SQL_TIMEOUT_SECS"
             ),
         }
     }
@@ -73,6 +84,13 @@ pub(crate) fn kind_label(k: &EventKind) -> String {
 pub const DEFAULT_MAX_ROWS: usize = 5_000_000;
 /// Tecto por omissão (aproximado) de bytes residentes numa sessão de analytics.
 pub const DEFAULT_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+/// Orçamento de TEMPO por omissão de uma consulta `/sql`. Uma table function
+/// como `generate_series(1, 10^12)` não lê o log (os tetos de linhas/bytes não
+/// a travam) e é limitada por CPU: o único corte que funciona para essa classe
+/// é um limite de tempo COM cancelamento. Configurável por
+/// `HERACLITUS_SQL_TIMEOUT_SECS` na superfície REST.
+pub const DEFAULT_QUERY_TIMEOUT_SECS: u64 = 30;
 
 struct BoundedJson(Vec<u8>);
 impl std::io::Write for BoundedJson {
@@ -304,6 +322,22 @@ impl LogAnalytics {
     /// Executa SQL sobre `events` e devolve as linhas como `Vec` de objetos
     /// JSON (uma chave por coluna). A fonte é imutável — isto é read-only.
     pub async fn sql(&self, query: &str) -> Result<Vec<serde_json::Value>, AnalyticsError> {
+        self.sql_within(
+            query,
+            std::time::Duration::from_secs(DEFAULT_QUERY_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    /// Como [`Self::sql`], mas com um orçamento de TEMPO explícito por consulta.
+    /// O `collect()` corre dentro de um `tokio::time::timeout`: ao estourar, o
+    /// futuro é largado e o DataFusion PARA de executar (stream cancelado), em
+    /// vez de continuar a queimar um núcleo em segundo plano.
+    pub async fn sql_within(
+        &self,
+        query: &str,
+        budget: std::time::Duration,
+    ) -> Result<Vec<serde_json::Value>, AnalyticsError> {
         // SÓ leitura, imposto (não só documentado): sem SQLOptions, o `sql()`
         // do DataFusion aceita DDL/DML/statements — p.ex. `CREATE EXTERNAL
         // TABLE ... LOCATION '/qualquer/ficheiro'` lia ficheiros arbitrários do
@@ -318,12 +352,18 @@ impl LogAnalytics {
             .await
             .map_err(|e| AnalyticsError::Sql(e.to_string()))?;
         // Push the output bound into the plan before execution/collection.
-        let batches = df
+        let planned = df
             .limit(0, Some(10_001))
-            .map_err(|e| AnalyticsError::Sql(e.to_string()))?
-            .collect()
-            .await
             .map_err(|e| AnalyticsError::Sql(e.to_string()))?;
+        let batches = match tokio::time::timeout(budget, planned.collect()).await {
+            Ok(r) => r.map_err(|e| AnalyticsError::Sql(e.to_string()))?,
+            // Largar o futuro aqui cancela mesmo a execução do DataFusion.
+            Err(_) => {
+                return Err(AnalyticsError::Timeout {
+                    secs: budget.as_secs(),
+                })
+            }
+        };
         if batches.iter().map(|b| b.num_rows()).sum::<usize>() > 10_000 {
             return Err(AnalyticsError::Budget {
                 limit: "output rows=10000; add LIMIT".into(),
@@ -423,6 +463,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pais[0]["parents_json"], "[]");
+    }
+
+    /// Orçamento de TEMPO: uma table function cara (`generate_series`) é
+    /// CPU-bound e não lê o log, por isso os tetos de linhas/bytes não a
+    /// travam. Só um limite de tempo COM cancelamento a corta. Sem o
+    /// `sql_within` a consulta corria até ao limite externo de 30s (um núcleo
+    /// queimado por pedido); agora um orçamento curto corta-a depressa, o
+    /// trabalho é cancelado e a sessão continua utilizável.
+    #[tokio::test]
+    async fn consulta_cara_respeita_o_orcamento_de_tempo_e_e_cancelada() {
+        let _sessoes = SESSOES_DE_TESTE.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        log.append(Episode::new("a", EventKind::Observation, b"x".to_vec()))
+            .unwrap();
+        let a = LogAnalytics::from_log(&log, None).unwrap();
+
+        let inicio = std::time::Instant::now();
+        let r = a
+            .sql_within(
+                "SELECT COUNT(*) FROM generate_series(1, 1000000000000) AS t(v)",
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        let decorrido = inicio.elapsed();
+        assert!(
+            matches!(r, Err(AnalyticsError::Timeout { .. })),
+            "esperava Timeout, veio {r:?}"
+        );
+        assert!(
+            decorrido < std::time::Duration::from_secs(5),
+            "o corte demorou {decorrido:?}; o orçamento de tempo não foi respeitado"
+        );
+
+        // A sessão não ficou presa: uma consulta normal ainda responde.
+        let ok = a.sql("SELECT COUNT(*) AS n FROM events").await.unwrap();
+        assert_eq!(ok[0]["n"], 1);
     }
 
     /// ADMISSION CONTROL: o scan era janelado mas as colunas ACUMULAM ao longo

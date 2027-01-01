@@ -1431,6 +1431,18 @@ const SQL_MAX_BYTES: usize = heraclitus_analytics::DEFAULT_MAX_BYTES;
 #[cfg(feature = "analytics")]
 const SQL_MAX_CONCURRENT: usize = 2;
 
+/// Orçamento de tempo de UM `POST /sql`, em segundos. `HERACLITUS_SQL_TIMEOUT_SECS`
+/// sobrepõe-se ao default (`heraclitus_analytics::DEFAULT_QUERY_TIMEOUT_SECS`),
+/// preso a [1, 300]: um valor absurdo (0 ou enorme) não desliga a protecção.
+#[cfg(feature = "analytics")]
+fn sql_timeout_secs() -> u64 {
+    std::env::var("HERACLITUS_SQL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 300))
+        .unwrap_or(heraclitus_analytics::DEFAULT_QUERY_TIMEOUT_SECS)
+}
+
 /// Núcleo testável de `POST /sql`: materializa o log em `spawn_blocking` (nunca
 /// no executor async) e corre o SQL no DataFusion. Erro de SQL do utilizador =
 /// 400; falha interna (scan/join) = 500; orçamento excedido = 413.
@@ -1462,17 +1474,33 @@ async fn run_sql(
         ),
     })?;
 
-    // Aqui o timeout é eficaz: `analytics.sql` é um futuro async, que ao ser
-    // largado é mesmo cancelado (ao contrário do `spawn_blocking` acima).
-    let rows = tokio::time::timeout(std::time::Duration::from_secs(30), analytics.sql(&query))
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::REQUEST_TIMEOUT,
-                "timeout executando SQL".to_string(),
-            )
-        })?
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("sql: {e}")))?;
+    // Orçamento de TEMPO por consulta, configurável e COM cancelamento real: o
+    // `sql_within` corre o `collect()` dentro de um timeout, e ao estourar o
+    // futuro é largado e o DataFusion para (medido: o núcleo volta a 0). Uma
+    // table function cara (p.ex. `generate_series(1, 10^12)`) é CPU-bound e não
+    // lê o log, logo os tetos de linhas/bytes não a travam — só o tempo trava.
+    // O `timeout` externo aqui é só uma rede de segurança (budget + folga).
+    let budget = std::time::Duration::from_secs(sql_timeout_secs());
+    let rows = tokio::time::timeout(
+        budget + std::time::Duration::from_secs(5),
+        analytics.sql_within(&query, budget),
+    )
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            "timeout executando SQL".to_string(),
+        )
+    })?
+    .map_err(|e| match e {
+        heraclitus_analytics::AnalyticsError::Timeout { .. } => {
+            (StatusCode::REQUEST_TIMEOUT, e.to_string())
+        }
+        heraclitus_analytics::AnalyticsError::Budget { .. } => {
+            (StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
+        }
+        other => (StatusCode::BAD_REQUEST, format!("sql: {other}")),
+    })?;
 
     if rows.len() > 10_000 {
         return Err((
