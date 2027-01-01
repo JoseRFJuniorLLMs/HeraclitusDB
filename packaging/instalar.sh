@@ -78,8 +78,18 @@ fi
 
 # ── O pacote ─────────────────────────────────────────────────────────────────
 
+# Em máquinas endurecidas o /tmp não deixa rodar programas, e o pacote é testado
+# antes de se instalar.
+roda() {
+  printf '#!/bin/sh\nexit 0\n' > "$1/teste" && chmod +x "$1/teste" && "$1/teste" 2>/dev/null
+}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
+if ! roda "$tmp"; then
+  rm -rf "$tmp"
+  tmp=$(TMPDIR=/var/tmp mktemp -d)
+  roda "$tmp" || falhe "nem /tmp nem /var/tmp deixam rodar programas; rode com TMPDIR numa pasta que deixe"
+fi
 
 if [ -n "$arquivo" ]; then
   [ -f "$arquivo" ] || falhe "$arquivo não existe"
