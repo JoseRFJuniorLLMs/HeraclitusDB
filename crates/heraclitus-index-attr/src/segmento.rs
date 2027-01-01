@@ -274,7 +274,7 @@ impl Seccoes {
     }
 
     fn exacta(&mut self, campo: &str, valor: &str, postings: &[Lsn]) {
-        if self.exact_count % PASSO_ESPARSO == 0 {
+        if self.exact_count.is_multiple_of(PASSO_ESPARSO) {
             let onde = self.exact.len() as u64;
             self.esparso_exact
                 .push((campo.to_owned(), valor.to_owned(), onde));
@@ -288,7 +288,7 @@ impl Seccoes {
     }
 
     fn numerica(&mut self, campo: &str, codificado: u64, postings: &[Lsn]) {
-        if self.numeric_count % PASSO_ESPARSO == 0 {
+        if self.numeric_count.is_multiple_of(PASSO_ESPARSO) {
             let onde = self.numeric.len() as u64;
             self.esparso_numeric
                 .push((campo.to_owned(), codificado, onde));

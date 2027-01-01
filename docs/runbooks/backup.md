@@ -57,18 +57,10 @@ nada. O `heraclitus-auditor` já o guarda no seu `heraclitus-auditor.json`.
 | `backup verify` | em cada cópia |
 | restore de ensaio, até responder a uma consulta | todos os meses |
 
-Linux, com o `cron`:
+Com o `cron`:
 
 ```text
 0 2 * * *  root  heraclitus backup create /var/lib/heraclitusdb --to /copias/dados --incremental
-```
-
-Windows, com o Agendador de Tarefas:
-
-```powershell
-$h = "$env:ProgramFiles\HeraclitusDB\heraclitus.exe"
-$a = New-ScheduledTaskAction -Execute $h -Argument "backup create `"$env:ProgramData\HeraclitusDB\data`" --to E:\copias\dados --incremental"
-Register-ScheduledTask HeraclitusBackup -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 2am) -User SYSTEM
 ```
 
 ## O que ainda não existe
