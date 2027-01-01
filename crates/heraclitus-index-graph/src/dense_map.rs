@@ -21,7 +21,7 @@
 //! informação que o `backward` já tem.
 //!
 //! Agora o forward é uma tabela de endereçamento aberto própria: um
-//! `Vec<u32>` de slots (id denso, ou `VAZIO`), capacidade potência de 2 e
+//! `Vec<u32>` de slots (id denso + 1, ou `VAZIO`), capacidade potência de 2 e
 //! fator de carga ≤ 0,7. A comparação de identidade faz-se contra
 //! `backward[slot]`, por isso o slot só precisa dos 4 B do id denso:
 //! 4 / 0,7 ≈ 5,7 B/registo no pior caso de carga cheia (até ~11 B logo após
@@ -29,13 +29,24 @@
 //! crescimento a 1,5× — ver `crescer_vec`), o mapa inteiro fica em
 //! ~24–30 B/registo, contra ~45–67 B/registo da versão com `HashMap`
 //! (conforme a folga das capacidades no momento da medição).
+//!
+//! # Crescer sem parar quem escreve
+//!
+//! Duplicar a tabela de uma vez só recalcula o slot de todos os eventos, com o
+//! lock de escrita na mão: uma pausa que cresce com a base. Por isso a tabela
+//! seguinte enche-se aos poucos, uns ids a cada inserção, enquanto a atual
+//! continua a responder; quando fica completa, toma o lugar dela.
 
 use heraclitus_core::EventId;
 use std::sync::Arc;
 
-/// Slot vazio da tabela forward. É também a razão de os ids densos terem de
-/// ficar abaixo de `u32::MAX`: esse valor nunca é um id válido.
-const VAZIO: u32 = u32::MAX;
+/// Slot vazio da tabela forward; um ocupado guarda o id denso + 1. Com zero a
+/// dizer "vazio", o sistema entrega a tabela nova já limpa, sem a percorrer.
+/// É também a razão de os ids densos terem de ficar abaixo de `u32::MAX`.
+const VAZIO: u32 = 0;
+
+/// Abaixo disto, duplicar a tabela de uma vez só é mais barato do que notar.
+const MIN_AOS_POUCOS: usize = 1 << 12;
 
 /// Crescimento a 1,5× em vez dos 2× do `Vec::push`.
 ///
@@ -77,11 +88,15 @@ fn hash_evento(id: &EventId) -> u64 {
 /// Menor capacidade (potência de 2) cuja carga máxima de 0,7 comporta `n`
 /// entradas; 0 para `n == 0` (mapa vazio não aloca tabela).
 fn capacidade_slots(n: usize) -> usize {
+    capacidade_com_carga(n, 7)
+}
+
+fn capacidade_com_carga(n: usize, decimos: usize) -> usize {
     if n == 0 {
         return 0;
     }
     // ceil(n / 0,7) sem floats: ceil(10n / 7).
-    (n * 10).div_ceil(7).max(8).next_power_of_two()
+    (n * 10).div_ceil(decimos).max(8).next_power_of_two()
 }
 
 /// Sondagem linear a partir do hash. Termina sempre: a carga ≤ 0,7 garante
@@ -94,10 +109,10 @@ fn procurar(slots: &[u32], backward: &[EventId], id: &EventId) -> Option<u32> {
     let mascara = slots.len() - 1;
     let mut i = (hash_evento(id) as usize) & mascara;
     loop {
-        let denso = slots[i];
-        if denso == VAZIO {
+        if slots[i] == VAZIO {
             return None;
         }
+        let denso = slots[i] - 1;
         if backward[denso as usize] == *id {
             return Some(denso);
         }
@@ -115,8 +130,8 @@ fn inserir_slot(slots: &mut [u32], backward: &[EventId], id: &EventId, denso: u3
     let mut i = (hash_evento(id) as usize) & mascara;
     loop {
         let atual = slots[i];
-        if atual == VAZIO || backward[atual as usize] == *id {
-            slots[i] = denso;
+        if atual == VAZIO || backward[atual as usize - 1] == *id {
+            slots[i] = denso + 1;
             return;
         }
         i = (i + 1) & mascara;
@@ -129,6 +144,10 @@ pub struct DenseEntityMap {
     /// Forward: slots de endereçamento aberto com ids densos (ou [`VAZIO`]).
     /// Comprimento sempre potência de 2 (ou 0), carga ≤ 0,7.
     slots: Vec<u32>,
+    /// A tabela seguinte, com o dobro, já com os ids `0..passados`. Vazia
+    /// quando não está nenhuma a encher.
+    seguinte: Vec<u32>,
+    passados: usize,
     /// Backward: `backward[id_denso] == EventId`, em ordem de inserção.
     backward: Vec<EventId>,
 }
@@ -142,29 +161,65 @@ impl DenseEntityMap {
     /// o `backward` (16 B por posição reservada).
     pub fn resident_bytes(&self) -> u64 {
         use heraclitus_core::memoria::de_vec;
-        de_vec::<u32>(self.slots.capacity()) + de_vec::<EventId>(self.backward.capacity())
+        de_vec::<u32>(self.slots.capacity() + self.seguinte.capacity())
+            + de_vec::<EventId>(self.backward.capacity())
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             slots: vec![VAZIO; capacidade_slots(capacity)],
             backward: Vec::with_capacity(capacity),
+            ..Self::default()
         }
     }
 
-    /// Garante tabela para `n` entradas à carga ≤ 0,7, reconstruindo os
-    /// slots a partir do `backward` quando é preciso crescer (a tabela
-    /// duplica; o rehash é O(n) e amortizado pelas inserções seguintes).
+    /// Garante tabela para `n` entradas à carga ≤ 0,7. Numa tabela grande só
+    /// trabalha de uma vez se `crescer_aos_poucos` não tiver chegado a tempo.
     fn garantir_slots(&mut self, n: usize) {
         let precisa = capacidade_slots(n);
         if precisa <= self.slots.len() {
             return;
         }
-        let mut slots = vec![VAZIO; precisa];
-        for (i, ev) in self.backward.iter().enumerate() {
-            inserir_slot(&mut slots, &self.backward, ev, i as u32);
+        if self.seguinte.len() < precisa {
+            self.seguinte = vec![VAZIO; precisa];
+            self.passados = 0;
         }
-        self.slots = slots;
+        self.passar(usize::MAX);
+    }
+
+    /// A partir de 0,6 de carga, cada inserção passa 8 ids para a tabela
+    /// seguinte: completa-se antes dos 0,7 (0,6 × 8/7 = 0,686).
+    fn crescer_aos_poucos(&mut self) {
+        if self.seguinte.is_empty() {
+            let cheia = self.slots.len() >= MIN_AOS_POUCOS
+                && self.backward.len() * 10 >= self.slots.len() * 6;
+            if !cheia {
+                return;
+            }
+            self.seguinte = vec![VAZIO; self.slots.len() * 2];
+            self.passados = 0;
+        }
+        self.passar(8);
+    }
+
+    fn passar(&mut self, quantos: usize) {
+        let ate = self
+            .passados
+            .saturating_add(quantos)
+            .min(self.backward.len());
+        for i in self.passados..ate {
+            inserir_slot(
+                &mut self.seguinte,
+                &self.backward,
+                &self.backward[i],
+                i as u32,
+            );
+        }
+        self.passados = ate;
+        if ate == self.backward.len() {
+            self.slots = std::mem::take(&mut self.seguinte);
+            self.passados = 0;
+        }
     }
 
     /// Allocate (or return the existing) contiguous dense id for `event_id`.
@@ -175,8 +230,8 @@ impl DenseEntityMap {
             return id;
         }
         assert!(
-            self.backward.len() < VAZIO as usize,
-            "ids densos esgotados: u32::MAX é o slot vazio"
+            self.backward.len() < u32::MAX as usize,
+            "ids densos esgotados"
         );
         // Crescer ANTES de empurrar: o rehash reconstrói a partir do
         // `backward` actual, e o evento novo entra depois, uma só vez.
@@ -185,6 +240,7 @@ impl DenseEntityMap {
         crescer_vec(&mut self.backward);
         self.backward.push(event_id);
         inserir_slot(&mut self.slots, &self.backward, &event_id, id);
+        self.crescer_aos_poucos();
         id
     }
 
@@ -217,17 +273,18 @@ impl DenseEntityMap {
     /// `collect` para `HashMap` da implementação anterior fazia — e `len()`
     /// continua a contar todas as posições.
     pub fn from_events(events: Vec<EventId>) -> Self {
-        assert!(
-            events.len() < VAZIO as usize,
-            "ids densos esgotados: u32::MAX é o slot vazio"
-        );
-        let mut slots = vec![VAZIO; capacidade_slots(events.len())];
+        assert!(events.len() < u32::MAX as usize, "ids densos esgotados");
+        // Já com folga abaixo dos 0,6: as primeiras escritas depois de um
+        // arranque não podem apanhar a tabela a ter de crescer de uma vez.
+        let folga = usize::from(!events.is_empty());
+        let mut slots = vec![VAZIO; capacidade_com_carga(events.len() + folga, 6)];
         for (i, ev) in events.iter().enumerate() {
             inserir_slot(&mut slots, &events, ev, i as u32);
         }
         Self {
             slots,
             backward: events,
+            ..Self::default()
         }
     }
 
@@ -367,11 +424,48 @@ mod tests {
         }
         assert_eq!(m.len(), ids.len());
         assert_eq!(m.lookup_id(&ausente), None);
-        // A estimativa acompanha as capacidades reais das duas alocações.
+        // A estimativa acompanha as capacidades reais das alocações.
+        let slots = m.slots.capacity() + m.seguinte.capacity();
         assert_eq!(
             m.resident_bytes(),
-            (m.slots.capacity() * 4 + m.backward.capacity() * 16) as u64
+            (slots * 4 + m.backward.capacity() * 16) as u64
         );
+    }
+
+    /// Crescer a tabela era uma inserção a recalcular o slot de todos os
+    /// eventos: a pausa que crescia com a base. Agora nenhuma inserção passa
+    /// mais de 8, mesmo a que vem logo a seguir a um arranque.
+    #[test]
+    fn nenhuma_insercao_recalcula_a_tabela_toda() {
+        let mut m = DenseEntityMap::new();
+        let mut ids = Vec::new();
+        let inserir = |m: &mut DenseEntityMap, ids: &mut Vec<EventId>| {
+            let (antes, tabela) = (m.passados, m.slots.len());
+            ids.push(eid());
+            m.get_or_alloc(ids[ids.len() - 1]);
+            let passou = match m.slots.len() == tabela {
+                true => m.passados.saturating_sub(antes),
+                false => m.len() - antes, // completou-se nesta inserção
+            };
+            assert!(
+                tabela < MIN_AOS_POUCOS || passou <= 8,
+                "uma inserção passou {passou} ids, com {} na tabela",
+                m.len()
+            );
+        };
+        for _ in 0..60_000 {
+            inserir(&mut m, &mut ids);
+        }
+        for n in [3_000, 9_900, 20_000, 39_000, 45_000, 60_000] {
+            let mut m = DenseEntityMap::from_events(ids[..n].to_vec());
+            let mut vistos = ids[..n].to_vec();
+            for _ in 0..n {
+                inserir(&mut m, &mut vistos);
+            }
+            for (i, id) in vistos.iter().enumerate() {
+                assert_eq!(m.lookup_id(id), Some(i as u32));
+            }
+        }
     }
 
     /// `from_events` (restore) reproduz o mapa original e, com um evento

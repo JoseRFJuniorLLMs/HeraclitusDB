@@ -406,13 +406,15 @@ impl Engine {
             let feito = log.descartar(&fora)?;
             // Os índices em disco também têm o conteúdo.
             {
+                let _vez = self.vez_das_views.lock().unwrap_or_else(|e| e.into_inner());
                 let mut views = self.views.lock().unwrap();
                 views.refazer_as_marcadas(&self.log)?;
             }
-            let sujo = self.attr.read().unwrap().por_limpar();
-            sujo.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
             self.checkpoint_views()?;
             self.checkpoint_attr()?;
+            // Só agora: uma selagem começada antes da ordem já acabou.
+            let sujos = self.attr.read().unwrap().por_limpar();
+            sujos.correr(|velho, novo| self.attr.write().unwrap().trocar(velho, novo))?;
             Ok(Some(feito))
         })();
         // Suspensões levantadas, ficheiros que alguém ainda lia e erros: da próxima.
