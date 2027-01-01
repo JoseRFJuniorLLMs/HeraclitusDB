@@ -28,7 +28,7 @@ async fn pedir(rest: &str, quem: &str) -> Option<(u16, String)> {
         base64::engine::general_purpose::STANDARD.encode(format!("{quem}:{}", token(quem)))
     };
     let pedido = format!(
-        "GET /stats HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Basic {basic}\r\n\r\n"
+        "GET /stats HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Basic {basic}\r\n\r\n"
     );
     s.write_all(pedido.as_bytes()).await.ok()?;
     let mut r = String::new();

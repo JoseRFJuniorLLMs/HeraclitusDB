@@ -6,7 +6,7 @@ use comum::*;
 async fn pedir(addr: &str, caminho: &str) -> (u16, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let p = format!("GET {caminho} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    let p = format!("GET {caminho} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n");
     c.write_all(p.as_bytes()).await.unwrap();
     let mut r = String::new();
     c.read_to_string(&mut r).await.unwrap();
