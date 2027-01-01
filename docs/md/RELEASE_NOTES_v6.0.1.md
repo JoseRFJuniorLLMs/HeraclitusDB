@@ -46,6 +46,12 @@ Quem atualiza sem ter `[client_limits]` na configuração passa a ter estes limi
 Para gravar mais do que isso com uma credencial só, envie em lotes ou suba `requests_per_second`. Zero é sem
 limite.
 
+## Licença dos clientes
+
+Os clientes de Java, .NET, Node, Go e Python passam da GPL 2.0 para a Apache 2.0: uma aplicação de código fechado
+pode usá-los sem abrir o código dela. O banco, o cliente de Rust e o `python-embedded`, que leva o banco dentro,
+continuam na GPL 2.0. Os clientes que saíram com a 6.0.0 continuam como estavam.
+
 ## Voltar à 6.0.0
 
 A base abre na 6.0.0. Se estiver cifrada, a 6.0.0 refaz o índice a partir do histórico no primeiro arranque e volta
