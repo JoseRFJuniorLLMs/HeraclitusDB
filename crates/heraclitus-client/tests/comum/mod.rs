@@ -4,7 +4,9 @@
 use heraclitus_client::Client;
 use heraclitus_core::{AccessCredential, AccessRole, AccessScope, FsyncPolicy, HeraclitusConfig};
 use heraclitus_proof::ChavePublica;
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub fn token(quem: &str) -> String {
@@ -17,6 +19,21 @@ pub fn cred(quem: &str, papel: AccessRole, scopes: Option<Vec<AccessScope>>) -> 
         token_blake3: blake3::hash(token(quem).as_bytes()).to_hex().to_string(),
         roles: vec![papel],
         scopes,
+    }
+}
+
+/// Um endereço local que nenhum outro teste deste processo recebeu. Entre
+/// escolher o porto e o servidor o ocupar, o sistema pode dá-lo ao teste do
+/// lado, e o cliente falava com o servidor errado.
+fn endereco_novo() -> String {
+    static DADOS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+    let mut dados = DADOS.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        if dados.insert(addr.port()) {
+            return addr.to_string();
+        }
     }
 }
 
@@ -44,8 +61,7 @@ impl Servidor {
     }
 
     async fn tentar(dir: &Path, config: HeraclitusConfig, prazo: Instant) -> Result<Self, String> {
-        let l = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
-        let [addr, rest, _] = l.map(|l| l.local_addr().unwrap().to_string());
+        let [addr, rest] = [0; 2].map(|_| endereco_novo());
         let config = HeraclitusConfig {
             data_dir: dir.join("data"),
             grpc_addr: addr.clone(),
