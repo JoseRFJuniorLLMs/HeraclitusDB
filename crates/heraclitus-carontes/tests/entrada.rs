@@ -484,6 +484,81 @@ async fn captura_do_postgresql() {
 
 /// Transações que se cruzam na mesma linha, e uma maior do que um lote e do que a
 /// janela de leitura, com o programa a cair a meio.
+/// O que já tinha saído do plano quando a leitura falhou não pode ir depois do
+/// que vinha atrás.
+#[tokio::test(flavor = "multi_thread")]
+async fn uma_leitura_que_falha_nao_troca_a_ordem() {
+    let Some(pg) = Pg::novo().await else {
+        eprintln!("SALTADO: esta máquina não tem o PostgreSQL");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    pg.sql(
+        "create role leitor login; create table contas (id int primary key, saldo int); \
+         insert into contas values (1, 0);",
+    )
+    .await;
+    let o = intake(&["postgres-sql", "contas:id"])
+        .stdout(Stdio::piped())
+        .output()
+        .await
+        .unwrap();
+    pg.sql(&String::from_utf8(o.stdout).unwrap()).await;
+    // Três lotes num plano só. A segunda leitura cai a meio, uma vez: a
+    // sequência não volta atrás com a transação.
+    const TOTAL: i64 = 2_500;
+    let passos: String = (1..=TOTAL)
+        .map(|i| format!("update contas set saldo = {i} where id = 1;\n"))
+        .collect();
+    pg.sql(&passos).await;
+    pg.sql(
+        "alter table heraclitus.outbox rename to fila; \
+         create sequence heraclitus.leituras; \
+         create function heraclitus.ler(t text) returns text language plpgsql \
+             stable security definer as $$ begin \
+             if nextval('heraclitus.leituras') = 1500 then raise exception 'caiu'; end if; \
+             return t; end $$; \
+         create view heraclitus.outbox as select id, uid, tx, at, heraclitus.ler(who) as who, \
+             rel, op, key, new, old, error from heraclitus.fila; \
+         grant usage on schema heraclitus to leitor; \
+         grant select, delete, update (error) on heraclitus.outbox to leitor;",
+    )
+    .await;
+
+    let s = Servidor::em(tmp.path(), config()).await;
+    let addr = format!("http://{}", s.addr);
+    let mut p = intake(&["postgres", "--server", &addr, "--interval-ms", "20"])
+        .env("HERACLITUS_PG_DSN", pg.dsn())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ate("a tabela de saída esvaziou", || async {
+        pg.sql("select count(*) from heraclitus.fila").await == "0"
+    })
+    .await;
+    assert_eq!(
+        pg.sql("select last_value >= 1500 from heraclitus.leituras")
+            .await,
+        "t",
+        "a leitura não chegou a falhar"
+    );
+    let mut c = s.como("chefe").await;
+    let h = c.query(r#"HISTORY("public.contas:1")"#).await.unwrap();
+    let saldos: Vec<_> = h["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let c: Value = serde_json::from_str(e["content"].as_str().unwrap()).unwrap();
+            c["new"]["saldo"].as_i64().unwrap()
+        })
+        .collect();
+    let fora = saldos.iter().zip(1..).find(|(a, b)| **a != *b);
+    assert_eq!((saldos.len() as i64, fora), (TOTAL, None));
+    p.kill().await.unwrap();
+    s.parar().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn as_versoes_entram_pela_ordem_em_que_aconteceram() {
     let Some(pg) = Pg::novo().await else {
