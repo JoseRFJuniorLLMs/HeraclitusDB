@@ -154,48 +154,9 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/rc-crash-run/logs/
 
-  # Esta versão é testada e entregue só em Linux: este trabalho está desligado, e a
-  # publicação não espera por ele.
-  windows:
-    if: false
-    runs-on: windows-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        completa: [false, true]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable action
-        with:
-          toolchain: 1.96.0
-      - name: Build, assemble, install as a service, update and remove
-        shell: powershell
-        env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
-          COMPLETA: ${{ matrix.completa }}
-          INPUT_VERSION: ${{ inputs.release_version }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $v = $(if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:INPUT_VERSION }).TrimStart('v')
-          $completa = $env:COMPLETA -eq 'true'
-          $recursos = if ($completa) { @('--features', 'heraclitus-server/full,heraclitus-cli/full') } else { @() }
-          cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-carontes -p heraclitus-witness -p heraclitus-author -p heraclitus-delivery -p heraclitus-private @recursos
-          if ($LASTEXITCODE -ne 0) { throw 'cargo build' }
-          $zip = .\windows\montar-pacote.ps1 -Programas target\release -Versao $v -Saida dist -Completa:$completa
-          .\windows\test_instalar.ps1 -Pacote $zip
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: windows-${{ matrix.completa }}
-          if-no-files-found: error
-          path: dist/
-
   # Nada se publica se uma edição falhar.
   publicar:
-    needs: linux
+    needs: [linux]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

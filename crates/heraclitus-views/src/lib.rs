@@ -121,13 +121,32 @@ pub mod ckpt {
         name: &str,
         value: &T,
     ) -> Result<(), HeraclitusError> {
+        save_com(dir, name, |w| escrever(w, value))
+    }
+
+    /// Um valor do corpo de um checkpoint, tal como `save` o escreve.
+    pub fn escrever<T: serde::Serialize + ?Sized>(
+        mut w: &mut dyn Write,
+        valor: &T,
+    ) -> Result<(), HeraclitusError> {
+        bincode::serde::encode_into_std_write(valor, &mut w, bincode::config::standard())
+            .map(|_| ())
+            .map_err(|e| HeraclitusError::Serialization(e.to_string()))
+    }
+
+    /// [`save`] para quem escreve o corpo aos pedaços, sem o ter inteiro num
+    /// instante só. Se `corpo` falhar, o checkpoint anterior fica como estava.
+    pub fn save_com(
+        dir: &Path,
+        name: &str,
+        corpo: impl FnOnce(&mut dyn Write) -> Result<(), HeraclitusError>,
+    ) -> Result<(), HeraclitusError> {
         let tmp = dir.join(format!("{name}.ckpt.tmp"));
         if let Some(chave) = chave_de(dir) {
             let f = std::fs::File::create(&tmp)?;
             let mut w =
                 SealedWriter::new(std::io::BufWriter::with_capacity(64 << 10, f), &chave, name)?;
-            bincode::serde::encode_into_std_write(value, &mut w, bincode::config::standard())
-                .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+            corpo(&mut w)?;
             w.terminar()?
                 .into_inner()
                 .map_err(|e| HeraclitusError::from(e.into_error()))?
@@ -135,19 +154,20 @@ pub mod ckpt {
         } else {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(&[0u8; CABECALHO])?;
-            let mut w = Contador {
-                inner: std::io::BufWriter::with_capacity(64 << 10, f),
-                crc: crc32fast::Hasher::new(),
-                bytes: 0,
-            };
-            bincode::serde::encode_into_std_write(value, &mut w, bincode::config::standard())
-                .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
-            w.flush()?;
-            let (crc, bytes) = (w.crc.finalize(), w.bytes);
-            let mut f = w
-                .inner
+            // O CRC por baixo do buffer: por cima, corria uma vez por campo.
+            let mut w = std::io::BufWriter::with_capacity(
+                64 << 10,
+                Contador {
+                    inner: f,
+                    crc: crc32fast::Hasher::new(),
+                    bytes: 0,
+                },
+            );
+            corpo(&mut w)?;
+            let w = w
                 .into_inner()
                 .map_err(|e| HeraclitusError::from(e.into_error()))?;
+            let (crc, bytes, mut f) = (w.crc.finalize(), w.bytes, w.inner);
             let mut cabeca = [0u8; CABECALHO];
             cabeca[..4].copy_from_slice(MAGIC);
             cabeca[4..6].copy_from_slice(&VERSAO.to_le_bytes());
@@ -282,6 +302,16 @@ pub mod ckpt {
     }
 }
 
+/// O estado de uma view num instante, por gravar. Enquanto se grava, a view
+/// continua a receber escritas.
+pub trait Fotografia: Send {
+    /// O último LSN que esta fotografia cobre.
+    fn watermark(&self) -> Lsn;
+    /// Grava em `dir` o que [`View::checkpoint`] gravaria no instante em que a
+    /// fotografia foi tirada.
+    fn gravar(self: Box<Self>, dir: &Path) -> Result<(), HeraclitusError>;
+}
+
 /// A materialized view over the log.
 fn is_agent_evidence(event: &Episode) -> bool {
     matches!(&event.kind, EventKind::Custom(kind) if kind == "AgentEvidence")
@@ -299,6 +329,22 @@ pub trait View: Send + Sync {
     /// Persist derived state (optional; views may be RAM-only).
     fn checkpoint(&self, _dir: &Path) -> Result<(), HeraclitusError> {
         Ok(())
+    }
+    /// Uma fotografia deste instante, tirada em tempo que não cresce com a
+    /// view, para gravar depois sem segurar as escritas. `None` (default) = esta
+    /// view só sabe gravar-se por inteiro, com [`checkpoint`](View::checkpoint).
+    fn fotografar(&self) -> Option<Box<dyn Fotografia>> {
+        None
+    }
+    /// [`fotografar`](View::fotografar) para quem tem a view atrás de um lock:
+    /// a fotografia volta lá buscar o que precisa, um pedaço de cada vez.
+    fn fotografar_partilhada(
+        _view: &std::sync::Arc<std::sync::RwLock<Self>>,
+    ) -> Option<Box<dyn Fotografia>>
+    where
+        Self: Sized,
+    {
+        None
     }
     /// Restaura o estado derivado persistido por [`checkpoint`](View::checkpoint).
     /// Devolve `true` se restaurou (o watermark persistido passa a ser válido) ou
@@ -597,7 +643,9 @@ impl ViewRegistry {
             // tanto para uma view vazia como para uma que já aplicou LSN 0.
             // Reiniciar antes do replay evita que views não idempotentes
             // acumulem esse evento em cada arranque.
-            if do_snapshot == 0 {
+            // Nem de um que vá à frente do log: com um corte de energia, a 4.1.0
+            // e as anteriores podiam deixá-lo assim, com registos que se perderam.
+            if do_snapshot == 0 || do_snapshot >= log.head() {
                 v.reset();
                 self.watermarks_vec[i] = 0;
                 self.watermarks.remove(&self.names[i]);
@@ -842,6 +890,34 @@ impl ViewRegistry {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Como [`checkpoint_view`](Self::checkpoint_view), mas só tira a
+    /// fotografia: quem chama larga o lock do registry, grava-a e diz como
+    /// correu em [`acabar_checkpoint`](Self::acabar_checkpoint). `None` = não
+    /// há nada por gravar, ou a view não sabe fotografar-se e já ficou gravada.
+    pub fn comecar_checkpoint(
+        &mut self,
+        i: usize,
+    ) -> Result<Option<Box<dyn Fotografia>>, HeraclitusError> {
+        let v = &self.views[i];
+        let por_gravar = self.dirty[i] || self.checkpoint_watermarks[i] != Some(v.watermark());
+        if self.nao_materializado || self.por_refazer[i] || !por_gravar {
+            return Ok(None);
+        }
+        let Some(fotografia) = v.fotografar() else {
+            return self.checkpoint_view(i).map(|_| None);
+        };
+        self.dirty[i] = false;
+        Ok(Some(fotografia))
+    }
+
+    /// A fotografia da view `i` foi gravada até `gravada`, ou falhou (`None`).
+    pub fn acabar_checkpoint(&mut self, i: usize, gravada: Option<Lsn>) {
+        match gravada {
+            Some(wm) => self.checkpoint_watermarks[i] = Some(wm),
+            None => self.dirty[i] = true,
+        }
     }
 
     /// Fecha uma ronda de checkpoints: grava o `watermarks.json`.

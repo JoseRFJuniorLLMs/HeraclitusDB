@@ -364,6 +364,14 @@ fn texto_stream<R: Read>(r: &mut R, resto: &mut u64) -> Option<String> {
 }
 
 impl Segmento {
+    pub(crate) fn nome(&self) -> String {
+        self.path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    }
+
     /// Sela o snapshot residente num ficheiro novo em `dir` e devolve o
     /// segmento pronto a consultar. Escrita tmp+rename+sync: um crash a meio
     /// deixa no máximo um `.tmp` órfão, nunca um segmento meio-escrito com
@@ -590,10 +598,10 @@ impl Segmento {
         Ok(Some(novo))
     }
 
-    /// O número que traz no nome.
-    pub(crate) fn seq(&self) -> Option<u64> {
-        let nome = self.path.file_stem()?.to_str()?;
-        nome.rsplit('_').next()?.parse().ok()
+    /// Nada do que está em `fora` chegou aqui.
+    pub(crate) fn marcar_limpo(&self, fora: &Intervalos) {
+        self.limpo
+            .store(saidos(fora, self.watermark), Ordering::Relaxed);
     }
 
     /// Uma consulta a este segmento já não se leu. O que ele respondeu pode não ser tudo.
