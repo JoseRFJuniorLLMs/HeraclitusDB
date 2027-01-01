@@ -19,8 +19,6 @@ anterior. A base abre sem conversão e a API não muda. Uma coisa muda de fábri
 - **`heraclitus verify` e uma pasta mexida.** Se alguém trocar ou apagar o arquivo que diz qual é o catálogo
   atual, nenhum registro se perde e a conferência lê tudo, mas saía com 0. Agora avisa e sai com 3, também
   quando foi em outro banco da mesma pasta. O código 1 continua a ser para o que não confere.
-- **Instalador e `/tmp`.** Em servidores que não deixam rodar programas em `/tmp`, a instalação parava com uma
-  mensagem que não dizia o motivo.
 - **Cliente de Python.** `shred` e `verify` desistiam aos 30 segundos numa base grande, embora o servidor
   terminasse o trabalho.
 
@@ -30,10 +28,10 @@ Quem atualiza sem ter `[client_limits]` na configuração passa a ter estes limi
 
 | Limite | Valor de fábrica |
 | --- | --- |
-| pedidos por segundo, por credencial | 500, com até 1.000 de uma vez |
+| pedidos por segundo, por credencial e em cada banco | 500, com até 1.000 de uma vez |
 | conexões por endereço | 256; as da própria máquina não contam |
 | conexões ao todo (já existia) | 4.096 |
-| pedidos ao mesmo tempo, por credencial (já existia) | 1.024 |
+| pedidos ao mesmo tempo, por credencial e em cada banco (já existia) | 1.024 |
 
 - **Um lote conta como um pedido.** A entrada do PostgreSQL grava milhares de registros por segundo com poucos
   pedidos, e não muda.
