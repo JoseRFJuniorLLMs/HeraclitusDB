@@ -1950,9 +1950,7 @@ impl AttrIndex {
         };
         let mut resto = Vec::new();
         r.read_to_end(&mut resto)?;
-        Ok(Some(lista_de_segmentos(&resto).and_then(|segmentos| {
-            snapshot.expand().map(|dados| (dados, segmentos))
-        })))
+        Ok(Some(snapshot.expand().zip(lista_de_segmentos(&resto))))
     }
 
     /// O mesmo snapshot, selado (ver [`heraclitus_views::ckpt`]). A tag faz as
