@@ -273,7 +273,8 @@ async fn cada_orgao_so_ve_e_so_grava_o_seu() {
     };
     write!(
         t,
-        "POST /content HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /content HTTP/1.1\r\nHost: {}\r\nAuthorization: Basic {basic}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        s.rest
     )
     .unwrap();
     let mut r = String::new();

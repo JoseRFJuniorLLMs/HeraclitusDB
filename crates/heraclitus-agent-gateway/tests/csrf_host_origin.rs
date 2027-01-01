@@ -92,16 +92,21 @@ async fn approve_cross_site_e_host_rebinding_sao_recusados() {
         "approve cross-site tem de ser recusado antes do handler"
     );
 
-    // DNS rebinding: Host do atacante a apontar para loopback.
-    let status = pedir(
-        api,
-        "GET /api/v1/agent/status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert_eq!(
-        status, 403,
-        "Host nao-loopback numa consola loopback tem de ser recusado"
-    );
+    // DNS rebinding: Host do atacante a apontar para loopback. Um nome que só
+    // começa por um endereço local também é dele.
+    for host in ["evil.example", "127.evil.example", "127.0.0.1.evil.example"] {
+        let status = pedir(
+            api,
+            &format!(
+                "GET /api/v1/agent/status HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "{host} numa consola loopback tem de ser recusado"
+        );
+    }
 
     // O caminho legítimo continua: Host loopback, sem Origin (curl) ou
     // same-origin (browser da própria consola).
