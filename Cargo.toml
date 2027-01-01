@@ -133,7 +133,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 metrics = "0.24"
 ulid = { version = "1", features = ["serde"] }
-toml = "0.8"
+toml = "1.1"
 rand = "0.8"
 proptest = "1"
 criterion = "0.5"
