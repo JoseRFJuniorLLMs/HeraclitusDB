@@ -32,8 +32,12 @@
 //! `out`/`inn`.
 
 use dashmap::DashMap;
-use heraclitus_core::{Episode, EventId, Lsn};
-use heraclitus_views::View;
+use heraclitus_core::memoria::de_vec;
+use heraclitus_core::{Episode, EventId, HeraclitusError, Lsn};
+use heraclitus_views::{ckpt, Fotografia, View};
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 pub mod adaptive; // M17: regras aprendidas de feedback (threshold tuning)
 pub mod decision; // M15: regras que agem (Action events no log)
@@ -83,6 +87,9 @@ pub struct GraphIndex {
     /// restore). Posições sem LSN conhecido guardam [`LSN_DESCONHECIDO`].
     lsn_por_denso: Vec<Lsn>,
     watermark: Lsn,
+    /// Bytes alocados pelas listas de `out` e `inn`, contados quando crescem:
+    /// somá-los percorrendo os mapas segurava as escritas.
+    bytes_arestas: u64,
 }
 
 impl GraphIndex {
@@ -130,21 +137,15 @@ impl GraphIndex {
     // devolver bitmaps vazios em silêncio.
 
     /// Bytes residentes, estimados pelas capacidades (ver
-    /// `heraclitus_core::memoria`). O(entradas): para amostragem periódica.
+    /// `heraclitus_core::memoria`).
     /// Sem pais, resume-se a `dense` (slots + backward) e ao vetor de LSNs;
     /// é essa a conta que o teste `memoria_por_indice` do servidor confere
     /// contra o alocador com desvio ≤ 20% em 5.000 episódios.
     pub fn resident_bytes(&self) -> u64 {
-        use heraclitus_core::memoria::{de_hashmap, de_vec};
-        let adjacencia = |mapa: &DashMap<EventId, Vec<EventId>>| {
-            de_hashmap::<EventId, Vec<EventId>>(mapa.capacity())
-                + mapa
-                    .iter()
-                    .map(|e| de_vec::<EventId>(e.value().capacity()))
-                    .sum::<u64>()
-        };
-        adjacencia(&self.out)
-            + adjacencia(&self.inn)
+        use heraclitus_core::memoria::de_hashmap;
+        de_hashmap::<EventId, Vec<EventId>>(self.out.capacity())
+            + de_hashmap::<EventId, Vec<EventId>>(self.inn.capacity())
+            + self.bytes_arestas
             + self.dense.resident_bytes()
             + de_vec::<Lsn>(self.lsn_por_denso.capacity())
     }
@@ -460,9 +461,161 @@ struct GraphSnapshotRef<'a> {
     watermark: Lsn,
 }
 
+/// O grafo num instante, por gravar. Os ids densos são dados por ordem e nunca
+/// mudam, por isso o instante é um número: os nós `0..nos`. O que entrou
+/// depois tem id maior e fica de fora, nos nós e nas arestas.
+struct FotografiaDoGrafo {
+    grafo: Arc<RwLock<GraphIndex>>,
+    nos: usize,
+    watermark: Lsn,
+    com_arestas: bool,
+}
+
+/// Quantos nós se copiam de cada vez com o lock na mão: 1,5 MB, menos de 1 ms.
+const NOS_POR_PEDACO: usize = 1 << 16;
+/// Com arestas há consultas aos mapas a cada nó.
+const NOS_COM_ARESTAS_POR_PEDACO: usize = 1 << 12;
+
+/// As arestas que um pedaço de nós põe no ficheiro.
+#[derive(Default)]
+struct Arestas {
+    /// Filho e os pais dele.
+    inn: Vec<(EventId, Vec<EventId>)>,
+    /// Pai e quantos filhos tem na fotografia, no nó do primeiro filho.
+    out: Vec<(EventId, usize)>,
+}
+
+impl FotografiaDoGrafo {
+    fn ler<T>(&self, f: impl FnOnce(&GraphIndex) -> T) -> T {
+        f(&self.grafo.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn pedacos(&self, passo: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let nos = self.nos;
+        (0..nos)
+            .step_by(passo)
+            .map(move |de| de..(de + passo).min(nos))
+    }
+
+    /// Quantos dos `filhos` já existiam: estão pela ordem em que entraram.
+    fn na_fotografia(&self, g: &GraphIndex, filhos: &[EventId]) -> usize {
+        filhos.partition_point(|f| {
+            g.dense
+                .lookup_id(f)
+                .is_some_and(|i| (i as usize) < self.nos)
+        })
+    }
+
+    fn arestas(&self, nos: std::ops::Range<usize>) -> Arestas {
+        self.ler(|g| {
+            let mut a = Arestas::default();
+            for id in &g.dense.events()[nos] {
+                let Some(pais) = g.inn.get(id) else { continue };
+                let mut vistos = HashSet::new();
+                for pai in pais.iter().filter(|p| vistos.insert(**p)) {
+                    // Cada pai sai uma vez: no nó do primeiro filho dele.
+                    if let Some(filhos) = g.out.get(pai).filter(|f| f.first() == Some(id)) {
+                        a.out.push((*pai, self.na_fotografia(g, &filhos)));
+                    }
+                }
+                a.inn.push((*id, pais.clone()));
+            }
+            a
+        })
+    }
+
+    fn escrever_arestas(&self, w: &mut dyn std::io::Write) -> Result<(), HeraclitusError> {
+        let passo = NOS_COM_ARESTAS_POR_PEDACO;
+        let (mut n_out, mut n_inn) = (0u64, 0u64);
+        if self.com_arestas {
+            for nos in self.pedacos(passo) {
+                let a = self.arestas(nos);
+                n_out += a.out.len() as u64;
+                n_inn += a.inn.len() as u64;
+            }
+        }
+        ckpt::escrever(w, &n_out)?;
+        if n_out > 0 {
+            for nos in self.pedacos(passo) {
+                for (pai, n) in self.arestas(nos).out {
+                    ckpt::escrever(w, &pai)?;
+                    ckpt::escrever(w, &(n as u64))?;
+                    // Um pai com milhões de filhos também sai aos pedaços.
+                    for de in (0..n).step_by(NOS_POR_PEDACO) {
+                        let ate = (de + NOS_POR_PEDACO).min(n);
+                        let filhos = self.ler(|g| g.out.get(&pai).map(|f| f[de..ate].to_vec()));
+                        for f in filhos.unwrap_or_default() {
+                            ckpt::escrever(w, &f)?;
+                        }
+                    }
+                }
+            }
+        }
+        ckpt::escrever(w, &n_inn)?;
+        if n_inn > 0 {
+            for nos in self.pedacos(passo) {
+                for par in self.arestas(nos).inn {
+                    ckpt::escrever(w, &par)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Fotografia for FotografiaDoGrafo {
+    fn watermark(&self) -> Lsn {
+        self.watermark
+    }
+
+    /// O mesmo formato que [`GraphSnapshotRef`], campo a campo.
+    fn gravar(self: Box<Self>, dir: &Path) -> Result<(), HeraclitusError> {
+        ckpt::save_com(dir, "graph", |w| {
+            self.escrever_arestas(w)?;
+            ckpt::escrever(w, &AttrVazio)?;
+            ckpt::escrever(w, &(self.nos as u64))?;
+            for nos in self.pedacos(NOS_POR_PEDACO) {
+                for id in self.ler(|g| g.dense.events()[nos].to_vec()) {
+                    ckpt::escrever(w, &id)?;
+                }
+            }
+            let mut conhecidos = 0u64;
+            for nos in self.pedacos(NOS_POR_PEDACO) {
+                conhecidos += self.ler(|g| {
+                    let lsns = &g.lsn_por_denso[nos];
+                    lsns.iter().filter(|l| **l != LSN_DESCONHECIDO).count() as u64
+                });
+            }
+            ckpt::escrever(w, &conhecidos)?;
+            for nos in self.pedacos(NOS_POR_PEDACO) {
+                let (ids, lsns) = self.ler(|g| {
+                    (
+                        g.dense.events()[nos.clone()].to_vec(),
+                        g.lsn_por_denso[nos].to_vec(),
+                    )
+                });
+                for par in ids.iter().zip(&lsns).filter(|p| *p.1 != LSN_DESCONHECIDO) {
+                    ckpt::escrever(w, &par)?;
+                }
+            }
+            ckpt::escrever(w, &self.watermark)
+        })
+    }
+}
+
 impl View for GraphIndex {
     fn name(&self) -> &str {
         "graph"
+    }
+
+    fn fotografar_partilhada(view: &Arc<RwLock<Self>>) -> Option<Box<dyn Fotografia>> {
+        let g = view.read().unwrap_or_else(|e| e.into_inner());
+        Some(Box::new(FotografiaDoGrafo {
+            grafo: view.clone(),
+            nos: g.dense.len(),
+            watermark: g.watermark,
+            com_arestas: !g.inn.is_empty(),
+        }))
     }
 
     fn checkpoint(&self, dir: &std::path::Path) -> Result<(), heraclitus_core::HeraclitusError> {
@@ -492,6 +645,9 @@ impl View for GraphIndex {
         // `ckpt::load` devolve `None` e o registry reconstrói do LSN 0,
         // porque o log é a verdade e um checkpoint ilegível nunca pode
         // impedir o arranque.
+        self.bytes_arestas = (snap.out.iter().chain(&snap.inn))
+            .map(|(_, lista)| de_vec::<EventId>(lista.capacity()))
+            .sum();
         self.out = snap.out.into_iter().collect();
         self.inn = snap.inn.into_iter().collect();
         self.dense = snap.dense;
@@ -514,8 +670,15 @@ impl View for GraphIndex {
         dense_map::crescer_vec(&mut self.lsn_por_denso);
         self.lsn_por_denso.push(lsn);
         for parent in &event.parents {
-            self.out.entry(*parent).or_default().push(event.id);
-            self.inn.entry(event.id).or_default().push(*parent);
+            for (mapa, de, para) in [
+                (&self.out, *parent, event.id),
+                (&self.inn, event.id, *parent),
+            ] {
+                let mut lista = mapa.entry(de).or_default();
+                let antes = lista.capacity();
+                lista.push(para);
+                self.bytes_arestas += de_vec::<EventId>(lista.capacity() - antes);
+            }
         }
         // Os atributos do episódio NÃO são indexados aqui (issue #49): quem
         // responde (campo, valor) é o AttrIndex. Indexá-los outra vez, com
@@ -772,5 +935,79 @@ mod tests {
         assert_eq!(outra_vez.state_hash(), g.state_hash());
         assert_eq!(outra_vez.lsn_of(&eps[2].id), Some(2));
         assert_eq!(outra_vez.lsn_of(&eps[3].id), None);
+    }
+
+    /// Eventos com tudo o que complica as arestas: pais que só chegam depois ou
+    /// nunca chegam, o mesmo pai duas vezes, e um pai de quase toda a gente.
+    fn emaranhado(n: usize) -> Vec<Episode> {
+        let orfao = EventId::new();
+        let mut v: Vec<Episode> = (0..n)
+            .map(|i| Episode::new("x", EventKind::Observation, i.to_le_bytes().to_vec()))
+            .collect();
+        for i in 1..n {
+            let mut pais = vec![v[0].id];
+            match i % 5 {
+                0 => pais = vec![v[i - 1].id, v[i - 1].id, orfao],
+                1 if i + 7 < n => pais.push(v[i + 7].id),
+                2 => pais.clear(),
+                _ => {}
+            }
+            v[i].parents = pais;
+        }
+        v
+    }
+
+    fn mesmo_grafo(a: &GraphIndex, b: &GraphIndex, eps: &[Episode]) {
+        assert_eq!(a.state_hash(), b.state_hash());
+        assert_eq!((a.len(), a.watermark()), (b.len(), b.watermark()));
+        assert_eq!((a.out.len(), a.inn.len()), (b.out.len(), b.inn.len()));
+        for e in eps {
+            assert_eq!(a.lsn_of(&e.id), b.lsn_of(&e.id));
+            assert_eq!(a.parents(&e.id), b.parents(&e.id));
+            assert_eq!(a.children(&e.id), b.children(&e.id));
+        }
+    }
+
+    /// A fotografia é do instante em que foi tirada, mesmo gravada depois de
+    /// entrarem mais eventos: nem um nó nem uma aresta a mais ou a menos.
+    #[test]
+    fn a_fotografia_nao_ve_o_que_entrou_depois_dela() {
+        let eps = emaranhado(9_000);
+        for corte in [0, 1, 4_096, 5_003] {
+            let g = Arc::new(RwLock::new(hydrate(&eps[..corte])));
+            let foto = GraphIndex::fotografar_partilhada(&g).unwrap();
+            for (i, e) in eps.iter().enumerate().skip(corte) {
+                g.write().unwrap().apply(i as u64, e);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(foto.watermark(), corte.saturating_sub(1) as u64);
+            foto.gravar(dir.path()).unwrap();
+
+            let mut restaurado = GraphIndex::new();
+            assert!(restaurado.restore(dir.path()).unwrap());
+            mesmo_grafo(&restaurado, &hydrate(&eps[..corte]), &eps);
+            // E o replay da cauda leva-o ao estado de agora.
+            for (i, e) in eps.iter().enumerate().skip(corte) {
+                restaurado.apply(i as u64, e);
+            }
+            mesmo_grafo(&restaurado, &g.read().unwrap(), &eps);
+        }
+    }
+
+    /// Gravado pela fotografia ou de uma vez só, o ficheiro é o mesmo.
+    #[test]
+    fn a_fotografia_grava_o_mesmo_ficheiro() {
+        let sem_pais: Vec<Episode> = (0..70_000u32)
+            .map(|i| Episode::new("x", EventKind::Observation, i.to_le_bytes().to_vec()))
+            .collect();
+        for eps in [&sem_pais[..], &dag()[..2]] {
+            let g = Arc::new(RwLock::new(hydrate(eps)));
+            let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            g.read().unwrap().checkpoint(a.path()).unwrap();
+            let foto = GraphIndex::fotografar_partilhada(&g).unwrap();
+            foto.gravar(b.path()).unwrap();
+            let ler = |d: &tempfile::TempDir| std::fs::read(d.path().join("graph.ckpt")).unwrap();
+            assert!(ler(&a) == ler(&b));
+        }
     }
 }
