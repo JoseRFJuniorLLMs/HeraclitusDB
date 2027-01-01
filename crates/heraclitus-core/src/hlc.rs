@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// Hybrid logical clock. Layout: physical millis << 16 | logical counter.
 ///
@@ -24,7 +24,7 @@ impl Hlc {
     }
 
     fn physical_now() -> u64 {
-        SystemTime::now()
+        crate::mundo::relogio::agora()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)

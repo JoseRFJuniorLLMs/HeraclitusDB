@@ -3,6 +3,7 @@
 
 #[cfg(feature = "agent")]
 pub mod agent_plane;
+pub mod alcance; // que registos cada credencial vê e grava
 mod auth;
 pub mod boot;
 #[cfg(feature = "replication")]
@@ -13,11 +14,19 @@ pub mod external_intent;
 #[cfg(feature = "analytics")]
 pub mod flight_grpc; // SPEC-016: protocolo Arrow Flight real (gRPC, tonic 0.14)
 pub mod grpc;
+#[cfg(feature = "soc")]
+mod grpc_soc;
+pub mod limites; // o que cada cliente pode ocupar
+pub mod modulos; // o que é opcional, e o que está ligado
+pub mod painel; // uma página para ver a base; desligada por omissão
 #[cfg(feature = "agent")]
 pub mod platform_source; // SPEC-0074/0075/0076: o plano de evidência de agentes
+pub mod recusas; // quem foi impedido, no log
 pub mod rest;
+#[cfg(feature = "soc")]
 pub mod telemetry_probe;
 pub mod trusted_admin;
+pub mod vigia; // relê a base aos poucos e avisa se o disco mudou
 
 pub use embedded::Embedded;
 pub use engine::Engine;
@@ -75,6 +84,57 @@ pub async fn serve_with(
     }
 }
 
+/// Recusa a configuração que pede o que este binário não traz. Ignorá-la seria
+/// pior: um nó com `[replication]` e sem o código dela servia sozinho, e as
+/// gravações que o operador julgava em três máquinas ficavam numa.
+fn exigir_no_binario(config: &HeraclitusConfig) -> Result<(), HeraclitusError> {
+    for (pedido, traz, chave, feature) in [
+        (
+            config.replication.is_some(),
+            cfg!(feature = "replication"),
+            "[replication]",
+            "replication",
+        ),
+        (
+            config.flight_addr.is_some(),
+            cfg!(feature = "analytics"),
+            "flight_addr",
+            "analytics",
+        ),
+        (
+            config.v6_lakehouse_interval_secs > 0,
+            cfg!(feature = "tier"),
+            "v6_lakehouse_interval_secs",
+            "tier",
+        ),
+        (
+            config.tier_compaction_interval_secs > 0,
+            cfg!(feature = "tier"),
+            "tier_compaction_interval_secs",
+            "tier",
+        ),
+        (
+            config.distill_interval_secs > 0,
+            cfg!(feature = "distill"),
+            "distill_interval_secs",
+            "distill",
+        ),
+    ] {
+        if pedido && !traz {
+            return Err(HeraclitusError::Config(format!(
+                "a configuração define {chave}, que este servidor não traz; use um compilado com \
+                 --features {feature}{}, ou tire a chave",
+                if feature == "replication" {
+                    " (a edição completa já o é)"
+                } else {
+                    ""
+                }
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Readiness fires after engine recovery and all listeners have bound.
 pub async fn serve_with_readiness(
     config: HeraclitusConfig,
@@ -102,9 +162,22 @@ async fn serve_inner(
     // `HeraclitusConfig` também pode ser construído diretamente por embedding
     // (sem `load`); os gates de segurança precisam valer nos dois caminhos.
     config.validate_security()?;
+    exigir_no_binario(&config)?;
+    let (avisar, a_parar) = tokio::sync::watch::channel(false);
+    let shutdown = async move {
+        shutdown.await;
+        let _ = avisar.send(true);
+    };
+    // O provider do rustls escolhe-se aqui e não por omissão: com dois na árvore
+    // (basta uma feature opcional trazer o segundo) o TLS do tonic entra em
+    // pânico. `Err` é já haver um instalado por quem embebe o servidor.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     boot.banner(env!("CARGO_PKG_VERSION"));
     let fsync = match &config.fsync {
         FsyncPolicy::Always => "fsync sempre (durabilidade máxima)".to_string(),
+        FsyncPolicy::Shared => {
+            "cada gravação confirmada no disco, com fsync partilhado".to_string()
+        }
         FsyncPolicy::GroupCommit { interval_ms } => format!("group-commit a cada {interval_ms}ms"),
     };
     boot.info_line("Dados", &config.data_dir.display().to_string());
@@ -135,6 +208,14 @@ async fn serve_inner(
             Some(p) => p,
             None => agent_plane::AgentPlane::load(None)?,
         };
+        let ligado = engine.modulos.tem(modulos::Modulo::Agent);
+        if plane.enabled() && !ligado {
+            return Err(HeraclitusError::Config(
+                "[agent_black_box] ou [agent_gateway] está ligado, mas falta \"agent\" em \
+                 `modules`"
+                    .into(),
+            ));
+        }
         let (tx, rx) = tokio::sync::watch::channel(false);
         // SPEC-0077 §21/§48 — a Platform Console sobe INDEPENDENTEMENTE do
         // módulo de agentes. Antes, todo este bloco estava atrás de
@@ -145,7 +226,9 @@ async fn serve_inner(
         //
         // Só os listeners do MÓDULO continuam atrás do interruptor — o
         // `spawn` gateia OTLP/HTTP, OTLP/gRPC e o proxy MCP um a um.
-        {
+        if !ligado {
+            (tx, None)
+        } else {
             // Validar SEMPRE, não só com o módulo ligado: a Consola sobe de
             // qualquer forma, e o gate de produção do `console.addr` vive aqui.
             // Auditoria recursiva 2026-10-03, iteração 2: atrás de
@@ -199,15 +282,18 @@ async fn serve_inner(
 
     // SPEC-015/021 — replicação por consenso Raft (opt-in). Quando configurada,
     // o nó junta-se/forma o cluster e as escritas passam a ir pelo líder.
-    #[cfg(feature = "replication")]
+    #[cfg(all(feature = "replication", feature = "soc"))]
     let mut sentinel_ownership: Option<Arc<dyn heraclitus_sentinel::LeaderOwnership>> = None;
-    #[cfg(not(feature = "replication"))]
+    #[cfg(all(not(feature = "replication"), feature = "soc"))]
     let sentinel_ownership: Option<Arc<dyn heraclitus_sentinel::LeaderOwnership>> = None;
     #[cfg(feature = "replication")]
     let cluster_tasks = if let Some(rep) = config.replication.clone() {
         match cluster::spawn(&engine, &rep, &config.data_dir).await {
             Ok((handle, tasks)) => {
-                sentinel_ownership = Some(handle.clone());
+                #[cfg(feature = "soc")]
+                {
+                    sentinel_ownership = Some(handle.clone());
+                }
                 engine.set_replication(handle);
                 boot.warn_line(
                     "Replicação Raft",
@@ -246,6 +332,9 @@ async fn serve_inner(
     // live indexes coherent. In a Raft cluster every replica may maintain L0-L3
     // views, while the shared epoch gate permits only the current leader to
     // investigate, approve, or execute response actions.
+    #[cfg(not(feature = "soc"))]
+    let sentinel_runtime: Option<Arc<modulos::SentinelRuntime>> = None;
+    #[cfg(feature = "soc")]
     let sentinel_runtime = if config.replication.is_some()
         && config.sentinel.enabled
         && sentinel_ownership.is_none()
@@ -292,11 +381,14 @@ async fn serve_inner(
                 // regra que declare `required_telemetry` nunca poderia ser
                 // satisfeita, e a acção automática ficaria bloqueada por falta
                 // de sonda em vez de por falta de saúde.
-                if let Some(tenant) = config.sentinel.health_gate_tenant_id.clone() {
+                if let (Some(tenant), Some(saude)) = (
+                    config.sentinel.health_gate_tenant_id.clone(),
+                    engine.telemetry_health_graph(),
+                ) {
                     runtime.set_telemetry_probe(Arc::new(
                         crate::telemetry_probe::ViewTelemetryProbe::new(
                             engine.log.clone(),
-                            engine.telemetry_health_graph(),
+                            saude,
                             tenant,
                         ),
                     ));
@@ -380,6 +472,9 @@ async fn serve_inner(
         );
     }
     let autenticador_rest = authenticator.clone();
+    let autenticador_grpc = authenticator.clone();
+    #[cfg(feature = "analytics")]
+    let autenticador_flight = authenticator.clone();
     let auth = move |req| authenticator.authenticate(req);
     // O cliente (heraclitus-client/src/lib.rs:102) e o transporte do raft
     // (heraclitus-raft/src/grpc.rs:145) assumem 256 MiB nos dois sentidos, mas
@@ -397,14 +492,26 @@ async fn serve_inner(
     // planner, não por este número.
     const MAX_MSG: usize = 256 * 1024 * 1024;
     let svc = tonic::service::interceptor::InterceptedService::new(
-        HeraclitusServer::new(grpc::Service::new_with_sentinel(
-            engine.clone(),
-            sentinel_runtime.clone(),
-        ))
+        HeraclitusServer::new(
+            grpc::Service::new_with_sentinel(engine.clone(), sentinel_runtime.clone())
+                .com_paragem(a_parar)
+                .com_autenticador(autenticador_grpc.clone()),
+        )
         .max_decoding_message_size(grpc::MAX_REQUEST_BYTES)
         .max_encoding_message_size(MAX_MSG),
         auth,
     );
+    let svc = recusas::ComRecusas::new(
+        svc,
+        engine.clone(),
+        autenticador_grpc.clone(),
+        engine.limites().clone(),
+        "gRPC",
+    );
+    let credenciais_task = config
+        .credentials_file
+        .clone()
+        .map(|f| vigiar_credenciais(f, autenticador_grpc, engine.clone()));
     // As tres linhas dizem tres coisas DIFERENTES de proposito. Antes havia so
     // "HTTP Basic EXIGIDO", que ao lado da linha do gRPC ("Bearer + RBAC
     // EXIGIDO · N principal(is)") levava o operador a concluir que as duas
@@ -437,19 +544,36 @@ async fn serve_inner(
             "sem auth (loopback) — escritas locais /hvm//tier/sql abertas",
         );
     }
-    let rest = rest::router_with_sentinel(
+    let host_local = rest_addr.ip().is_loopback();
+    let rest = rest::router_com_bind(
         engine.clone(),
         sentinel_runtime.clone(),
         config.rest_basic_auth.clone(),
         config.rest_cors_origins.clone(),
         config.rest_allow_erasure,
         Some(autenticador_rest),
+        host_local,
     );
+    let rest = if config.panel {
+        // O painel entra DENTRO da proteccao Host/Origin: fundido depois do
+        // router, ficava fora de todas as camadas (auditoria #4).
+        rest::proteger_host_origin(
+            rest.merge(painel::rotas(config.fuso()?.0)),
+            host_local,
+            &config.rest_cors_origins,
+        )
+    } else {
+        rest
+    };
 
     let rest_listener = tokio::net::TcpListener::bind(rest_addr).await?;
     boot.ok_line("Servidor REST (axum)", &format!("http://{rest_addr}"));
+    if config.panel {
+        boot.ok_line("Painel", &format!("http://{rest_addr}/painel"));
+    }
+    let limites_rest = engine.limites().clone();
     let rest_task = tokio::spawn(async move {
-        let _ = axum::serve(rest_listener, rest).await;
+        let _ = axum::serve(rest_listener, rest::LigacoesRest::novas(rest, limites_rest)).await;
     });
 
     // Checkpoint PERIÓDICO das views (fast boot): limita a cauda que um boot
@@ -532,6 +656,63 @@ async fn serve_inner(
     } else {
         None
     };
+
+    // Selagem por idade: sem ela só o tamanho fecha um segmento, e um registo
+    // sem segmento fechado não tem prova de inclusão nem entra num selo.
+    let v6_seal_task = if config.storage_format == heraclitus_core::StorageFormat::V6
+        && config.v6_seal_interval_secs > 0
+    {
+        let log = engine.log.v6_arc().ok_or_else(|| {
+            HeraclitusError::StorageEngine(
+                "configuração v6 abriu um backend que não é V6Log".into(),
+            )
+        })?;
+        let idade = std::time::Duration::from_secs(config.v6_seal_interval_secs);
+        boot.ok_line(
+            "Selagem HRKL v6",
+            &format!("por tamanho ou ao fim de {}s", config.v6_seal_interval_secs),
+        );
+        Some(tokio::spawn(async move {
+            // Verificar mais vezes do que a idade pedida limita o atraso a um
+            // décimo dela; o tecto evita que uma idade de horas espere horas.
+            let mut tick = tokio::time::interval((idade / 10).clamp(
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_secs(30),
+            ));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let log = log.clone();
+                match tokio::task::spawn_blocking(move || log.selar_se_mais_antigo(idade)).await {
+                    Ok(Ok(None)) => {}
+                    Ok(Ok(Some(s))) => tracing::info!(
+                        segment = s.segment_id,
+                        records = s.record_count,
+                        "segmento HRKL v6 selado por idade"
+                    ),
+                    Ok(Err(err)) => tracing::warn!(error = %err, "selagem HRKL v6 falhou"),
+                    Err(err) => tracing::warn!(error = %err, "task de selagem HRKL v6 falhou"),
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let ritmo = (config.scrub_interval_secs > 0).then(|| vigia::Ritmo {
+        intervalo: std::time::Duration::from_secs(config.scrub_interval_secs),
+        por_segundo: config.scrub_records_per_sec,
+    });
+    let ronda = vigia::lancar(&engine, ritmo);
+    if ritmo.is_some() && ronda.is_some() {
+        boot.ok_line(
+            "Vigia do disco",
+            &format!(
+                "uma volta à base a cada {}s, até {} registros/s",
+                config.scrub_interval_secs, config.scrub_records_per_sec
+            ),
+        );
+    }
 
     // SPEC-0050 Fase 2 — packing RAW→PACKED em background. A implementação
     // desloca compressão/fsync para `spawn_blocking` e só toma o mutex do
@@ -1014,9 +1195,11 @@ async fn serve_inner(
             )));
         }
         let audit_engine = engine.clone();
-        let guard = flight_grpc::FlightGuard::from_config(&config)?.with_audit(Arc::new(
+        let guard = flight_grpc::FlightGuard::new(autenticador_flight).with_audit(Arc::new(
             move |principal: &str, ticket: &str, ok: bool| {
-                audit_engine.audit_query(ticket, ok, principal)
+                audit_engine
+                    .audit_query(ticket, ok, principal)
+                    .map_err(|e| e.to_string())
             },
         ));
         match flight_grpc::serve_flight(engine.log.clone(), &addr, guard).await {
@@ -1044,6 +1227,24 @@ async fn serve_inner(
         use std::time::Duration;
 
         let modo = config.compliance_tsa_mode.to_ascii_lowercase();
+        // Auditoria 2027-01-01: a guarda de soberania só era instalada no
+        // ramo https; com sovereignty=controlled/strict e tsa_mode=http o
+        // egress acontecia sem decisão nenhuma — a configuração dizia uma
+        // coisa e o processo fazia outra. Recusar arrancar.
+        if !matches!(
+            config
+                .compliance_sovereignty_mode
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | ""
+        ) && modo != "https"
+        {
+            return Err(HeraclitusError::Config(format!(
+                "compliance_sovereignty_mode={} exige compliance_tsa_mode=https (está `{modo}`): \
+                 sem isso o egress da ACT contornava a guarda de soberania",
+                config.compliance_sovereignty_mode
+            )));
+        }
         let (tsa, evidence_status): (std::sync::Arc<dyn TsaClient + Send + Sync>, String) =
             match modo.as_str() {
                 // SPEC-0046 §10/§11 — o caminho de produção.
@@ -1236,7 +1437,7 @@ async fn serve_inner(
     );
     let grpc_listener = tokio::net::TcpListener::bind(grpc_addr).await?;
     let grpc_local = grpc_listener.local_addr()?;
-    let incoming = incoming_sem_nagle(grpc_listener);
+    let incoming = limites::limitar(engine.limites().clone(), incoming_sem_nagle(grpc_listener));
     if let Some(ready) = ready {
         ready()?;
     }
@@ -1266,6 +1467,7 @@ async fn serve_inner(
         }
     }
     rest_task.abort();
+    let _ = tokio::task::spawn_blocking(move || drop(ronda)).await;
     if let Some(t) = compliance_task {
         t.abort();
     }
@@ -1288,6 +1490,12 @@ async fn serve_inner(
         t.abort();
     }
     if let Some(t) = v6_packing_task {
+        t.abort();
+    }
+    if let Some(t) = credenciais_task {
+        t.abort();
+    }
+    if let Some(t) = v6_seal_task {
         t.abort();
     }
     if let Some(t) = v6_hrki_task {
@@ -1444,6 +1652,42 @@ pub(crate) fn incoming_sem_nagle(
     listener: tokio::net::TcpListener,
 ) -> tonic::transport::server::TcpIncoming {
     tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true))
+}
+
+/// Relê o ficheiro de credenciais quando ele muda. Um ficheiro inválido não
+/// derruba nem abre nada: ficam as credenciais anteriores, com erro no diário do
+/// processo e no log do banco.
+fn vigiar_credenciais(
+    ficheiro: std::path::PathBuf,
+    autenticador: Arc<auth::Authenticator>,
+    engine: Arc<Engine>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let ler = |f: &std::path::Path| std::fs::read(f).ok();
+        let mut visto = ler(&ficheiro);
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let agora = ler(&ficheiro);
+            if agora == visto {
+                continue;
+            }
+            visto = agora;
+            let resultado = heraclitus_core::config::ler_credenciais(&ficheiro)
+                .and_then(|novas| autenticador.recarregar(&novas));
+            match &resultado {
+                Ok(()) => tracing::warn!("credenciais recarregadas"),
+                Err(erro) => tracing::error!(%erro, "credenciais NÃO recarregadas"),
+            }
+            let engine = engine.clone();
+            let ok = resultado.is_ok();
+            let _ = tokio::task::spawn_blocking(move || {
+                engine.audit_admin("credentials-reload", ok, "servidor")
+            })
+            .await;
+        }
+    })
 }
 
 #[cfg(test)]

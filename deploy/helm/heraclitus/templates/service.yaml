@@ -12,9 +12,6 @@ spec:
     - name: grpc
       port: {{ .Values.service.grpcPort }}
       targetPort: grpc
-    - name: rest
-      port: {{ .Values.service.restPort }}
-      targetPort: rest
 ---
 # Headless: dá a cada réplica um nome DNS estável
 # (<release>-heraclitus-0.<release>-heraclitus-headless...). O StatefulSet
@@ -37,6 +34,3 @@ spec:
     - name: grpc
       port: {{ .Values.service.grpcPort }}
       targetPort: grpc
-    - name: rest
-      port: {{ .Values.service.restPort }}
-      targetPort: rest

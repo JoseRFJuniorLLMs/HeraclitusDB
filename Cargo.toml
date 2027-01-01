@@ -5,6 +5,7 @@ members = [
     "crates/heraclitus-compliance",
     "crates/heraclitus-crypto",
     "crates/heraclitus-log",
+    "crates/heraclitus-proof",
     "crates/heraclitus-manifold",
     "crates/heraclitus-memtable",
     "crates/heraclitus-views",
@@ -24,6 +25,8 @@ members = [
     "crates/heraclitus-server",
     "crates/heraclitus-cli",
     "crates/heraclitus-client",
+    "crates/heraclitus-auditor",
+    "crates/heraclitus-carontes",
     "sim/heraclitus-sim",
     "tools/heraclitus-ingestor",
     "tools/heraclitus-qualifier",
@@ -53,8 +56,9 @@ members = [
 exclude = ["sdk/python-embedded", "fuzz"]
 
 [workspace.package]
-version = "3.0.6"
+version = "4.1.0"
 edition = "2021"
+# Com a permissão adicional de GPL-EXCEPTION.md, que não tem identificador SPDX próprio.
 license = "GPL-2.0-only"
 repository = "https://github.com/JoseRFJuniorLLMs/HeraclitusDB"
 authors = ["José R. F. Junior", "Claude (Anthropic)"]
@@ -65,6 +69,7 @@ heraclitus-core = { path = "crates/heraclitus-core" }
 heraclitus-compliance = { path = "crates/heraclitus-compliance" }
 heraclitus-crypto = { path = "crates/heraclitus-crypto" }
 heraclitus-log = { path = "crates/heraclitus-log" }
+heraclitus-proof = { path = "crates/heraclitus-proof" }
 heraclitus-manifold = { path = "crates/heraclitus-manifold" }
 heraclitus-memtable = { path = "crates/heraclitus-memtable" }
 heraclitus-views = { path = "crates/heraclitus-views" }
@@ -126,8 +131,6 @@ pest = "2"
 pest_derive = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-tracing-appender = "0.2"
-windows-service = "0.7"
 metrics = "0.24"
 ulid = { version = "1", features = ["serde"] }
 toml = "0.8"

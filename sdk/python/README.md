@@ -32,6 +32,36 @@ passado = db.query("MATCH (n) RETURN n", as_of=1000)
 # recall semântico (ANN no manifold de produto)
 db.recall("empresa de fachada que venceu licitacao", k=10)
 
+# ofício com data de validade, gravado só se ainda não existir, com comprovante na hora
+r = db.append(
+    "Oficio",
+    "texto da primeira versão",
+    agent_id="protocolo",
+    attrs={"doc_id": "of-12"},
+    valid_from="2026-03-01",
+    expect=("of-12", heraclitusdb.NEW),
+    receipt=True,
+)
+
+# a versão nova e o despacho entram juntos, ou não entra nenhum
+db.append_many(
+    [
+        {
+            "kind": "Oficio",
+            "content": "segunda versão",
+            "attrs": {"doc_id": "of-12"},
+            "expect": ("of-12", r["lsn"]),
+        },
+        {"kind": "Despacho", "content": "aprovado"},
+    ],
+    atomic=True,
+)
+
+db.history("of-12")  # todas as versões, e a que está em vigor
+db.history("of-12", valid_at="2026-03-10")  # a que valia naquele dia
+db.history("of-12", as_of="2026-03-10")  # o que se sabia naquele dia
+open("prova.json", "w").write(db.prove([r["lsn"]]))  # confere com o heraclitus-verify
+
 # integridade criptográfica (Árvore de Merkle)
 db.verify()  # {'ok': True, 'message': '{"merkle_ok":0,...}'}
 
@@ -44,12 +74,18 @@ for ev in db.subscribe(from_lsn=db.head()):
 
 | Método | O quê |
 |---|---|
-| `connect(addr, tls=False)` | abre conexão (gRPC) |
-| `append(kind, content, *, attrs, parents, agent_id, session_id, hyp/sph/euc)` | escreve episódio → LSN |
-| `query(gql, *, as_of=None)` | GQL → lista de dicts (ou texto do `EXPLAIN`) |
+| `connect(addr, *, tls, root_certificates, private_key, certificate_chain, token)` | abre conexão (gRPC) |
+| `append(kind, content, *, attrs, parents, agent_id, session_id, idempotency_key, valid_from, valid_to, expect, receipt)` | grava um registro → LSN, ou um dicionário com o comprovante |
+| `append_many(events, *, atomic=False, receipt=False)` | grava vários; com `atomic`, todos ou nenhum |
+| `history(doc_id, *, attr, valid_at, as_of, proof)` | todas as versões de um documento |
+| `why(event_id, *, valid_at, as_of)` | a cadeia de causas |
+| `prove(lsns)` | pacote de evidência para o `heraclitus-verify` |
+| `signed_state(known_size=0)` | estado assinado, com a prova de continuidade |
+| `query(gql, *, as_of=None)` | `as_of` é um LSN ou uma data; GQL → lista de dicts (ou texto do `EXPLAIN`) |
 | `query_df(gql, *, as_of=None)` | idem → `pandas.DataFrame` |
 | `recall(text, k=10)` | recall semântico |
 | `subscribe(from_lsn=0)` | gerador de eventos (stream) |
+| `pseudonym(segredo, valor)` | pseudónimo para pôr em `agent_id`, que fica legível no disco, no lugar de um CPF |
 | `head()` | LSN da cabeça do log |
 | `verify()` / `stats()` | Admin (Merkle / estatísticas) |
 

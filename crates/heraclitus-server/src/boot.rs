@@ -409,6 +409,7 @@ pub(crate) fn fmt_bytes(b: u64) -> String {
 
 /// Render a small non-negative integer as Unicode superscript (`32` → `³²`),
 /// for the geometry signature `H³² ⊗ S⁸ ⊗ E⁸`.
+#[cfg(feature = "search")]
 pub(crate) fn sup(n: usize) -> String {
     const S: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
     n.to_string()
@@ -499,6 +500,7 @@ mod tests {
         assert_eq!(fmt_bytes(1536), "1.5 KB");
     }
 
+    #[cfg(feature = "search")]
     #[test]
     fn superscript() {
         assert_eq!(sup(32), "³²");

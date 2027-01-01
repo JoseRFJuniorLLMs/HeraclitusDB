@@ -234,9 +234,9 @@ fn main() {
         std::fs::create_dir_all(d).expect("criar dir do bench");
     }
 
-    println!("\n=== Carga realista: {n} registos, escrita + leitura + integridade ===\n");
+    println!("\n=== Carga realista: {n} registros, escrita + leitura + integridade ===\n");
     println!("Eventos com forma de log de servidor: 8 servicos, 5 niveis, 6 rotas,");
-    println!("mensagem de 120-400 B e 3 atributos por registo (bincode real).");
+    println!("mensagem de 120-400 B e 3 atributos por registro (bincode real).");
     println!("Dados em: {}\n", raiz.display());
 
     // ── 1. ESCRITA · 1 escritor ─────────────────────────────────────────────
@@ -253,7 +253,7 @@ fn main() {
     let head = log.head();
     let (bytes, segs) = tamanho_em_disco(&dir_serial);
     println!(
-        "    log em disco: {:.1} MB em {segs} ficheiros, media {:.0} B/registo\n",
+        "    log em disco: {:.1} MB em {segs} ficheiros, media {:.0} B/registro\n",
         bytes as f64 / 1e6,
         bytes as f64 / n as f64
     );
@@ -297,7 +297,7 @@ fn main() {
         let dt = t.elapsed();
         let obtidos = v.len();
         println!(
-            "    scan de {obtidos:>8} registos (pedidos {tam:>8}): {dt:>9.2?}  =  {:.0} registos/s",
+            "    scan de {obtidos:>8} registros (pedidos {tam:>8}): {dt:>9.2?}  =  {:.0} registros/s",
             obtidos as f64 / dt.as_secs_f64()
         );
     }
@@ -316,7 +316,7 @@ fn main() {
     }
     let dt = t.elapsed();
     println!(
-        "    scan_capped do log INTEIRO ({lidos} registos): {dt:.2?}  =  {:.0} registos/s\n",
+        "    scan_capped do log INTEIRO ({lidos} registros): {dt:.2?}  =  {:.0} registros/s\n",
         lidos as f64 / dt.as_secs_f64()
     );
 
@@ -406,7 +406,7 @@ fn main() {
     .expect("reabrir");
     let t_abrir = t.elapsed();
     println!(
-        "    Log::open sobre {head_final} registos: {t_abrir:.2?}  (head recuperado = {})",
+        "    Log::open sobre {head_final} registros: {t_abrir:.2?}  (head recuperado = {})",
         log2.head()
     );
     println!("    E o tempo de indisponibilidade num restart do servico.");
@@ -419,12 +419,12 @@ fn main() {
 
     // ── 7. INTEGRIDADE · verify() integral ──────────────────────────────────
     println!("-- 7. INTEGRIDADE · verify() do log inteiro ---------------------");
-    println!("    crc de cada registo + raiz Merkle de cada segmento selado.");
+    println!("    crc de cada registro + raiz Merkle de cada segmento selado.");
     let t = Instant::now();
     let rel = log2.verify().expect("verify");
     let t_verify = t.elapsed();
     println!(
-        "    {} registos, {} segmentos, merkle_ok {} — {t_verify:.2?}  =  {:.0} registos/s",
+        "    {} registros, {} segmentos, merkle_ok {} — {t_verify:.2?}  =  {:.0} registros/s",
         rel.records,
         rel.segments,
         rel.merkle_ok,
@@ -436,7 +436,7 @@ fn main() {
     // ── 8. ESCRITA CONCORRENTE ──────────────────────────────────────────────
     println!("-- 8. ESCRITA · 8 escritores · segmento 8 MiB -------------------");
     println!("    A 2a mitigacao da auditoria: lotes do worker ate 128 comandos.");
-    println!("    Nunca medida acima de 200k registos.");
+    println!("    Nunca medida acima de 200k registros.");
     print!("    debito por janela de {janela}:");
     let _ = std::io::stdout().flush();
     let log3 = Log::open(

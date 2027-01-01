@@ -46,6 +46,7 @@
 //! …secções…           cada uma com o seu CRC no directório
 //! ```
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -724,7 +725,7 @@ impl Hrki {
 
         let path = caminho_sidecar(hrkl);
         let tmp = path.with_extension("hrki.tmp");
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = heraclitus_core::mundo::fs::OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
@@ -735,12 +736,12 @@ impl Hrki {
         // No Windows `rename` não substitui o destino. Como o sidecar é
         // derivado, uma queda neste intervalo deixa-o ausente (fallback para
         // scan + reconstrução), nunca deixa o HRKL incorrecto.
-        if path.exists() {
-            std::fs::remove_file(&path)?;
+        if path.existe() {
+            heraclitus_core::mundo::fs::remove_file(&path)?;
         }
-        std::fs::rename(&tmp, &path)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &path)?;
         if let Some(parent) = path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
+            if let Ok(dir) = heraclitus_core::mundo::fs::File::open(parent) {
                 let _ = dir.sync_all();
             }
         }
@@ -758,7 +759,7 @@ impl Hrki {
         segment_id: u64,
         segment_logical_root: &[u8; 32],
     ) -> Option<Self> {
-        let bytes = std::fs::read(caminho_sidecar(hrkl)).ok()?;
+        let bytes = heraclitus_core::mundo::fs::read(caminho_sidecar(hrkl)).ok()?;
         let h = Self::decode(&bytes).ok()?;
         if h.header.segment_id != segment_id {
             return None;
@@ -1161,7 +1162,7 @@ mod tests {
         assert_eq!(
             h.blocos_validos_em(5),
             vec![0],
-            "nao se conhece o valid time do registo opaco: nao pode ser excluido"
+            "nao se conhece o valid time do registro opaco: nao pode ser excluido"
         );
     }
 

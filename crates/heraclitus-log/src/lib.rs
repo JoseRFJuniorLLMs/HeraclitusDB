@@ -15,6 +15,7 @@
 //! - Varredura de passada única sob `BufReader` (recovery O(N) em I/O).
 //! - Canais crossbeam uniformes no worker (sem mistura de runtimes).
 
+use heraclitus_core::mundo::fs::Caminho as _;
 pub mod cpm;
 pub mod format;
 pub mod io_backend; // SPEC-0073 §7: contrato de I/O do log (PortableFileIo default)
@@ -25,6 +26,7 @@ mod rasgo; // auditoria 2026-10-16, B1/B5: a regra única de cauda rasgada
 pub mod skip_scan; // SPEC-010: segment-level skip-I/O scan wired on zone maps
 pub mod store; // SPEC-0050: fachada explícita e neutra entre HRKL legado/v6
 pub mod subscribe; // SPEC-022: StreamSubscriber ligado ao tail do log
+pub mod trava; // exclusão entre processos sobre o directório do log
 pub mod v6; // SPEC-0050: HRKL v6 — canónico, PACKED, sidecars e lakehouse
 pub mod vm_bridge;
 pub mod zone_map; // SPEC-010: per-segment min/max skip-I/O primitive
@@ -34,21 +36,110 @@ pub use store::{AnyLog, EpisodeLog, PrunedScanStats};
 use crate::io_backend::{LogIoBackend, PortableFileIo};
 use arc_swap::ArcSwap;
 use format::{Decoded, SegmentFooter, SegmentHeader, HEADER_LEN};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
+use heraclitus_core::mundo::relogio::Instant;
 use heraclitus_core::{
     Episode, EventId, EventKind, FsyncPolicy, HeraclitusError, Hlc, Lsn, ProductPoint, SegmentId,
 };
 use heraclitus_crypto::KeyStore;
-use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+
 use tokio::sync::broadcast;
 
-const BINCODE_CFG: bincode::config::Configuration = bincode::config::standard();
+/// Com limite (auditoria 2027-01-01): sem ele, um prefixo de comprimento
+/// forjado num payload adulterado pede alocação gigante e aborta o processo
+/// (falha de alocação não é erro recuperável em Rust). 512 MiB é o mesmo
+/// teto já imposto ao registo na leitura; payload legítimo nunca o passa.
+const BINCODE_CFG: bincode::config::Configuration<
+    bincode::config::LittleEndian,
+    bincode::config::Varint,
+    bincode::config::Limit<{ 512 * 1024 * 1024 }>,
+> = bincode::config::standard().with_limit::<{ 512 * 1024 * 1024 }>();
 pub const ENCRYPTED_FIELDS_ATTR: &str = "__heraclitus_encrypted_fields_v1";
 const SHREDDED_ATTR: &str = "__heraclitus_shredded";
+
+/// Marca de um registo cuja chave não está na keystore, sem registo de ter sido
+/// destruída (ver [`heraclitus_crypto::KEY_MISSING`]).
+pub const KEY_MISSING_ATTR: &str = "__heraclitus_key_missing";
+
+/// Compromisso `H(sal || hash da evidência)` de uma evidência de agente.
+///
+/// Fica em claro mesmo com cifra em repouso, e portanto dentro da folha do
+/// Merkle: é o que permite a um terceiro ligar o texto que lê ao registo
+/// provado sem receber a chave do agente. O sal ([`EVIDENCE_SALT_ATTR`]) é
+/// cifrado com o resto dos atributos, e um crypto-shred leva-o — o compromisso
+/// que sobra não serve para confirmar um palpite sobre o conteúdo.
+pub const EVIDENCE_COMMITMENT_ATTR: &str = "__heraclitus_evidence_commitment";
+/// Sal do [`EVIDENCE_COMMITMENT_ATTR`]. Nunca fica em claro com cifra ligada.
+pub const EVIDENCE_SALT_ATTR: &str = "__heraclitus_evidence_salt";
+
+/// Compromisso `BLAKE3(domínio || sal || registo em claro)` de um registo
+/// cifrado. Fica em claro, e portanto dentro do que a árvore prova: é o que
+/// permite entregar a alguém o texto de um registo sem lhe dar a chave de todos
+/// os do mesmo agente. O sal ([`SAL_ATTR`]) vai cifrado, e destruir a chave
+/// leva-o: o compromisso que sobra não confirma um palpite.
+pub const COMPROMISSO_ATTR: &str = "__heraclitus_commitment";
+const SAL_ATTR: &str = "__heraclitus_salt";
+const DOMINIO_COMPROMISSO: &[u8] = b"HRKL6:COMMITMENT:V1";
+
+/// A posição de um registo num lote tudo-ou-nada: `<id do lote>/<posição>/<total>`,
+/// a contar de um. Fica em claro para o arranque reconhecer um lote que não
+/// chegou inteiro ao disco sem precisar da chave.
+pub const LOTE_ATTR: &str = "__heraclitus_batch";
+
+pub(crate) fn marcar_lote(id: &str, episodios: &mut [Episode]) {
+    let total = episodios.len();
+    if total < 2 {
+        return;
+    }
+    for (i, e) in episodios.iter_mut().enumerate() {
+        e.attrs
+            .insert(LOTE_ATTR.into(), format!("{id}/{}/{total}", i + 1));
+    }
+}
+
+/// `(posição, total)`, se o episódio faz parte de um lote.
+pub fn posicao_no_lote(e: &Episode) -> Option<(usize, usize)> {
+    let mut p = e.attrs.get(LOTE_ATTR)?.split('/').skip(1);
+    Some((p.next()?.parse().ok()?, p.next()?.parse().ok()?))
+}
+
+fn compromisso(sal: &[u8], episode: &Episode) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(DOMINIO_COMPROMISSO);
+    h.update(sal);
+    h.update(&em_claro(episode));
+    *h.finalize().as_bytes()
+}
+
+/// O episódio nos bytes canónicos, com o LSN a zero: o compromisso calcula-se
+/// antes de ele existir, e quem o liga ao registo é a folha da árvore.
+fn em_claro(episode: &Episode) -> Vec<u8> {
+    v6::bytes_canonicos(0, episode.ts_hlc, episode.id.0.to_bytes(), episode)
+}
+
+/// O sal e o texto em claro que abrem o compromisso de um registo persistido.
+/// `None` se não está cifrado, se é de uma versão sem compromisso ou se a chave
+/// já não existe.
+pub(crate) fn abrir_compromisso(
+    persistido: &Episode,
+    keystore: Option<&KeyStore>,
+) -> Result<Option<v6::Abertura>, HeraclitusError> {
+    if !persistido.attrs.contains_key(COMPROMISSO_ATTR) {
+        return Ok(None);
+    }
+    let mut e = persistido.clone();
+    let Some(sal) = decifrar(&mut e, keystore)?.as_deref().and_then(hex_decode) else {
+        return Ok(None);
+    };
+    Ok(Some(v6::Abertura {
+        sal,
+        canonico: em_claro(&e),
+    }))
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SensitiveFields {
@@ -59,7 +150,11 @@ struct SensitiveFields {
 fn is_public_technical_attr(name: &str) -> bool {
     matches!(
         name,
-        "__heraclitus_idempotency_key" | "__heraclitus_idempotency_hash"
+        // A chave e o hash de idempotência eram gravados em claro e
+        // sobreviviam ao crypto-shred. O hash cobre o conteúdo sem sal: bastava
+        // para confirmar um palpite sobre um registo "apagado". Os registos
+        // antigos continuam a ler-se; os novos cifram-nos com o resto.
+        EVIDENCE_COMMITMENT_ATTR | COMPROMISSO_ATTR | LOTE_ATTR
     )
 }
 
@@ -126,7 +221,7 @@ fn segment_path(dir: &Path, id: SegmentId) -> PathBuf {
 /// seleccionar o backend errado não pode criar um segmento v1--v5 ao lado de
 /// `segments/`/`manifests/` nem alterar bytes existentes.
 fn reject_v6_root(dir: &Path) -> Result<(), HeraclitusError> {
-    if dir.join("segments").is_dir() || dir.join("manifests").is_dir() {
+    if dir.join("segments").e_pasta() || dir.join("manifests").e_pasta() {
         return Err(HeraclitusError::Corruption {
             context: "hrkl legacy open".into(),
             detail: "HRKL v6 layout found; select storage_format=v6 or run an explicit migration"
@@ -427,18 +522,27 @@ pub(crate) fn encode_storage_payload_v6(
                 .map_err(|e| HeraclitusError::Crypto(format!("Keystore Isolation Fault: {e:?}")))?;
             let stored_content =
                 heraclitus_crypto::seal_record(&key, &episode.content, &content_ctx(episode));
-            let public_attrs = episode
+            let mut sal = [0u8; 16];
+            if !heraclitus_core::mundo::acaso::encher(&mut sal) {
+                sal = rand::random();
+            }
+            let mut public_attrs = episode
                 .attrs
                 .iter()
                 .filter(|(k, _)| is_public_technical_attr(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
+            public_attrs.insert(
+                COMPROMISSO_ATTR.into(),
+                hex_encode(&compromisso(&sal, episode)),
+            );
             let sensitive = SensitiveFields {
                 attrs: episode
                     .attrs
                     .iter()
                     .filter(|(k, _)| !is_public_technical_attr(k))
                     .map(|(k, v)| (k.clone(), v.clone()))
+                    .chain([(SAL_ATTR.to_string(), hex_encode(&sal))])
                     .collect(),
                 embedding: episode.embedding.clone(),
             };
@@ -446,9 +550,8 @@ pub(crate) fn encode_storage_payload_v6(
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
             let sealed_fields =
                 heraclitus_crypto::seal_record(&key, &encoded, &fields_ctx(episode));
-            let mut attrs = public_attrs;
-            attrs.insert(ENCRYPTED_FIELDS_ATTR.into(), hex_encode(&sealed_fields));
-            (stored_content, attrs, None)
+            public_attrs.insert(ENCRYPTED_FIELDS_ATTR.into(), hex_encode(&sealed_fields));
+            (stored_content, public_attrs, None)
         }
         None => (
             episode.content.clone(),
@@ -573,14 +676,25 @@ pub fn decrypt_storage_episode_in_place(
     ep: &mut Episode,
     keystore: Option<&KeyStore>,
 ) -> Result<(), HeraclitusError> {
+    decifrar(ep, keystore).map(|_| ())
+}
+
+/// Decifra no lugar e devolve, em hexadecimal, o sal do compromisso. O episódio
+/// fica como foi entregue para gravar: sem sal e sem compromisso.
+fn decifrar(
+    ep: &mut Episode,
+    keystore: Option<&KeyStore>,
+) -> Result<Option<String>, HeraclitusError> {
     let Some(ks) = keystore else {
-        return Ok(());
+        return Ok(None);
     };
     let encrypted_content = heraclitus_crypto::is_encrypted(&ep.content);
     let encrypted_fields = ep.attrs.remove(ENCRYPTED_FIELDS_ATTR);
     if !encrypted_content && encrypted_fields.is_none() {
-        return Ok(());
+        return Ok(None);
     }
+
+    ep.attrs.remove(COMPROMISSO_ATTR);
 
     // Auditoria recursiva 2026-10-03, iteração 1: `try_get` e não `get`. O
     // `get` devolvia `None` também em qualquer falha de I/O no ficheiro da
@@ -590,7 +704,13 @@ pub fn decrypt_storage_episode_in_place(
     let Some(key) = ks.try_get(&ep.agent_id)? else {
         // Ausência é a semântica normal de crypto-shredding, não corrupção.
         apply_shredded_tombstone(ep);
-        return Ok(());
+        if !ks.was_shredded(&ep.agent_id) {
+            // Mas só é um apagamento se houve um: sem a marca, a chave falta.
+            ep.content = heraclitus_crypto::KEY_MISSING.to_vec();
+            ep.attrs.remove(SHREDDED_ATTR);
+            ep.attrs.insert(KEY_MISSING_ATTR.into(), "true".into());
+        }
+        return Ok(None);
     };
 
     // Auditoria recursiva 2026-10-03, iteração 1: depois de um shred, um
@@ -612,7 +732,7 @@ pub fn decrypt_storage_episode_in_place(
             Some(opened) => ep.content = opened,
             None if ks.was_shredded(&ep.agent_id) => {
                 apply_shredded_tombstone(ep);
-                return Ok(());
+                return Ok(None);
             }
             None => {
                 return Err(HeraclitusError::Crypto(format!(
@@ -635,7 +755,7 @@ pub fn decrypt_storage_episode_in_place(
             Some(opened) => opened,
             None if ks.was_shredded(&ep.agent_id) => {
                 apply_shredded_tombstone(ep);
-                return Ok(());
+                return Ok(None);
             }
             None => {
                 return Err(HeraclitusError::Crypto(format!(
@@ -644,13 +764,15 @@ pub fn decrypt_storage_episode_in_place(
                 )))
             }
         };
-        let (sensitive, _): (SensitiveFields, usize) =
+        let (mut sensitive, _): (SensitiveFields, usize) =
             bincode::serde::decode_from_slice(&opened, BINCODE_CFG)
                 .map_err(|e| HeraclitusError::Serialization(e.to_string()))?;
+        let sal = sensitive.attrs.remove(SAL_ATTR);
         ep.attrs.extend(sensitive.attrs);
         ep.embedding = sensitive.embedding;
+        return Ok(sal);
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn initialize_legacy_policy_from_log(
@@ -946,6 +1068,8 @@ pub struct Log {
     /// (auditoria 2026-09-05, A56). O custo é um `fetch_add` relaxado ao lado
     /// de dois preads + CRC-32C + desserialização + decifra: invisível.
     leituras: AtomicU64,
+    /// Posse exclusiva do directório entre processos (ver [`trava`]).
+    _trava: Arc<trava::TravaDoLog>,
 }
 
 /// Leitura posicional: não move o cursor do ficheiro, portanto aceita `&File` e
@@ -956,11 +1080,13 @@ fn ler_exato_em(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Resul
         let n = {
             #[cfg(windows)]
             {
+                #[allow(unused_imports)]
                 use std::os::windows::fs::FileExt;
                 f.seek_read(buf, offset)?
             }
             #[cfg(unix)]
             {
+                #[allow(unused_imports)]
                 use std::os::unix::fs::FileExt;
                 f.read_at(buf, offset)?
             }
@@ -968,7 +1094,7 @@ fn ler_exato_em(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Resul
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                "fim de ficheiro a meio do registo",
+                "fim de ficheiro a meio do registro",
             ));
         }
         buf = &mut buf[n..];
@@ -1034,15 +1160,16 @@ impl Log {
         keystore: Option<Arc<KeyStore>>,
     ) -> Result<Self, HeraclitusError> {
         let dir = dir.into();
-        if dir.exists() {
+        if dir.existe() {
             reject_v6_root(&dir)?;
         }
-        std::fs::create_dir_all(&dir)?;
+        heraclitus_core::ficheiros::criar_pastas(&dir)?;
+        let trava = Arc::new(trava::TravaDoLog::adquirir(&dir)?);
 
         check_and_recover_truncate_intent(&dir)?;
 
         let hlc = Arc::new(Hlc::new());
-        let mut ids: Vec<SegmentId> = std::fs::read_dir(&dir)?
+        let mut ids: Vec<SegmentId> = heraclitus_core::mundo::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
@@ -1124,9 +1251,9 @@ impl Log {
                     return Err(HeraclitusError::Corruption {
                         context: format!("segmento {id} ({})", path.display()),
                         detail: format!(
-                            "registo ilegível no offset {} de um segmento NÃO-ativo \
+                            "registro ilegível no offset {} de um segmento NÃO-ativo \
                              (bit rot / falha de hardware). Recuso truncar: perderia os \
-                             registos seguintes e reescreveria a raiz Merkle sobre o que \
+                             registros seguintes e reescreveria a raiz Merkle sobre o que \
                              sobrasse. Restaure este segmento de backup ou de uma réplica.",
                             scan.valid_len
                         ),
@@ -1149,9 +1276,9 @@ impl Log {
                         return Err(HeraclitusError::Corruption {
                             context: format!("segmento {id} ({})", path.display()),
                             detail: format!(
-                                "registo ilegível no offset {} do segmento ativo que não é uma \
+                                "registro ilegível no offset {} do segmento ativo que não é uma \
                                  escrita interrompida ({motivo}). Recuso truncar: apagaria \
-                                 registos confirmados e reutilizaria os seus LSN. Restaure este \
+                                 registros confirmados e reutilizaria os seus LSN. Restaure este \
                                  segmento de backup ou de uma réplica.",
                                 scan.valid_len
                             ),
@@ -1337,7 +1464,11 @@ impl Log {
         #[cfg(test)]
         let worker_synced_batches = synced_batches.clone();
 
+        // O worker é quem escreve e não é aguardado no drop: a trava só pode cair
+        // quando também ele tiver terminado.
+        let trava_do_worker = trava.clone();
         std::thread::spawn(move || {
+            let _trava = trava_do_worker;
             let _drop_guard = WorkerDropGuard {
                 poisoned: worker_poisoned.clone(),
             };
@@ -1637,7 +1768,9 @@ impl Log {
                                 tentative_lsn += 1;
 
                                 match &fsync_policy {
-                                    FsyncPolicy::Always => sync_required = true,
+                                    FsyncPolicy::Always | FsyncPolicy::Shared => {
+                                        sync_required = true
+                                    }
                                     FsyncPolicy::GroupCommit { interval_ms } => {
                                         if active.last_sync.elapsed().as_millis() as u64
                                             >= *interval_ms
@@ -1763,6 +1896,7 @@ impl Log {
             stamp_lock: std::sync::Mutex::new(()),
             fds: std::sync::Mutex::new(std::collections::HashMap::new()),
             leituras: AtomicU64::new(0),
+            _trava: trava,
         };
         initialize_legacy_policy_from_log(keystore.as_deref(), log.head(), |from, to| {
             log.scan(from, to)
@@ -1996,7 +2130,7 @@ impl Log {
             }
             _ => Err(HeraclitusError::Corruption {
                 context: format!("Segmento: {seg}"),
-                detail: "CRC-32C violado no registo".into(),
+                detail: "CRC-32C violado no registro".into(),
             }),
         }
     }
@@ -2199,7 +2333,7 @@ impl Log {
                                 return Err(HeraclitusError::Corruption {
                                     context: format!("Segmento: {}", container.meta.id),
                                     detail: format!(
-                                        "registo ilegível no LSN {scan_lsn} durante o scan \
+                                        "registro ilegível no LSN {scan_lsn} durante o scan \
                                          (CRC-32C violado?) — recuso devolver um histórico \
                                          com buracos silenciosos"
                                     ),
@@ -2513,7 +2647,7 @@ impl Log {
         // antes de se voltar a tentar — por isso o `Arc` é exclusivo quando
         // se volta a carimbar e o `make_mut` não copia.
         let devolver;
-        let prazo = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let prazo = Instant::now() + std::time::Duration::from_secs(10);
         let mut pendente = Some((Arc::new(episode), tx));
         loop {
             let Some((mut ep, resp_tx)) = pendente.take() else {
@@ -2555,7 +2689,7 @@ impl Log {
             else {
                 unreachable!("o comando devolvido é o mesmo que foi enviado");
             };
-            if std::time::Instant::now() >= prazo {
+            if Instant::now() >= prazo {
                 return Err(HeraclitusError::StorageEngine(format!(
                     "Timeout de canal: pipeline saturado ({ctx})"
                 )));
@@ -2773,14 +2907,14 @@ fn roll_segment(
 /// versão com truncate.
 fn check_and_recover_truncate_intent(dir: &Path) -> Result<(), HeraclitusError> {
     let intent_path = dir.join("truncate.intent");
-    if intent_path.exists() {
+    if intent_path.existe() {
         let mut f = File::open(&intent_path)?;
         let mut buf = [0u8; 16];
         if f.read_exact(&mut buf).is_ok() {
             let seg_id = u64::from_le_bytes(buf[..8].try_into().unwrap_or([0u8; 8]));
             let valid_len = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0u8; 8]));
             let seg_p = segment_path(dir, seg_id);
-            if seg_p.exists() {
+            if seg_p.existe() {
                 // `set_len` em bruto era um bug de recuperação: ele também
                 // ESTENDE. Um segmento criado e morto antes de o cabeçalho lá
                 // chegar é um ficheiro de zero bytes, e o `valid_len` de um
@@ -2812,12 +2946,12 @@ fn check_and_recover_truncate_intent(dir: &Path) -> Result<(), HeraclitusError> 
                     }
                     let victim = u64::from_le_bytes(idb);
                     if victim != seg_id {
-                        let _ = std::fs::remove_file(segment_path(dir, victim));
+                        let _ = heraclitus_core::mundo::fs::remove_file(segment_path(dir, victim));
                     }
                 }
             }
         }
-        let _ = std::fs::remove_file(&intent_path);
+        let _ = heraclitus_core::mundo::fs::remove_file(&intent_path);
         sync_parent_dir(dir)?;
     }
     Ok(())

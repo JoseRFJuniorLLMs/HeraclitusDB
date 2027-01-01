@@ -1,22 +1,24 @@
 # Pacotes Linux
 
-As releases a partir de 3.0.4 distribuem o tarball e pacotes nativos x86_64
-`.deb` e `.rpm`, com checksums e atestação do CI. As dependências são derivadas
-dos binários efetivamente empacotados; confira a versão de glibc exigida pelo
-pacote antes de instalar em uma distribuição mais antiga que o runner de build.
+| ficheiro | para que serve |
+|---|---|
+| `instalar.sh` | instala, atualiza e remove, como serviço ou numa pasta |
+| `heraclitus.toml` | a configuração que o instalador e os pacotes põem em `/etc/heraclitusdb` |
+| `systemd/heraclitusdb.service` | o serviço |
+| `montar-pacote.sh` | monta o `.tar.gz` de uma release a partir dos programas compilados |
+| `build-linux-packages.sh` | faz o `.deb` e o `.rpm` a partir do mesmo conteúdo |
+| `test_instalar.sh` | instala um pacote de verdade e confere o que ficou |
 
-Os pacotes não iniciam nem habilitam o serviço automaticamente. A configuração
-de referência usa loopback. Configure credenciais e a exposição de rede antes
-de habilitar a unidade `heraclitusdb.service`. Os diretórios de dados são
-gerenciados pelo systemd e não são removidos na desinstalação.
+O `.deb` e o `.rpm` criam as credenciais em `/etc/heraclitusdb/credentials` e deixam o
+serviço parado. Depois de rever a configuração:
 
-O `.deb` pode ser instalado com `sudo apt install ./heraclitusdb_*_amd64.deb`.
-O `.rpm` pode ser instalado com `sudo dnf install ./heraclitusdb-*.x86_64.rpm`.
-Uma atualização preserva alterações em `/etc/heraclitusdb/heraclitus.toml`.
-Para usar o TOML, acrescente o caminho à linha `ExecStart` por um override da
-unidade, conforme os comentários da configuração distribuída.
+```bash
+sudo systemctl enable --now heraclitusdb
+```
 
-O empacotador recebe uma pasta de release já qualificada, a versão e a pasta
-de saída: `bash packaging/build-linux-packages.sh DIST VERSION OUT`. Ele requer
-`dpkg-dev`, `rpm` e ferramentas padrão GNU. Nenhum binário é recompilado ou
-alterado durante o empacotamento.
+Atualizar o pacote reinicia o serviço, se estiver ligado, e não toca na configuração
+alterada, nas credenciais nem nos dados. Desinstalar também não.
+
+Os pacotes `heraclitusdb` e `heraclitusdb-completa` são as duas edições; só se instala
+uma. Os programas são compilados em Debian 11, e correm em Debian 11, Ubuntu 20.04,
+RHEL 9 ou mais recentes.

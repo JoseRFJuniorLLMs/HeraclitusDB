@@ -117,7 +117,7 @@ fn cada_versao_de_1_a_5_abre_le_e_preserva_o_que_persistia() {
 
         let log = Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
         let lidos = log.scan(0, eps.len() as u64).unwrap();
-        assert_eq!(lidos.len(), eps.len(), "v{v}: contagem de registos");
+        assert_eq!(lidos.len(), eps.len(), "v{v}: contagem de registros");
 
         for (i, (lsn, lido)) in lidos.iter().enumerate() {
             let esperado = esperado_para_versao(v, &eps[i]);
@@ -155,7 +155,7 @@ fn cada_versao_verifica_a_sua_propria_raiz_merkle() {
             r.merkle_ok, r.sealed
         );
         assert_eq!(r.sealed, 1, "v{v}: o segmento fabricado devia estar selado");
-        assert_eq!(r.records as usize, eps.len(), "v{v}: registos varridos");
+        assert_eq!(r.records as usize, eps.len(), "v{v}: registros varridos");
     }
 }
 
@@ -172,7 +172,7 @@ fn folha_e_crc_do_v1_cobrem_so_o_payload_e_do_v2_mais_a_regiao_autenticada() {
         let bom = format::encode_record(v, 7, e.ts_hlc, &payload).unwrap();
         assert!(
             matches!(format::decode_record(v, &bom), Decoded::Record(7, _, _, _)),
-            "v{v}: o registo íntegro tinha de decodificar"
+            "v{v}: o registro íntegro tinha de decodificar"
         );
 
         // Flip num bit do campo `lsn` — dentro da região autenticada do v2+,
@@ -239,7 +239,7 @@ fn reabrir_uma_geracao_antiga_continua_a_aceitar_escritas() {
         );
 
         let (_l, lido) = log.read(lsn).unwrap().unwrap();
-        assert_eq!(lido.content, b"depois", "v{v}: o registo novo relê-se");
+        assert_eq!(lido.content, b"depois", "v{v}: o registro novo relê-se");
 
         // Os antigos continuam lá e continuam certos.
         let todos = log.scan(0, eps.len() as u64 + 1).unwrap();

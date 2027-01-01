@@ -115,6 +115,14 @@ pub struct Trace {
 
 pub const QUERY_SCAN_CAP: usize = 250_000;
 
+/// Resposta de [`QueryBackend::read_event`].
+#[derive(Debug, Clone)]
+pub enum EventLookup {
+    Found(Lsn, Box<Episode>),
+    Absent,
+    Unknown,
+}
+
 /// Materialization is bounded, but a prefix is never a complete answer.
 /// Callers reading from a capped source must request CAP + 1 (a sentinel).
 pub fn complete_query_rows<T>(rows: Vec<T>) -> Result<Vec<T>, HeraclitusError> {
@@ -520,10 +528,6 @@ struct AttributeIndex {
 /// dano de duplicar acções num log append-only.
 static DECIDE_LOCK: Mutex<()> = Mutex::new(());
 
-/// `(lsn, chave)` de cada vetor residente — ver
-/// [`QueryBackend::resident_vector_keys`].
-pub type ResidentVectorKeys = Vec<(Lsn, Option<f64>)>;
-
 pub trait QueryBackend {
     fn scan(&self, as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError>;
     fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError>;
@@ -558,6 +562,31 @@ pub trait QueryBackend {
         Ok(self
             .attr_lookup(field, value, as_of)?
             .map(|hits| hits.into_iter().map(|(l, _)| l).collect()))
+    }
+    /// Uma PÁGINA dos postings de `field = value`: os próximos `limit` LSNs
+    /// ordenados em `(depois_de, as_of)` (`depois_de = None` = desde o
+    /// início; `as_of = None` = até à cabeça). Auditoria 2027-01-01 #3:
+    /// `attr_lookup_lsns` materializava o posting INTEIRO (com I/O de
+    /// segmento sob o read-lock do índice) mesmo para `LIMIT 5` — medido
+    /// 498 ms sobre um posting gigante. Quem tem índice real sobrepõe isto
+    /// descodificando só a página; o default deriva de `attr_lookup_lsns`
+    /// (correcto, sem o ganho). `Ok(None)` = "o índice não pode responder;
+    /// varre", como no lookup completo; uma página curta/vazia com `Some`
+    /// significa posting esgotado naquele intervalo.
+    fn attr_lookup_lsns_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        as_of: Option<Lsn>,
+        depois_de: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+        Ok(self.attr_lookup_lsns(field, value, as_of)?.map(|lsns| {
+            lsns.into_iter()
+                .filter(|l| depois_de.is_none_or(|d| *l > d))
+                .take(limit)
+                .collect()
+        }))
     }
     /// Complete case-insensitive label lookup. Exact `_kind` postings are not
     /// sufficient when multiple stored labels differ only in ASCII case.
@@ -635,27 +664,27 @@ pub trait QueryBackend {
     ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
         Ok(None)
     }
-    /// Chaves de ordenação por distância calculadas sobre os vetores
-    /// RESIDENTES num índice em memória: um par `(lsn, key(ponto))` por vetor
-    /// indexado com LSN em `[from, to)`. É o que deixa `ORDER BY DIST_*(...)
-    /// LIMIT k` sair sem descodificar a janela inteira do log.
+    /// Chama `visitar(lsn, ponto, norma)` para cada vetor RESIDENTE num índice em
+    /// memória com LSN em `[from, to)`, em que `norma` é a da parte hiperbólica do
+    /// ponto, que o índice já tem calculada: quem se decidir por ela não chega a
+    /// ler o ponto. É o que deixa `ORDER BY DIST_*(...) LIMIT k` sair sem
+    /// descodificar a janela inteira do log.
     ///
     /// Contrato, de que depende o top-k exacto do planner:
-    /// - o ponto de um par é o embedding que o índice recebeu do episódio com
-    ///   aquele LSN; o planner volta a medi-lo no episódio lido do log antes de
+    /// - o ponto é o embedding que o índice recebeu do episódio com aquele LSN; o planner volta a medi-lo no episódio lido do log antes de
     ///   o devolver;
-    /// - um LSN que falte na lista NÃO quer dizer "sem embedding": o planner
-    ///   lê-o do log. A lista pode ter buracos (eventos que não passam pelas
+    /// - um LSN que falte NÃO quer dizer "sem embedding": o planner lê-o do log.
+    ///   Pode haver buracos (eventos que não passam pelas
     ///   views, escritas ainda em voo); um LSN repetido faz o planner varrer.
     ///
-    /// Default `Ok(None)` = sem índice vetorial; o planner varre o log.
-    fn resident_vector_keys(
+    /// Default `Ok(false)` = sem índice vetorial; o planner varre o log.
+    fn resident_vectors(
         &self,
         _from: Lsn,
         _to: Lsn,
-        _key: &dyn Fn(&ProductPoint) -> Option<f64>,
-    ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
-        Ok(None)
+        _visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+    ) -> Result<bool, HeraclitusError> {
+        Ok(false)
     }
     fn recall(
         &self,
@@ -731,25 +760,94 @@ pub trait QueryBackend {
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError>;
 
+    /// O fuso das datas escritas sem fuso.
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        heraclitus_core::data::Fuso::UTC
+    }
+
+    /// O pacote de evidência destes registos (`HISTORY ... WITH PROOF`).
+    fn evidence(&self, _lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        Err(HeraclitusError::Config(
+            "this backend cannot sign evidence".into(),
+        ))
+    }
+
+    /// Um evento pelo seu id. `Unknown` = este backend não tem como saber sem
+    /// varrer o log, e quem chama varre.
+    fn read_event(&self, _id: &str) -> Result<EventLookup, HeraclitusError> {
+        Ok(EventLookup::Unknown)
+    }
+
+    /// `id → causas presentes` de `target` e dos seus antepassados até
+    /// `max_depth` passos, só com eventos abaixo de `as_of` que `keep` aceite.
+    /// Vazio se o próprio `target` não estiver entre eles.
+    ///
+    /// Com [`read_event`](Self::read_event) lê só os antepassados. Sem ele
+    /// varre o log, com o tecto [`QUERY_SCAN_CAP`].
+    fn causal_parents(
+        &self,
+        target: &str,
+        max_depth: usize,
+        as_of: Option<Lsn>,
+        keep: &dyn Fn(&Episode) -> bool,
+    ) -> Result<BTreeMap<String, Vec<String>>, HeraclitusError> {
+        let bound = self.resolve_as_of_bound(as_of)?;
+        let ids = |e: &Episode| e.parents.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if matches!(self.read_event(target)?, EventLookup::Unknown) {
+            for (_, e) in self.scan_range(0, bound)? {
+                if keep(&e) {
+                    parents.insert(e.id.to_string(), ids(&e));
+                }
+            }
+        } else {
+            let mut camada = vec![target.to_string()];
+            let mut vistos: BTreeSet<String> = camada.iter().cloned().collect();
+            // Um passo a mais do que o pedido, para saber que causas do último
+            // nível existem.
+            for _ in 0..=max_depth.saturating_add(1) {
+                let mut seguinte = Vec::new();
+                for id in camada {
+                    let EventLookup::Found(lsn, e) = self.read_event(&id)? else {
+                        continue;
+                    };
+                    if lsn >= bound || !keep(&e) {
+                        continue;
+                    }
+                    let causas = ids(&e);
+                    for c in &causas {
+                        if vistos.insert(c.clone()) {
+                            seguinte.push(c.clone());
+                        }
+                    }
+                    parents.insert(id, causas);
+                }
+                if vistos.len() > QUERY_SCAN_CAP {
+                    return Err(HeraclitusError::ResourceExhausted(format!(
+                        "a cadeia de causas passa de {QUERY_SCAN_CAP} eventos; limite a \
+                         profundidade, como em WHY(\"id\", 10)"
+                    )));
+                }
+                if seguinte.is_empty() {
+                    break;
+                }
+                camada = seguinte;
+            }
+        }
+        let presentes: BTreeSet<String> = parents.keys().cloned().collect();
+        for causas in parents.values_mut() {
+            causas.retain(|c| presentes.contains(c));
+        }
+        Ok(parents)
+    }
+
     fn why(
         &self,
         target: &str,
         max_depth: usize,
         as_of: Option<Lsn>,
     ) -> Result<Trace, HeraclitusError> {
-        let bound = self.resolve_as_of_bound(as_of)?;
-        let events = self.scan_range(0, bound)?;
-        let present: BTreeSet<String> = events.iter().map(|(_, e)| e.id.to_string()).collect();
-        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (_, e) in &events {
-            let ps: Vec<String> = e
-                .parents
-                .iter()
-                .map(|p| p.to_string())
-                .filter(|p| present.contains(p))
-                .collect();
-            parents.insert(e.id.to_string(), ps);
-        }
+        let parents = self.causal_parents(target, max_depth, as_of, &|_| true)?;
         Ok(trace_causes(&parents, target, max_depth))
     }
 
@@ -762,20 +860,34 @@ pub trait QueryBackend {
         cause: &str,
         as_of: Option<Lsn>,
     ) -> Result<Vec<String>, HeraclitusError> {
-        let bound = self.resolve_as_of_bound(as_of)?;
-        let events = self.scan_range(0, bound)?;
-        let present: BTreeSet<String> = events.iter().map(|(_, e)| e.id.to_string()).collect();
-        let mut parents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (_, e) in &events {
-            let ps: Vec<String> = e
-                .parents
-                .iter()
-                .map(|p| p.to_string())
-                .filter(|p| present.contains(p))
-                .collect();
-            parents.insert(e.id.to_string(), ps);
-        }
+        let parents = self.causal_parents(target, usize::MAX, as_of, &|_| true)?;
         Ok(trace_minimal_chain(&parents, target, cause))
+    }
+
+    /// Varre `[0, ate)` em janelas abaixo do cap de materialização,
+    /// visitando cada episódio sem nunca materializar o log inteiro.
+    ///
+    /// Auditoria recursiva 2027-01-01 (#7): DECIDE/ADAPT faziam um único
+    /// `scan_range(0, head)`, que os backends reais capam em
+    /// [`QUERY_SCAN_CAP`] — acima de 250 mil eventos erravam sempre, na
+    /// escala-alvo de 20M estavam mortos. O que eles precisam do
+    /// varrimento é um conjunto pequeno (action_ids / amostras de
+    /// feedback), não os episódios: janela a janela chega.
+    fn varrer_em_janelas(
+        &self,
+        ate: Lsn,
+        visitar: &mut dyn FnMut(&Episode),
+    ) -> Result<(), HeraclitusError> {
+        const JANELA: Lsn = (QUERY_SCAN_CAP / 5) as Lsn;
+        let mut de = 0;
+        while de < ate {
+            let fim = de.saturating_add(JANELA).min(ate);
+            for (_, e) in self.scan_range(de, fim)? {
+                visitar(&e);
+            }
+            de = fim;
+        }
+        Ok(())
     }
 
     fn decide(
@@ -821,14 +933,14 @@ pub trait QueryBackend {
         let g = self.graph()?;
         let mut existing = BTreeSet::new();
 
-        let snapshot_events = self.scan_range(0, self.head()?)?;
-        for (_, e) in snapshot_events {
+        let head = self.head()?;
+        self.varrer_em_janelas(head, &mut |e| {
             if e.kind == EventKind::Action {
                 if let Some(act_id) = e.attrs.get("action_id") {
                     existing.insert(act_id.clone());
                 }
             }
-        }
+        })?;
         let decisions = match as_of_point(as_of) {
             Some(point) => decision::evaluate(&g, point, &policy),
             // `AS OF LSN 0` = estado vazio (não existe LSN < 0): nada a decidir.
@@ -862,20 +974,20 @@ pub trait QueryBackend {
     fn adapt(&self, as_of: Option<Lsn>) -> Result<AdaptReport, HeraclitusError> {
         let bound = self.resolve_as_of_bound(as_of)?;
         let rule = "flag_anomaly";
-        let samples: Vec<LabeledFlag> = self
-            .scan_range(0, bound)?
-            .into_iter()
-            .filter(|(_, e)| e.attrs.get("feedback_rule").map(|r| r.as_str()) == Some(rule))
-            .filter_map(|(_, e)| {
-                let score = e.attrs.get("score")?.parse::<f32>().ok()?;
+        let mut samples: Vec<LabeledFlag> = Vec::new();
+        self.varrer_em_janelas(bound, &mut |e| {
+            if e.attrs.get("feedback_rule").map(|r| r.as_str()) != Some(rule) {
+                return;
+            }
+            if let Some(score) = e.attrs.get("score").and_then(|s| s.parse::<f32>().ok()) {
                 let confirmed = e
                     .attrs
                     .get("verdict")
                     .map(|v| v == "confirm")
                     .unwrap_or(false);
-                Some(LabeledFlag { score, confirmed })
-            })
-            .collect();
+                samples.push(LabeledFlag { score, confirmed });
+            }
+        })?;
 
         let default_threshold = DecisionPolicy::default().anomaly_threshold;
         let learned_threshold = adaptive::learn_threshold(&samples, default_threshold);
@@ -2312,6 +2424,15 @@ impl<'a> VirtualBackend<'a> {
 }
 
 impl QueryBackend for VirtualBackend<'_> {
+    fn fuso(&self) -> heraclitus_core::data::Fuso {
+        self.base.fuso()
+    }
+    fn evidence(&self, lsns: &[Lsn]) -> Result<serde_json::Value, HeraclitusError> {
+        self.base.evidence(lsns)
+    }
+    fn read_event(&self, id: &str) -> Result<EventLookup, HeraclitusError> {
+        self.base.read_event(id)
+    }
     fn kind_lookup_lsns(
         &self,
         label: &str,
@@ -2344,6 +2465,17 @@ impl QueryBackend for VirtualBackend<'_> {
         as_of: Option<Lsn>,
     ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
         self.base.attr_lookup_lsns(field, value, as_of)
+    }
+    fn attr_lookup_lsns_pagina(
+        &self,
+        field: &str,
+        value: &str,
+        as_of: Option<Lsn>,
+        depois_de: Option<Lsn>,
+        limit: usize,
+    ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+        self.base
+            .attr_lookup_lsns_pagina(field, value, as_of, depois_de, limit)
     }
     fn attr_range_lookup_lsns(
         &self,
@@ -2454,5 +2586,179 @@ impl QueryBackend for VirtualBackend<'_> {
         a: Option<Lsn>,
     ) -> Result<Option<MetricsResult>, HeraclitusError> {
         Ok(node_metrics_of(&self.graph, node, a))
+    }
+}
+
+#[cfg(test)]
+mod testes_escala_decide_adapt {
+    //! Auditoria recursiva 2027-01-01 (#7): DECIDE/ADAPT varriam o log
+    //! inteiro com um único `scan_range`, que os backends reais capam em
+    //! `QUERY_SCAN_CAP` — acima de 250 mil eventos, erro sempre.
+    use super::*;
+
+    /// Backend com head acima do cap e o mesmo contrato de `scan_range`
+    /// dos backends reais (LogBackend/Engine): janela maior que o cap é
+    /// erro, nunca resultado parcial.
+    struct Grande;
+
+    impl Grande {
+        fn head_total() -> Lsn {
+            QUERY_SCAN_CAP as Lsn + 50_000
+        }
+    }
+
+    impl QueryBackend for Grande {
+        fn scan(&self, _as_of: Option<Lsn>) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+            self.scan_range(0, Self::head_total())
+        }
+        fn scan_range(&self, from: Lsn, to: Lsn) -> Result<Vec<(Lsn, Episode)>, HeraclitusError> {
+            if to.saturating_sub(from) > QUERY_SCAN_CAP as Lsn {
+                return Err(HeraclitusError::Query(format!(
+                    "query materialization exceeds {QUERY_SCAN_CAP} rows"
+                )));
+            }
+            let head = Self::head_total();
+            Ok((from..to.min(head))
+                .map(|lsn| {
+                    let mut e = Episode::new("ag", EventKind::Observation, Vec::new());
+                    if lsn == head - 1 {
+                        e.kind = EventKind::Action;
+                        e.attrs.insert("action_id".into(), "flag_anomaly:H".into());
+                    }
+                    if lsn == head - 2 {
+                        e.attrs
+                            .insert("feedback_rule".into(), "flag_anomaly".into());
+                        e.attrs.insert("score".into(), "3.0".into());
+                        e.attrs.insert("verdict".into(), "confirm".into());
+                    }
+                    (lsn, e)
+                })
+                .collect())
+        }
+        fn head(&self) -> Result<Lsn, HeraclitusError> {
+            Ok(Self::head_total())
+        }
+        fn graph(&self) -> Result<TemporalGraph, HeraclitusError> {
+            Ok(TemporalGraph::default())
+        }
+        fn append(
+            &self,
+            _label: Option<&str>,
+            _props: &[(String, Value)],
+        ) -> Result<Lsn, HeraclitusError> {
+            Ok(Self::head_total())
+        }
+        fn attr_lookup(
+            &self,
+            _f: &str,
+            _v: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Option<Vec<(Lsn, Episode)>>, HeraclitusError> {
+            Ok(None)
+        }
+        fn recall(
+            &self,
+            _t: &str,
+            _k: usize,
+            _a: Option<Lsn>,
+        ) -> Result<Vec<(Lsn, Episode, f32)>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn nearest(
+            &self,
+            _v: &[f32],
+            _k: usize,
+            _a: Option<Lsn>,
+        ) -> Result<Vec<(Lsn, Episode, f32)>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn provenance(&self, _id: &str) -> Result<Vec<String>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn neighbors(
+            &self,
+            _n: &str,
+            _e: Option<&str>,
+            _a: Option<Lsn>,
+            _m: f32,
+        ) -> Result<Vec<NeighborRow>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn traverse(
+            &self,
+            _s: &str,
+            _d: usize,
+            _a: Option<Lsn>,
+            _m: f32,
+        ) -> Result<Vec<(String, usize)>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn match_edges(
+            &self,
+            _s: Option<&str>,
+            _e: Option<&str>,
+            _d: Option<&str>,
+            _a: Option<Lsn>,
+        ) -> Result<Vec<EdgeRow>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+        fn community(
+            &self,
+            _n: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Option<CommunityResult>, HeraclitusError> {
+            Ok(None)
+        }
+        fn node_metrics(
+            &self,
+            _n: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Option<MetricsResult>, HeraclitusError> {
+            Ok(None)
+        }
+        fn edge_hypotheses(
+            &self,
+            _f: &str,
+            _t: &str,
+            _e: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Option<EdgeHypotheses>, HeraclitusError> {
+            Ok(None)
+        }
+        fn lsn_for_timestamp(&self, _ts: u64) -> Result<Lsn, HeraclitusError> {
+            Ok(Self::head_total())
+        }
+        fn resolve_entity(
+            &self,
+            _k: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Option<String>, HeraclitusError> {
+            Ok(None)
+        }
+        fn entity_cluster(
+            &self,
+            _id: &str,
+            _a: Option<Lsn>,
+        ) -> Result<Vec<String>, HeraclitusError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn decide_e_adapt_acima_do_cap_de_scan() {
+        let be = Grande;
+        let report = be
+            .decide(DecisionPolicy::default(), None)
+            .expect("DECIDE acima de 250 mil eventos não pode errar pelo cap");
+        assert!(report.fired.is_empty(), "grafo vazio: nada a disparar");
+    }
+
+    #[test]
+    fn adapt_acima_do_cap_de_scan() {
+        let be = Grande;
+        let adapt = be
+            .adapt(None)
+            .expect("ADAPT acima de 250 mil eventos não pode errar pelo cap");
+        assert_eq!(adapt.samples, 1, "o feedback no fim do log conta");
     }
 }

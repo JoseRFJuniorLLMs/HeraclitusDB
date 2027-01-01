@@ -4,11 +4,18 @@
 //! planner has statistics to feed on (§3.12).
 
 use crate::ast::*;
-use crate::backend::{materialize_virtual, EdgeRow, QueryBackend, VirtualBackend, QUERY_SCAN_CAP};
+use crate::backend::{
+    materialize_virtual, trace_causes, trace_minimal_chain, EdgeRow, QueryBackend, VirtualBackend,
+    QUERY_SCAN_CAP,
+};
 use crate::fusion::FusionWeights;
-use heraclitus_core::{Episode, EventKind, HeraclitusError, Lsn};
+use heraclitus_core::{data, Episode, EventKind, HeraclitusError, Lsn};
 use heraclitus_index_graph::decision::DecisionPolicy;
 use serde_json::{json, Value as Json};
+
+/// LSNs por página ao paginar um posting de atributo com tecto
+/// (auditoria 2027-01-01 #3).
+const PAGINA_POSTING: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plan {
@@ -16,7 +23,7 @@ pub enum Plan {
         var: String,
         label: Option<String>,
         conditions: Vec<(BoolOp, Condition)>,
-        valid_at: Option<u64>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
         order_by: Option<(OrderKey, bool)>,
         returns: Vec<RetItem>,
@@ -47,7 +54,7 @@ pub enum Plan {
         rel_var: String,
         rel_type: Option<String>,
         conditions: Vec<(BoolOp, Condition)>,
-        valid_at: Option<u64>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
         order_by: Option<(OrderKey, bool)>,
         returns: Vec<RetItem>,
@@ -88,7 +95,15 @@ pub enum Plan {
         target: String,
         max_depth: Option<u32>,
         until: Option<String>,
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
+    },
+    History {
+        valor: String,
+        atributo: String,
+        valid_at: Option<Tempo>,
+        as_of: Option<AsOf>,
+        proof: bool,
     },
     Community {
         node: String,
@@ -118,12 +133,17 @@ pub enum Plan {
     },
 }
 
+/// O instante de um `VALID AT`: um dia sem hora são as 00:00 dele.
+fn validade(t: &Option<Tempo>, be: &dyn QueryBackend) -> Option<u64> {
+    t.map(|t| t.inicio(be.fuso()))
+}
+
 /// Audit #4: AS OF TIMESTAMP is NOT an LSN. Resolution happens at
 /// execution time through `QueryBackend::lsn_for_timestamp`.
 fn resolve_as_of(a: &Option<AsOf>, be: &dyn QueryBackend) -> Result<Option<Lsn>, HeraclitusError> {
     Ok(match a {
         Some(AsOf::Lsn(n)) => Some(*n),
-        Some(AsOf::Timestamp(t)) => Some(be.lsn_for_timestamp(*t)?),
+        Some(AsOf::Timestamp(t)) => Some(be.lsn_for_timestamp(t.fim(be.fuso()))?),
         None => None,
     })
 }
@@ -228,12 +248,27 @@ pub fn plan(stmt: &Stmt) -> Plan {
             target,
             max_depth,
             until,
+            valid_at,
             as_of,
         } => Plan::Why {
             target: target.clone(),
             max_depth: *max_depth,
             until: until.clone(),
+            valid_at: *valid_at,
             as_of: *as_of,
+        },
+        Stmt::History {
+            valor,
+            atributo,
+            valid_at,
+            as_of,
+            proof,
+        } => Plan::History {
+            valor: valor.clone(),
+            atributo: atributo.clone(),
+            valid_at: *valid_at,
+            as_of: *as_of,
+            proof: *proof,
         },
         Stmt::Community {
             node,
@@ -292,7 +327,7 @@ pub fn render(plan: &Plan) -> String {
                 s += &format!("  cond[{op:?}] {:?} {:?} {:?}\n", c.lhs, c.cmp, c.rhs);
             }
             if let Some(t) = valid_at {
-                s += &format!("  ValidAt({t})\n");
+                s += &format!("  ValidAt({t:?})\n");
             }
             if let Some(a) = as_of {
                 s += &format!("  AsOf({a:?})\n");
@@ -353,7 +388,7 @@ pub fn render(plan: &Plan) -> String {
                 s += &format!("  cond[{op:?}] {:?} {:?} {:?}\n", c.lhs, c.cmp, c.rhs);
             }
             if let Some(t) = valid_at {
-                s += &format!("  ValidAt({t})\n");
+                s += &format!("  ValidAt({t:?})\n");
             }
             if let Some(a) = as_of {
                 s += &format!("  AsOf({a:?})\n");
@@ -390,8 +425,11 @@ pub fn render(plan: &Plan) -> String {
         Plan::Hypotheses { from, to, etype, as_of } => format!(
             "HypothesisGraph\n  edge = ({from})-[{etype}]->({to})\n  as_of = {as_of:?}\n"
         ),
-        Plan::Why { target, max_depth, until, as_of } => format!(
-            "CausalTrace(WHY)\n  target = {target}\n  max_depth = {max_depth:?}\n  until = {until:?}\n  as_of = {as_of:?}\n"
+        Plan::Why { target, max_depth, until, valid_at, as_of } => format!(
+            "CausalTrace(WHY)\n  target = {target}\n  max_depth = {max_depth:?}\n  until = {until:?}\n  valid_at = {valid_at:?}\n  as_of = {as_of:?}\n"
+        ),
+        Plan::History { valor, atributo, valid_at, as_of, proof } => format!(
+            "DocumentHistory\n  {atributo} = {valor}\n  valid_at = {valid_at:?}\n  as_of = {as_of:?}\n  proof = {proof}\n"
         ),
         Plan::Community { node, leiden, as_of } => {
             let algo = if *leiden { "Leiden" } else { "ConnectedComponents" };
@@ -531,6 +569,9 @@ fn episode_to_json(lsn: Lsn, e: &Episode) -> Json {
         "content": String::from_utf8_lossy(&e.content),
         "attrs": e.attrs,
         "ts_hlc": e.ts_hlc,
+        "recorded_at": data::iso_ms_utc((e.ts_hlc >> 16) as i64),
+        "valid_from": e.valid_from,
+        "valid_to": e.valid_to,
         // Provenance parents travel with the node so a windowed graph can draw
         // its edges with zero extra queries (the on-demand dashboard relies on
         // this: in-window edges are free, no per-node provenance lookup).
@@ -559,6 +600,9 @@ fn field_of(lsn: Lsn, e: &Episode, field: &str) -> Option<Json> {
         "kind" | "tipo" => Some(json!(kind_label(&e.kind))),
         "content" => Some(json!(String::from_utf8_lossy(&e.content))),
         "ts_hlc" => Some(json!(e.ts_hlc)),
+        "recorded_at" => Some(json!(data::iso_ms_utc((e.ts_hlc >> 16) as i64))),
+        "valid_from" if e.valid_from.is_some() => Some(json!(e.valid_from)),
+        "valid_to" if e.valid_to.is_some() => Some(json!(e.valid_to)),
         other => e.attrs.get(other).map(|v| json!(v)),
     }
 }
@@ -738,6 +782,81 @@ fn cmp_json(a: &Json, b: &Json, cmp: Cmp) -> bool {
     }
 }
 
+/// Todas as versões de um documento, da primeira à última.
+///
+/// A versão em vigor é a mais recente das que valem no instante pedido (ou a mais
+/// recente de todas, sem `VALID AT`): uma correção gravada depois substitui a
+/// anterior mesmo que fale do mesmo período.
+fn historico(
+    be: &dyn QueryBackend,
+    atributo: &str,
+    valor: &str,
+    valida: Option<u64>,
+    bound: Option<Lsn>,
+    proof: bool,
+) -> Result<Json, HeraclitusError> {
+    let limite = bound.unwrap_or(Lsn::MAX);
+    let tem = |e: &Episode| {
+        field_of(0, e, atributo).is_some_and(|v| v.as_str().is_some_and(|v| v.trim() == valor))
+    };
+    let mut versoes: Vec<(Lsn, Episode)> = match be.attr_lookup_lsns(atributo, valor, bound)? {
+        Some(lsns) => {
+            if lsns.len() > QUERY_SCAN_CAP {
+                return Err(HeraclitusError::ResourceExhausted(format!(
+                    "o documento tem mais de {QUERY_SCAN_CAP} versões"
+                )));
+            }
+            let mut v = Vec::with_capacity(lsns.len());
+            for lsn in lsns {
+                v.extend(be.read_lsn(lsn)?);
+            }
+            v
+        }
+        None => be.scan(bound)?,
+    };
+    versoes.retain(|(lsn, e)| *lsn < limite && tem(e));
+    versoes.sort_by_key(|(lsn, _)| *lsn);
+    let vale = |e: &Episode| valida.is_none_or(|t| valid_at_matches(e, t));
+    let em_vigor = versoes
+        .iter()
+        .rev()
+        .find(|(_, e)| vale(e))
+        .map(|(lsn, _)| *lsn);
+    let linhas: Vec<Json> = versoes
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, e))| vale(e))
+        .map(|(i, (lsn, e))| {
+            let mut j = episode_to_json(*lsn, e);
+            j["version"] = json!(i + 1);
+            j["replaces"] = json!(i.checked_sub(1).map(|a| versoes[a].0));
+            j["replaced_by"] = json!(versoes.get(i + 1).map(|p| p.0));
+            j["in_force"] = json!(Some(*lsn) == em_vigor);
+            j
+        })
+        .collect();
+    let mut out = json!({
+        "document": valor,
+        "attribute": atributo,
+        "total_versions": versoes.len(),
+        "in_force": em_vigor,
+        "versions": linhas,
+    });
+    if proof {
+        let lsns: Vec<Lsn> = versoes
+            .iter()
+            .filter(|(_, e)| vale(e))
+            .map(|(lsn, _)| *lsn)
+            .collect();
+        out["evidence"] = if lsns.is_empty() {
+            Json::Null
+        } else {
+            be.evidence(&lsns)?
+        };
+    }
+    Ok(out)
+}
+
 /// Bi-temporalidade (VALID AT t): o facto é válido em `t` se
 /// `valid_from <= t` (ausente = desde sempre) E `t < valid_to` (ausente =
 /// ainda válido). Intervalo meio-aberto `[from, to)` — a mesma convenção dos
@@ -770,6 +889,11 @@ fn valid_at_matches(e: &Episode, t: u64) -> bool {
             .ok()
             .map(Limite::Exacto)
             .or_else(|| s.parse::<f64>().ok().map(Limite::Aprox))
+            // Um atributo com uma data escrita: aqui não há quem diga o fuso.
+            .or_else(|| {
+                let d = data::ler_iso(s)?.inicio(data::Fuso::UTC);
+                Some(Limite::Exacto(u64::try_from(d).unwrap_or(0)))
+            })
     };
     let from_ok = match limite(e.valid_from, "valid_from") {
         None => true,
@@ -979,6 +1103,10 @@ fn ordenar_por_chave(
 /// troço custaria mais do que o varrimento por páginas que o atalho substitui.
 const ATALHO_VETORIAL_MAX_TROCOS: usize = 1024;
 
+/// LSNs que o atalho olha de cada vez, para a memória que usa não crescer com
+/// o log.
+const ATALHO_VETORIAL_JANELA: u64 = 1 << 20;
+
 /// Top-k exacto de `ORDER BY DIST_*(...) ASC LIMIT k` a partir dos vetores
 /// residentes do backend, sem descodificar a janela inteira do log.
 ///
@@ -1004,9 +1132,11 @@ const ATALHO_VETORIAL_MAX_TROCOS: usize = 1024;
 /// Só ASC, por causa desse último ponto: em DESC o `+inf` vem primeiro, e um
 /// embedding que deixou de se ler saltaria para a frente sem ser visto.
 ///
-/// `None` também quando o atalho não se aplica ou não compensa: janela acima
-/// de QUERY_SCAN_CAP (é o varrimento que decide o erro de materialização),
-/// mais lacunas do que residentes, lacunas muito fragmentadas, ou filtros que
+/// O tamanho da janela não conta: não se materializa nada, e por isso o tecto
+/// QUERY_SCAN_CAP, que é o do varrimento, aqui não se aplica.
+///
+/// `None` também quando o atalho não se aplica ou não compensa: mais lacunas do
+/// que residentes, lacunas muito fragmentadas, ou filtros que
 /// rejeitam tantas linhas que a hidratação uma a uma deixaria de ser barata.
 fn topk_por_vetores_residentes(
     be: &dyn QueryBackend,
@@ -1017,73 +1147,150 @@ fn topk_por_vetores_residentes(
     hi: Lsn,
     aceita: &dyn Fn(Lsn, &Episode) -> bool,
 ) -> Result<Option<Vec<(Lsn, Episode)>>, HeraclitusError> {
-    if hi <= lo || hi - lo > QUERY_SCAN_CAP as u64 {
-        return Ok(None);
-    }
-    let Some(mut residentes) = be.resident_vector_keys(lo, hi, &|p| eval_dist_point(kind, q, p))?
-    else {
-        return Ok(None);
-    };
-    residentes.retain(|(l, _)| (lo..hi).contains(l));
-    residentes.sort_unstable_by_key(|(l, _)| *l);
-    if residentes.windows(2).any(|par| par[0].0 == par[1].0) {
-        // Dois vetores para o mesmo LSN: o índice não descreve o log.
-        return Ok(None);
-    }
-    let janela = (hi - lo) as usize;
-    if janela - residentes.len() > janela / 2 {
-        return Ok(None);
-    }
-    let mut trocos = Vec::new();
-    let mut cursor = lo;
-    for &(l, _) in &residentes {
-        if l > cursor {
-            trocos.push((cursor, l));
+    // Quase sempre bastam poucos, e quantos menos se guardam, mais as normas
+    // afastam. Se um filtro os gastar todos, tenta-se com folga.
+    for minimo in [256, 4096] {
+        let r = topk_com_orcamento(
+            be,
+            kind,
+            q,
+            k,
+            k.saturating_mul(8).max(minimo),
+            lo,
+            hi,
+            aceita,
+        )?;
+        match r {
+            Ok(linhas) => return Ok(Some(linhas)),
+            Err(Desiste::Orcamento) if k.saturating_mul(8) < 4096 => {}
+            Err(_) => return Ok(None),
         }
-        cursor = l + 1;
     }
-    if cursor < hi {
-        trocos.push((cursor, hi));
-    }
-    if trocos.len() > ATALHO_VETORIAL_MAX_TROCOS {
-        return Ok(None);
-    }
+    Ok(None)
+}
 
+/// Porque é que o atalho não respondeu.
+enum Desiste {
+    /// O índice não serve para esta janela.
+    Indice,
+    /// Gastaram-se as linhas que se guardaram, e ainda faltavam.
+    Orcamento,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn topk_com_orcamento(
+    be: &dyn QueryBackend,
+    kind: DistKind,
+    q: &[f32],
+    k: usize,
+    orcamento: usize,
+    lo: Lsn,
+    hi: Lsn,
+    aceita: &dyn Fn(Lsn, &Episode) -> bool,
+) -> Result<Result<Vec<(Lsn, Episode)>, Desiste>, HeraclitusError> {
+    if hi <= lo {
+        return Ok(Err(Desiste::Indice));
+    }
     let chave = |d: Option<f64>| d.unwrap_or(f64::INFINITY);
-    let mut entradas: Vec<(f64, Lsn)> =
-        residentes.into_iter().map(|(l, d)| (chave(d), l)).collect();
-    for (inicio, fim) in trocos {
-        let mut de = inicio;
-        while de < fim {
-            let ate = de.saturating_add(4096).min(fim);
-            for (l, e) in be.scan_range(de, ate)? {
-                entradas.push((chave(eval_dist(kind, q, &e)), l));
-            }
-            de = ate;
+    let ordem = |a: &(f64, Lsn), b: &(f64, Lsn)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    // Só se olha para as primeiras `orcamento`, e uma a mais para saber se acabaram.
+    let ficar_com_as_melhores = |v: &mut Vec<(f64, Lsn)>| {
+        if v.len() > orcamento + 1 {
+            v.select_nth_unstable_by(orcamento, ordem);
+            v.truncate(orcamento + 1);
         }
+    };
+    let mut entradas: Vec<(f64, Lsn)> = Vec::new();
+    // As distâncias já vistas dizem a partir de onde um ponto não entra nas
+    // primeiras `orcamento + 1`. Um que se mostre ficar para lá disso não se mede.
+    let mut vistas = Vec::<f64>::new();
+    let mut corte = None::<heraclitus_manifold::CorteHiperbolico>;
+    let c = -heraclitus_manifold::ProductMetric::default().sig.k1;
+    let mut trocos = 0;
+    let mut de = lo;
+    while de < hi {
+        let ate = de.saturating_add(ATALHO_VETORIAL_JANELA).min(hi);
+        let janela = (ate - de) as usize;
+        // Um bit por LSN da janela, para saber quais faltam sem ordenar.
+        let mut ha = vec![0u64; janela.div_ceil(64)];
+        let (mut vetores, mut repetido) = (0, false);
+        let ha_indice = be.resident_vectors(de, ate, &mut |l, p, norma| {
+            let i = match l.checked_sub(de) {
+                Some(i) if l < ate => i as usize,
+                _ => return,
+            };
+            repetido |= ha[i / 64] & (1 << (i % 64)) != 0;
+            ha[i / 64] |= 1 << (i % 64);
+            vetores += 1;
+            if corte.is_some_and(|c| c.longe_pela_norma(norma) || c.longe(q, &p.hyp, norma)) {
+                return;
+            }
+            let d = chave(eval_dist_point(kind, q, p));
+            entradas.push((d, l));
+            if kind != DistKind::Hyp {
+                return;
+            }
+            vistas.push(d);
+            if vistas.len() > 2 * orcamento + 1 {
+                let (_, pior, _) = vistas.select_nth_unstable_by(orcamento, f64::total_cmp);
+                corte = Some(heraclitus_manifold::CorteHiperbolico::novo(q, c, *pior));
+                vistas.truncate(orcamento + 1);
+            }
+        })?;
+        // Dois vetores para o mesmo LSN: o índice não descreve o log.
+        if !ha_indice || repetido || vetores < janela.div_ceil(2) {
+            return Ok(Err(Desiste::Indice));
+        }
+        let mut lacunas: Vec<(Lsn, Lsn)> = Vec::new();
+        for (n, palavra) in ha.iter().enumerate() {
+            let mut faltam = !palavra;
+            while faltam != 0 {
+                let l = de + (n * 64) as u64 + u64::from(faltam.trailing_zeros());
+                faltam &= faltam - 1;
+                match lacunas.last_mut() {
+                    _ if l >= ate => break,
+                    Some((_, fim)) if *fim == l => *fim = l + 1,
+                    _ => lacunas.push((l, l + 1)),
+                }
+            }
+            if trocos + lacunas.len() > ATALHO_VETORIAL_MAX_TROCOS {
+                return Ok(Err(Desiste::Indice));
+            }
+        }
+        trocos += lacunas.len();
+        for (inicio, fim) in lacunas {
+            let mut a = inicio;
+            while a < fim {
+                let b = a.saturating_add(4096).min(fim);
+                for (l, e) in be.scan_range(a, b)? {
+                    entradas.push((chave(eval_dist(kind, q, &e)), l));
+                }
+                a = b;
+            }
+        }
+        ficar_com_as_melhores(&mut entradas);
+        de = ate;
     }
-    entradas.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-
-    let orcamento = k.saturating_mul(8).max(4096);
+    entradas.sort_unstable_by(ordem);
     let mut linhas = Vec::with_capacity(k.min(entradas.len()));
     for (lidas, (d, l)) in entradas.into_iter().enumerate() {
         if linhas.len() >= k {
             break;
         }
         if lidas >= orcamento {
-            return Ok(None);
+            return Ok(Err(Desiste::Orcamento));
         }
         let Some((lido, e)) = be.read_lsn(l)? else {
-            return Ok(None);
+            return Ok(Err(Desiste::Indice));
         };
         if lido != l || chave(eval_dist(kind, q, &e)).total_cmp(&d) != std::cmp::Ordering::Equal {
-            return Ok(None);
+            return Ok(Err(Desiste::Indice));
         }
         if aceita(l, &e) {
             linhas.push((l, e));
         }
     }
-    Ok(Some(linhas))
+    Ok(Ok(linhas))
 }
 
 /// Acumula as linhas aceites de um MATCH. Em modo top-k guarda no máximo
@@ -1549,6 +1756,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             returns,
             limit,
         } => {
+            let valid_at = validade(valid_at, be);
             let head = be.head()?;
             let bound = Some(resolve_as_of(as_of, be)?.unwrap_or(head).min(head));
             // ÍNDICE SECUNDÁRIO: se o WHERE (tudo AND) fixa `n.<campo> = "v"` num
@@ -1564,7 +1772,29 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             enum Fonte {
                 Lsns(Vec<Lsn>),
                 Linhas(Vec<(Lsn, Episode)>),
+                /// Posting paginado (auditoria 2027-01-01 #3): com tecto, o
+                /// planner pede páginas ao índice em vez de materializar o
+                /// posting inteiro para devolver `LIMIT 5`.
+                AttrPagina {
+                    field: String,
+                    value: String,
+                    primeira: Vec<Lsn>,
+                },
             }
+            // LIMIT empurrado para a hidratação: sem ORDER BY — ou com
+            // `ORDER BY n.lsn`, que é a ordem natural dos LSNs — pára-se ao
+            // encher o LIMIT. Com outro ORDER BY é preciso o conjunto inteiro,
+            // capado como sempre. O pós-filtro `aceita` corre ANTES de contar,
+            // por isso o corte é sempre sobre linhas que passam. Calculado
+            // antes da fonte: é o tecto que decide se o posting pagina.
+            let (tecto, inverter) = match (order_by, limit) {
+                (None, Some(k)) => (Some(*k as usize), false),
+                (Some((OrderKey::Field(f), asc)), Some(k)) if f == "lsn" => {
+                    (Some(*k as usize), !*asc)
+                }
+                _ => (None, false),
+            };
+            let (lo_janela, hi_janela) = lsn_window(conditions, bound);
             // A PREFERÊNCIA está em `caminho_de_acesso` — a mesma função que o
             // EXPLAIN lê, para os dois não voltarem a divergir (auditoria
             // 2026-09-05). A cascata DINÂMICA fica aqui e não muda: um caminho
@@ -1572,7 +1802,25 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             // seguir) e daí para a janela.
             let fonte: Option<Fonte> = match caminho_de_acesso(conditions, label.as_deref()) {
                 CaminhoAcesso::AttrEq(field, value) => {
-                    be.attr_lookup_lsns(&field, &value, bound)?.map(Fonte::Lsns)
+                    if tecto.is_some() && !inverter {
+                        // A janela `n.lsn >= lo` entra como `depois_de`: nem
+                        // o prefixo fora da janela é descodificado. `None`
+                        // recua como sempre (rótulo, depois janela).
+                        be.attr_lookup_lsns_pagina(
+                            &field,
+                            &value,
+                            bound,
+                            lo_janela.checked_sub(1),
+                            PAGINA_POSTING,
+                        )?
+                        .map(|primeira| Fonte::AttrPagina {
+                            field,
+                            value,
+                            primeira,
+                        })
+                    } else {
+                        be.attr_lookup_lsns(&field, &value, bound)?.map(Fonte::Lsns)
+                    }
                 }
                 // ÍNDICE ORDENADO (C1.6): WHERE n.<campo> >/< número resolve
                 // pelo range do índice de atributos em vez do scan.
@@ -1625,18 +1873,6 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     && valid_at.is_none_or(|t| valid_at_matches(e, t))
                     && matches(conditions, l, e)
             };
-            // LIMIT empurrado para a hidratação: sem ORDER BY — ou com
-            // `ORDER BY n.lsn`, que é a ordem natural dos LSNs — pára-se ao
-            // encher o LIMIT. Com outro ORDER BY é preciso o conjunto inteiro,
-            // capado como sempre. O pós-filtro `aceita` corre ANTES de contar,
-            // por isso o corte é sempre sobre linhas que passam.
-            let (tecto, inverter) = match (order_by, limit) {
-                (None, Some(k)) => (Some(*k as usize), false),
-                (Some((OrderKey::Field(f), asc)), Some(k)) if f == "lsn" => {
-                    (Some(*k as usize), !*asc)
-                }
-                _ => (None, false),
-            };
             // TOP-K (auditoria GPT-SOL §5 / 2026-09-08, conferida em
             // 2026-10-02): com `ORDER BY <campo> LIMIT k` (campo que não seja
             // o LSN) materializavam-se até QUERY_SCAN_CAP = 250 000 episódios
@@ -1655,6 +1891,10 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             let mut acc = Acumulador::novo(topk);
             match fonte {
                 Some(Fonte::Lsns(mut lsns)) => {
+                    // `n.lsn` no WHERE limita a lista antes de se ler o log: sem
+                    // isto, `WHERE n.lsn >= 5000 LIMIT 300` lia os 5000 primeiros
+                    // só para os deitar fora no pós-filtro.
+                    lsns.retain(|l| (lo_janela..hi_janela).contains(l));
                     if inverter {
                         lsns.reverse();
                     }
@@ -1669,6 +1909,54 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                         }
                     }
                 }
+                Some(Fonte::AttrPagina {
+                    field,
+                    value,
+                    primeira,
+                }) => {
+                    // Página a página, pós-filtrando cada uma, até encher o
+                    // tecto ou esgotar o posting (página curta/vazia). O
+                    // posting inteiro nunca existe em memória.
+                    let mut pagina = primeira;
+                    'paginas: loop {
+                        let curta = pagina.len() < PAGINA_POSTING;
+                        let ultimo = pagina.last().copied();
+                        for l in pagina {
+                            if l >= hi_janela {
+                                break 'paginas;
+                            }
+                            if tecto.is_some_and(|k| acc.len() >= k) {
+                                break 'paginas;
+                            }
+                            if let Some((l, e)) = be.read_lsn(l)? {
+                                if aceita(l, &e) {
+                                    acc.push(l, e)?;
+                                }
+                            }
+                        }
+                        if curta || tecto.is_some_and(|k| acc.len() >= k) {
+                            break;
+                        }
+                        let Some(depois_de) = ultimo else { break };
+                        pagina = be
+                            .attr_lookup_lsns_pagina(
+                                &field,
+                                &value,
+                                bound,
+                                Some(depois_de),
+                                PAGINA_POSTING,
+                            )?
+                            .ok_or_else(|| {
+                                HeraclitusError::Query(
+                                    "o índice de atributos deixou de responder a meio da paginação do posting"
+                                        .into(),
+                                )
+                            })?;
+                        if pagina.is_empty() {
+                            break;
+                        }
+                    }
+                }
                 Some(Fonte::Linhas(linhas)) => {
                     for (l, e) in crate::backend::complete_query_rows(
                         linhas.into_iter().filter(|(l, e)| aceita(*l, e)).collect(),
@@ -1679,7 +1967,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                 None => {
                     // Page by LSN ranges, not by returned row count (shredded
                     // records leave holes). Every range has at most 4096 LSNs.
-                    let (mut lo, mut hi) = lsn_window(conditions, bound);
+                    let (mut lo, mut hi) = (lo_janela, hi_janela);
                     // `ORDER BY DIST_*(...) ASC LIMIT k`: o mesmo top-k a partir
                     // dos vetores residentes, quando o backend os tem (ver
                     // `topk_por_vetores_residentes`). Se responder, não há
@@ -1802,6 +2090,7 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                      filtre por rótulo num padrão de nó, `MATCH (n:{rotulo})`"
                 )));
             }
+            let valid_at = validade(valid_at, be);
             let bound = resolve_as_of(as_of, be)?;
             // Pattern variables constrained in WHERE become graph filters; the
             // inline `[r:type]` label is the default edge type (a WHERE
@@ -2048,13 +2337,20 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             target,
             max_depth,
             until,
+            valid_at,
             as_of,
         } => {
             let bound = resolve_as_of(as_of, be)?;
+            let valida = validade(valid_at, be);
+            let causas = |profundidade| {
+                be.causal_parents(target, profundidade, bound, &|e| {
+                    valida.is_none_or(|t| valid_at_matches(e, t)) || e.id.to_string() == *target
+                })
+            };
             // SPEC-014: `UNTIL "cause"` → minimal causal chain (shortest path in
             // the parent DAG) instead of the ancestor trace.
             if let Some(cause) = until {
-                let chain = be.why_chain(target, cause, bound)?;
+                let chain = trace_minimal_chain(&causas(usize::MAX)?, target, cause);
                 return Ok(json!({
                     "target": target,
                     "cause": cause,
@@ -2062,7 +2358,8 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     "linked": !chain.is_empty(),
                 }));
             }
-            let trace = be.why(target, max_depth.unwrap_or(64) as usize, bound)?;
+            let profundidade = max_depth.unwrap_or(64) as usize;
+            let trace = trace_causes(&causas(profundidade)?, target, profundidade);
             Ok(json!({
                 "target": trace.target,
                 "roots": trace.roots,
@@ -2072,6 +2369,16 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
                     "causes": s.causes,
                 })).collect::<Vec<_>>(),
             }))
+        }
+        Plan::History {
+            valor,
+            atributo,
+            valid_at,
+            as_of,
+            proof,
+        } => {
+            let bound = resolve_as_of(as_of, be)?;
+            historico(be, atributo, valor, validade(valid_at, be), bound, *proof)
         }
         Plan::Hypotheses {
             from,
@@ -2096,6 +2403,18 @@ pub fn execute(plan: &Plan, be: &dyn QueryBackend) -> Result<Json, HeraclitusErr
             }
         }
         Plan::Append { label, props } => {
+            // Auditoria recursiva 2027-01-01 (extra): `CREATE (n:Action
+            // {action_id: ...})` forjava uma ação do DECIDE e envenenava o
+            // conjunto de idempotência dele para sempre (log imutável).
+            // Ações nascem só do DECIDE, pelo `append` interno do backend.
+            if label
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case("action"))
+            {
+                return Err(HeraclitusError::Query(
+                    "CREATE :Action é reservado ao DECIDE; ações não se criam à mão".into(),
+                ));
+            }
             let lsn = be.append(label.as_deref(), props)?;
             Ok(json!({ "lsn": lsn }))
         }
@@ -2286,6 +2605,9 @@ mod testes_rotulo_indice {
     /// Um posting com 1 000 LSNs e `LIMIT 5` custa 5 leituras — não 1 000.
     struct Contador {
         leituras: std::cell::Cell<usize>,
+        /// LSNs materializados pelo lookup COMPLETO do posting (auditoria
+        /// 2027-01-01 #3: um LIMIT pequeno não pode pagar o posting inteiro).
+        materializados: std::cell::Cell<usize>,
         total: u64,
         index: bool,
     }
@@ -2316,10 +2638,28 @@ mod testes_rotulo_indice {
             value: &str,
             _as_of: Option<Lsn>,
         ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
-            Ok(
-                (self.index && field == "cor" && value == "azul")
-                    .then(|| (0..self.total).collect()),
-            )
+            let out = (self.index && field == "cor" && value == "azul")
+                .then(|| (0..self.total).collect::<Vec<Lsn>>());
+            if let Some(lsns) = &out {
+                self.materializados
+                    .set(self.materializados.get() + lsns.len());
+            }
+            Ok(out)
+        }
+        fn attr_lookup_lsns_pagina(
+            &self,
+            field: &str,
+            value: &str,
+            as_of: Option<Lsn>,
+            depois_de: Option<Lsn>,
+            limit: usize,
+        ) -> Result<Option<Vec<Lsn>>, HeraclitusError> {
+            if !(self.index && field == "cor" && value == "azul") {
+                return Ok(None);
+            }
+            let bound = as_of.unwrap_or(self.total).min(self.total);
+            let inicio = depois_de.map_or(0, |d| d + 1);
+            Ok(Some((inicio..bound).take(limit).collect()))
         }
         fn read_lsn(&self, lsn: Lsn) -> Result<Option<(Lsn, Episode)>, HeraclitusError> {
             self.leituras.set(self.leituras.get() + 1);
@@ -2438,6 +2778,7 @@ mod testes_rotulo_indice {
     fn limit_e_empurrado_para_a_hidratacao_do_indice() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: 1000,
             index: true,
         };
@@ -2467,14 +2808,14 @@ mod testes_rotulo_indice {
             vec![999, 998, 997]
         );
         assert_eq!(be.leituras.get(), 3);
-        // Um pos-filtro que rejeita: continua-se a ler ate encher — o corte
-        // e sobre linhas que PASSAM, nunca sobre candidatos.
+        // `n.lsn` no WHERE corta a lista antes de se ler o log. (O pos-filtro
+        // que rejeita linhas lidas esta em `audit_selective_limit_...`.)
         be.leituras.set(0);
         assert_eq!(
             lsns("MATCH (n) WHERE n.cor = \"azul\" AND n.lsn >= 10 RETURN n LIMIT 2"),
             vec![10, 11]
         );
-        assert_eq!(be.leituras.get(), 12);
+        assert_eq!(be.leituras.get(), 2);
         // Outro ORDER BY precisa do conjunto inteiro: hidrata tudo, como sempre.
         be.leituras.set(0);
         let v = lsns("MATCH (n) WHERE n.cor = \"azul\" RETURN n ORDER BY n.agent_id ASC LIMIT 2");
@@ -2482,11 +2823,55 @@ mod testes_rotulo_indice {
         assert_eq!(be.leituras.get(), 1000);
     }
 
+    /// Auditoria 2027-01-01 #3: com tecto (LIMIT sem ORDER BY, ou ORDER BY
+    /// lsn ASC) o planner tem de paginar o posting — nunca materializar os
+    /// 100 000 LSNs para devolver 5 linhas.
+    #[test]
+    fn limit_pequeno_pagina_o_posting_sem_o_materializar() {
+        let be = Contador {
+            leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
+            total: 100_000,
+            index: true,
+        };
+        let lsns = |q: &str| -> Vec<u64> {
+            crate::execute(q, &be)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["lsn"].as_u64().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            lsns("MATCH (n) WHERE n.cor = \"azul\" RETURN n LIMIT 5"),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(be.leituras.get(), 5);
+        assert_eq!(
+            be.materializados.get(),
+            0,
+            "LIMIT 5 materializou o posting inteiro em vez de paginar"
+        );
+        // ORDER BY lsn ASC é a ordem natural: também pagina, e a janela
+        // `n.lsn >=` entra como `depois_de`, sem varrer o prefixo.
+        be.leituras.set(0);
+        assert_eq!(
+            lsns(
+                "MATCH (n) WHERE n.cor = \"azul\" AND n.lsn >= 5000 RETURN n ORDER BY n.lsn ASC LIMIT 2"
+            ),
+            vec![5000, 5001]
+        );
+        assert_eq!(be.leituras.get(), 2);
+        assert_eq!(be.materializados.get(), 0);
+    }
+
     #[test]
     fn audit_selective_limit_after_old_candidate_cap() {
         for index in [false, true] {
             let be = Contador {
                 leituras: std::cell::Cell::new(0),
+                materializados: std::cell::Cell::new(0),
                 total: QUERY_SCAN_CAP as u64 + 2,
                 index,
             };
@@ -2506,6 +2891,7 @@ mod testes_rotulo_indice {
     fn audit_descending_scan_reads_the_global_tail() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: QUERY_SCAN_CAP as u64 + 2,
             index: false,
         };
@@ -2518,6 +2904,7 @@ mod testes_rotulo_indice {
     fn audit_fractional_and_negative_lsn_bounds_are_conservative() {
         let be = Contador {
             leituras: std::cell::Cell::new(0),
+            materializados: std::cell::Cell::new(0),
             total: 3,
             index: false,
         };
@@ -2776,18 +3163,19 @@ mod testes_topk_vetores_residentes {
             self.lidas.set(self.lidas.get() + 1);
             Ok(self.linhas.get(lsn as usize).cloned().map(|e| (lsn, e)))
         }
-        fn resident_vector_keys(
+        fn resident_vectors(
             &self,
             from: Lsn,
             to: Lsn,
-            key: &dyn Fn(&ProductPoint) -> Option<f64>,
-        ) -> Result<Option<ResidentVectorKeys>, HeraclitusError> {
-            Ok(self.residentes.as_ref().map(|r| {
-                r.iter()
-                    .filter(|(l, _)| (from..to).contains(l))
-                    .map(|(l, p)| (*l, key(p)))
-                    .collect()
-            }))
+            visitar: &mut dyn FnMut(Lsn, &ProductPoint, f64),
+        ) -> Result<bool, HeraclitusError> {
+            let Some(r) = &self.residentes else {
+                return Ok(false);
+            };
+            for (l, p) in r.iter().filter(|(l, _)| (from..to).contains(l)) {
+                visitar(*l, p, norma(p));
+            }
+            Ok(true)
         }
         fn builtin_eq_lsns(
             &self,
@@ -2916,6 +3304,10 @@ mod testes_topk_vetores_residentes {
         }
     }
 
+    fn norma(p: &ProductPoint) -> f64 {
+        heraclitus_manifold::PreparedPoint::new(&Default::default(), p).hyp_norm()
+    }
+
     /// xorshift64: determinístico, sem depender de `rand` nos testes.
     struct Sorte(u64);
 
@@ -3036,6 +3428,64 @@ mod testes_topk_vetores_residentes {
         let be = igual_ao_varrimento(gql, &linhas, Vetores::fiel(&linhas));
         assert_eq!(be.varridas.get(), 0);
         assert_eq!(be.lidas.get(), 10);
+    }
+
+    /// Com mais vetores do que os que se guardam, os que as normas afastam não
+    /// se medem, e a resposta é a mesma: com pontos fora da bola, à distância
+    /// zero, com `NaN`, repetidos e em qualquer dimensão.
+    #[test]
+    fn o_corte_pelas_normas_nao_muda_a_resposta() {
+        for (semente, dim) in [(1u64, 1usize), (2, 2), (3, 2), (4, 5)] {
+            let mut sorte = Sorte(semente.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let linhas: Vec<Episode> = (0..20_000)
+                .map(|i| {
+                    let mut v: Vec<f32> = (0..dim)
+                        .map(|_| (sorte.ate(2001) as f32 - 1000.0) / 1100.0)
+                        .collect();
+                    match sorte.ate(500) {
+                        0 => v[0] = f32::NAN,
+                        1 => v[0] = 3.0,
+                        2 => v.fill(0.1),
+                        3 => v.fill(0.1 + f32::EPSILON),
+                        _ => {}
+                    }
+                    let mut e = episodio(i, (sorte.ate(900) != 0).then(|| ponto(v)));
+                    let cor = if i % 60 == 0 { "azul" } else { "verde" };
+                    e.attrs.insert("cor".into(), cor.into());
+                    e
+                })
+                .collect();
+            let mut gastou = false;
+            for x in ["0.1", "0.0", "0.99", "7.0"] {
+                let q = vec![x; dim].join(", ");
+                for resto in ["LIMIT 10", "LIMIT 900"] {
+                    let gql = format!("MATCH (n) RETURN n ORDER BY DIST_HYP([{q}]) ASC {resto}");
+                    let be = igual_ao_varrimento(&gql, &linhas, Vetores::fiel(&linhas));
+                    assert!(be.varridas.get() < 100, "{gql}: {}", be.varridas.get());
+                }
+                // Um filtro que gasta as primeiras 256 e chega nas 4096.
+                let gql = format!(
+                    "MATCH (n) WHERE n.cor = \"azul\" RETURN n ORDER BY DIST_HYP([{q}]) ASC LIMIT 10"
+                );
+                let be = igual_ao_varrimento(&gql, &linhas, Vetores::fiel(&linhas));
+                assert!(be.varridas.get() < 100, "{gql}: {}", be.varridas.get());
+                gastou |= be.lidas.get() > 500;
+            }
+            assert!(gastou, "nenhuma consulta precisou de mais do que 256");
+        }
+    }
+
+    /// Acima do tecto do varrimento não há o que materializar.
+    #[test]
+    fn mais_vetores_do_que_o_tecto_do_varrimento() {
+        let n = QUERY_SCAN_CAP + 10;
+        let mut linhas = vec![episodio(0, Some(ponto(vec![0.5, 0.5]))); n];
+        linhas[n - 1].embedding = Some(ponto(vec![0.1, 0.1]));
+        let be = Vetores::novo(linhas.clone(), Some(Vetores::fiel(&linhas)));
+        let gql = "MATCH (n) RETURN n ORDER BY DIST_HYP([0.1, 0.1]) ASC LIMIT 2";
+        let r = crate::execute(gql, &be).unwrap();
+        assert_eq!((&r[0]["lsn"], &r[1]["lsn"]), (&json!(n - 1), &json!(0)));
+        assert_eq!(be.lidas.get(), 2);
     }
 
     /// Um ponto residente que já não descreve o episódio (crypto-shred apagou

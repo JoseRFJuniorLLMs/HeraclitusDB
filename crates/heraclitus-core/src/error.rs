@@ -38,6 +38,38 @@ pub enum HeraclitusError {
     #[error("idempotency conflict for key {key}")]
     IdempotencyConflict { key: String },
 
+    /// A credencial não chega para isto. O texto pode ir para quem pediu.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
+    /// A operação é de um módulo opcional que não está ligado neste servidor.
+    #[error(
+        "the `{module}` module is not enabled on this server: {}",
+        if *installed {
+            "add it to `modules` in the configuration and restart"
+        } else {
+            "this edition does not include it; use the full edition and add it to `modules`"
+        }
+    )]
+    ModuleDisabled { module: String, installed: bool },
+
+    /// Este nó ainda não pode responder a isto, e outro pedido mais tarde (ou a
+    /// outro nó) pode. O texto diz o que falta.
+    #[error("not ready: {0}")]
+    NotReady(String),
+
+    /// A condição de uma gravação não se verificou: há uma versão mais nova (ou
+    /// já há uma, quando se pediu que não houvesse).
+    #[error(
+        "condition failed: the latest record with {atributo} = {valor} is {}",
+        ultimo.map_or("none".to_string(), |l| format!("LSN {l}"))
+    )]
+    ConditionFailed {
+        atributo: String,
+        valor: String,
+        ultimo: Option<u64>,
+    },
+
     /// A memória dos índices passou do `index_memory_budget_bytes` com a
     /// política `reject_writes`. Repetível: o append pode ser tentado de novo
     /// quando a memória voltar abaixo do teto.

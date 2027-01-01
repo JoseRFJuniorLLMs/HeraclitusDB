@@ -19,7 +19,7 @@ fn abrir(dir: &std::path::Path) -> Engine {
     let cfg = HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     Engine::open(&cfg).unwrap()
 }
@@ -28,7 +28,7 @@ fn episodio(i: usize, dossie: &str) -> Episode {
     let mut e = Episode::new(
         "ana",
         EventKind::Observation,
-        format!("registo {i}").into_bytes(),
+        format!("registro {i}").into_bytes(),
     );
     e.attrs.insert("dossie".into(), dossie.into());
     e

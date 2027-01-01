@@ -1,40 +1,219 @@
-# HeraclitusDB — configuração de exemplo.
-# Copie para `config.local.toml` (ignorado pelo Git) e ajuste. Carregue com:
-#   heraclitus-server -- config.local.toml
-# Ou use as env `HERACLITUS_*` (têm prioridade) — ver abaixo.
+# HeraclitusDB: todas as chaves da configuração.
+#
+# As que estão escritas têm o valor que valem quando ninguém as escreve; as que
+# estão comentadas não têm valor nenhum até alguém o dar. Copie só o que mudar.
+#
+#     heraclitus-server config.local.toml
+#
+# Uma chave que não existe impede o arranque. Quase todas têm uma variável de
+# ambiente, que manda mais do que este ficheiro; está indicada ao lado.
 
-# Diretório de dados (log + views + keys). Default: ./data
-# Env: HERACLITUS_DATA_DIR
+# ── Dados e durabilidade ─────────────────────────────────────────────────────
+
+# O log, as chaves, os índices e as provas.                 HERACLITUS_DATA_DIR
 data_dir = "./data"
+# "v6", ou "legacy" para abrir uma base v1 a v5.      HERACLITUS_STORAGE_FORMAT
+storage_format = "v6"
+# Quando uma gravação se confirma:                             HERACLITUS_FSYNC
+#   shared        depois de estar no disco; as simultâneas partilham o fsync
+#   always        depois de um fsync só dela
+#   group_commit  antes: um corte de energia pode levar os últimos interval_ms
+fsync = { mode = "shared" }
+# Tamanho a que um segmento fecha, em bytes.       HERACLITUS_SEGMENT_MAX_BYTES
+segment_max_bytes = 8388608
+# Cifra cada registro no disco, com uma chave por agent_id em <data_dir>/keys. É o
+# que permite apagar alguém. Não cifra o que já lá está: ver `migrate-encrypt`.
+#                                                         HERACLITUS_ENCRYPTION
+encryption_at_rest = false
+# Onde fica a chave que assina o estado. Sem isto, <data_dir>/signing. Quem a lê
+# assina como a base: em produção, ponha-a noutro disco. HERACLITUS_SIGNING_DIR
+# signing_dir = "/etc/heraclitusdb/signing"
+# O fuso das datas escritas sem fuso: Z, ou -03:00.
+#                                                  HERACLITUS_DEFAULT_UTC_OFFSET
+default_utc_offset = "Z"
 
-# Endereços de bind. Mantenha em 127.0.0.1 a menos que haja um proxy TLS à frente.
-# Env: HERACLITUS_GRPC_ADDR / HERACLITUS_REST_ADDR
-grpc_addr = "127.0.0.1:7474"
+# ── Rede ─────────────────────────────────────────────────────────────────────
+
+# Fora de 127.0.0.1 o gRPC só arranca com TLS e credenciais.
+grpc_addr = "127.0.0.1:7474"                             # HERACLITUS_GRPC_ADDR
+# O HTTP: /v1, /stats, /metrics, painel. Não tem TLS; para o expor, ponha um proxy
+# com TLS à frente.                                        HERACLITUS_REST_ADDR
 rest_addr = "127.0.0.1:7475"
+# Certificado e chave do servidor, em PEM.  HERACLITUS_TLS_CERT, HERACLITUS_TLS_KEY
+# tls_cert_path = "/etc/heraclitusdb/tls/server.crt"
+# tls_key_path = "/etc/heraclitusdb/tls/server.key"
+# Com isto, cada cliente também apresenta um certificado.
+#                                                       HERACLITUS_TLS_CLIENT_CA
+# tls_client_ca_path = "/etc/heraclitusdb/tls/clientes.crt"
+# A página em http://<rest_addr>/painel. Só lê.                HERACLITUS_PANEL
+panel = false
+# Sites que podem chamar o HTTP a partir de um navegador.
+#                                                    HERACLITUS_REST_CORS_ORIGINS
+rest_cors_origins = []
 
-# ── Segurança (novo) ─────────────────────────────────────────────────────────
+# ── Quem entra ───────────────────────────────────────────────────────────────
 
-# Autenticação por bearer-token. Quando definido, TODA chamada gRPC exige
-# `authorization: Bearer <token>`. Comente/remova para deixar sem auth (default).
-# Env: HERACLITUS_AUTH_TOKEN
-# auth_token = "troque-por-um-segredo-forte"
+# As credenciais, criadas com `heraclitus init-credentials`. Relido quando muda.
+#                                                    HERACLITUS_CREDENTIALS_FILE
+# credentials_file = "/etc/heraclitusdb/credentials/credentials.json"
+# Em alternativa, aqui mesmo; `access_credentials = []` é não haver nenhuma.
+access_credentials = []
+# Um só token, com todos os poderes: para experimentar. HERACLITUS_AUTH_TOKEN
+# auth_token = "defina-o-seu-token-aqui"
+# Um só utilizador do HTTP, com todos os poderes.       HERACLITUS_REST_AUTH_FILE
+# rest_basic_auth = "utilizador:senha"
+# Deixa apagar um titular pelo HTTP. É irreversível.
+#                                                   HERACLITUS_REST_ALLOW_ERASURE
+rest_allow_erasure = false
+# Escreve no próprio log quem consultou o quê.          HERACLITUS_AUDIT_QUERIES
+audit_queries = false
+# E quem fez operações de administração.                 HERACLITUS_AUDIT_ADMIN
+audit_admin = true
+# Recusa arrancar sem cifra, credenciais, auditoria, fsync e carimbo a sério.
+#                                                         HERACLITUS_PRODUCTION
+production_mode = false
 
-# Cifra em repouso (ChaCha20-Poly1305) com chave por agent_id em <data_dir>/keys.
-# Habilita crypto-shredding (admin op `shred:<agent_id>`). Default: false.
-# Env: HERACLITUS_ENCRYPTION=on
-# encryption_at_rest = true
+# ── Manutenção, em segundos; 0 desliga ───────────────────────────────────────
 
-# ── Durabilidade / desempenho ────────────────────────────────────────────────
-# segment_max_bytes = 268435456          # 256 MB
-# memtable_cap = 100000
-# Teto da memória dos índices residentes (views, atributos, memtable), em bytes.
-# Sem ele a memória só é reportada (/metrics, /stats). Com "reject_writes",
-# os appends de clientes recebem RESOURCE_EXHAUSTED enquanto a última amostra
-# estiver acima do teto; com "warn" (omissão) só se sinaliza.
-# index_memory_budget_bytes = 8589934592   # 8 GiB
-# index_memory_policy = "warn"              # ou "reject_writes"
-# index_memory_sample_secs = 30
-# compaction_max_cores = 1
-# activation_decay = 0.5
-# Env: HERACLITUS_FSYNC=always | group_commit:5
-# fsync = { mode = "group_commit", interval_ms = 5 }
+# Idade máxima de um registro num segmento por fechar.
+v6_seal_interval_secs = 3600                       # HERACLITUS_V6_SEAL_INTERVAL
+# Comprime os segmentos fechados.               HERACLITUS_V6_PACKING_INTERVAL
+v6_packing_interval_secs = 30
+# Apaga as versões físicas já substituídas, e quantos catálogos guarda.
+v6_gc_interval_secs = 300                            # HERACLITUS_V6_GC_INTERVAL
+v6_gc_keep_manifests = 3
+# O vigia: relê a base inteira a cada tanto, a este ritmo, e avisa se o disco
+# mudou.     HERACLITUS_SCRUB_INTERVAL, HERACLITUS_SCRUB_RECORDS_PER_SEC
+scrub_interval_secs = 86400
+scrub_records_per_sec = 20000
+# Guarda o estado dos índices, para arrancar sem reler o log todo.
+#                                                 HERACLITUS_CHECKPOINT_INTERVAL
+checkpoint_interval_secs = 300
+# Grava no log métricas do próprio servidor.      HERACLITUS_TELEMETRY_INTERVAL
+telemetry_interval_secs = 0
+
+# ── Memória e índices ────────────────────────────────────────────────────────
+
+# Registros recentes em memória.
+memtable_cap = 100000
+# Teto da memória dos índices, em bytes, e o que fazer acima dele: "warn" só
+# avisa, "reject_writes" recusa gravações.
+# index_memory_budget_bytes = 8589934592
+index_memory_policy = "warn"
+index_memory_sample_secs = 30
+# Os índices dos segmentos comprimidos.
+v6_hrki_interval_secs = 45
+v6_hrki_bloom_fpr = 0.01
+v6_hrki_index_agent_id = true
+v6_hrki_index_session_id = true
+compaction_max_cores = 1
+
+# ── Edição completa ──────────────────────────────────────────────────────────
+
+# Que módulos ligar:                                          HERACLITUS_MODULES
+#   search  RECALL, NEAREST, FUSE (texto e vetores)
+#   graph   grafo temporal de relações e resolução de entidades
+#   soc     eventos de segurança, casos, Sentinel
+#   agent   registro de agentes de IA, configurado em [agent_black_box]
+modules = []
+# Quanto a memória decai com o tempo, no módulo search.
+activation_decay = 0.5
+
+# ── Compilados à parte ───────────────────────────────────────────────────────
+
+# `--features analytics`: SQL, e o log em Arrow Flight neste endereço.
+#                                                          HERACLITUS_FLIGHT_ADDR
+# flight_addr = "127.0.0.1:7476"
+# `--features tier`: segmentos fechados em armazenamento de objetos, e a base em
+# Parquet, Iceberg e Delta.
+cold_tier_path = "./data/cold"                       # HERACLITUS_COLD_TIER_PATH
+tier_compaction_interval_secs = 0
+v6_lakehouse_interval_secs = 0
+v6_lakehouse_path = ""
+v6_lakehouse_table = "episodios"
+v6_lakehouse_export_batch_rows = 8192
+# `--features distill`: resume observações em factos.
+distill_interval_secs = 0
+
+# ── Carimbo do tempo (RFC 3161, ICP-Brasil) ──────────────────────────────────
+
+compliance_enabled = false                              # HERACLITUS_COMPLIANCE
+compliance_interval_secs = 300
+compliance_min_lsn_step = 10000
+# "local" é só para desenvolvimento; a sério é "https", com as âncoras abaixo.
+compliance_tsa_mode = "local"
+compliance_tsa_url = ""                         # HERACLITUS_COMPLIANCE_TSA_URL
+compliance_tsa_policy = "ACT-dev"
+# compliance_tsa_policy_oid = "2.16.76.1.6.6"
+# compliance_trust_store_dir = "/etc/heraclitusdb/trust-store"
+# "off", "controlled" (só o destino acima) ou "strict-air-gap".
+compliance_sovereignty_mode = "off"
+# compliance_crl_dir = "/etc/heraclitusdb/crl"
+compliance_crl_max_staleness_secs = 0
+compliance_crl_exigir_next_update = true
+
+# ── Limites por cliente; 0 é sem limite ──────────────────────────────────────
+
+# Um cliente é uma credencial, ou um endereço quando não apresenta nenhuma.
+[client_limits]
+max_connections = 4096                              # HERACLITUS_MAX_CONNECTIONS
+max_connections_per_ip = 0                   # HERACLITUS_MAX_CONNECTIONS_PER_IP
+max_in_flight = 1024                                  # HERACLITUS_MAX_IN_FLIGHT
+requests_per_second = 0                         # HERACLITUS_REQUESTS_PER_SECOND
+burst = 0                                             # HERACLITUS_REQUEST_BURST
+
+# ── Vários servidores com o mesmo log (edição completa) ──────────────────────
+
+# As gravações passam pelo líder e confirmam-se quando a maioria as tem. Fora de
+# 127.0.0.1 exige transport = "grpc" e os certificados.       HERACLITUS_RAFT_*
+# [replication]
+# node_id = 1
+# raft_addr = "10.0.0.1:8474"
+# peers = { 1 = "10.0.0.1:8474", 2 = "10.0.0.2:8474", 3 = "10.0.0.3:8474" }
+# bootstrap = true
+# transport = "grpc"
+# tls_cert_path = "/etc/heraclitusdb/raft/no.crt"
+# tls_key_path = "/etc/heraclitusdb/raft/no.key"
+# tls_ca_path = "/etc/heraclitusdb/raft/ca.crt"
+
+# ── Sentinel (módulo soc) ────────────────────────────────────────────────────
+
+[sentinel]
+enabled = false
+mode = "disabled"
+queue_capacity = 65536
+worker_threads = 4
+pipeline_version = 1
+catch_up_batch = 1024
+replay_batch_events = 8192
+snapshot_interval_events = 100000
+snapshot_interval_secs = 300
+# health_gate_tenant_id = "inquilino"
+
+[sentinel.l1]
+enabled = false
+# rules_path = "/etc/heraclitusdb/regras"
+max_lateness_ms = 300000
+history_capacity = 100000
+
+[sentinel.l2]
+enabled = false
+minimum_support = 20
+learning_delay_events = 10
+shadow_only = true
+suspicious_severity = 7
+
+[sentinel.l3]
+enabled = false
+max_graph_hops = 6
+
+[sentinel.threat]
+enabled = false
+feeds_dir = ""
+source_id = "threat-feed"
+trust_level = "untrusted"
+minimum_confidence = 0
+default_ttl_secs = 2592000
+
+[sentinel.recovery]
+cursor_policy = "rebuild"

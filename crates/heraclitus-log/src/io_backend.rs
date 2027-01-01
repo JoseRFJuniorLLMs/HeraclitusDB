@@ -37,7 +37,7 @@
 //! `LinuxUringIo` passa a ser escrever uma implementação deste contrato e
 //! provar as suas propriedades, em vez de mexer no ciclo do writer.
 
-use std::fs::File;
+use heraclitus_core::mundo::fs::File;
 use std::io;
 use std::io::Write;
 
@@ -129,7 +129,7 @@ mod tests {
     fn ficheiro_temporario() -> (tempfile::TempDir, File) {
         let dir = tempfile::tempdir().unwrap();
         let caminho = dir.path().join("seg.hrkl");
-        let f = std::fs::OpenOptions::new()
+        let f = heraclitus_core::mundo::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)

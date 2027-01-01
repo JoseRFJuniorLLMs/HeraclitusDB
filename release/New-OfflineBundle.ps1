@@ -54,9 +54,11 @@ Copy-New $server $serverDest
 Copy-New $qualifier $qualifierDest
 
 foreach ($relative in @(
-    'windows\heraclitus-service.ps1',
-    'windows\heraclitus-production.ps1',
-    'windows\heraclitus-backup.ps1',
+    'windows\instalar.ps1',
+    'packaging\instalar.sh',
+    'packaging\heraclitus.toml',
+    'config.toml.example',
+    'docs\runbooks\installation.md',
     'SECURITY.md',
     'docs\security\vulnerability-response.md',
     'docs\qualification\README.md',

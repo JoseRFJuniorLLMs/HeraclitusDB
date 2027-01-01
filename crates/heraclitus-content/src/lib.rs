@@ -271,6 +271,21 @@ pub struct ContentState {
 }
 
 impl ContentState {
+    /// O artefacto guardado tem de ser EXACTAMENTE o referenciado — a chave
+    /// `id@versão` sem o digest deixava apontar para outro binário com o
+    /// mesmo nome (auditoria 2027-01-01).
+    fn conferir_digest(e: &ArtefactoState, r: &ContentRef) -> Result<(), ContentError> {
+        if e.artefacto.digest != r.digest {
+            return Err(ContentError::Invalido(format!(
+                "{}: digest {} não é o publicado {}",
+                chave(r),
+                r.digest,
+                e.artefacto.digest
+            )));
+        }
+        Ok(())
+    }
+
     /// Aplica um evento. Devolve `Err` para as transições que a spec proíbe.
     pub fn aplicar(&mut self, envelope: &ContentEnvelope) -> Result<(), ContentError> {
         envelope.validar()?;
@@ -298,6 +313,29 @@ impl ContentState {
                 if e.status == ContentStatus::Revoked {
                     return Err(ContentError::Revogado(chave(artefacto)));
                 }
+                // Auditoria 2027-01-01: republicar a mesma id@versão trocava
+                // digest, publisher e signing_key em silêncio — a troca de
+                // binário por baixo de um nome já aprovado. Idêntico é
+                // idempotente; divergente (ou sobre Deprecated) é recusado.
+                // Uma versão nova publica-se com versão nova.
+                if e.publisher.is_some() {
+                    Self::conferir_digest(e, artefacto)?;
+                    if e.publisher.as_deref() != Some(publisher.as_str())
+                        || e.signing_key.as_deref() != Some(signing_key.as_str())
+                    {
+                        return Err(ContentError::Invalido(format!(
+                            "{}: republish troca publisher/signing_key",
+                            chave(artefacto)
+                        )));
+                    }
+                    if e.status == ContentStatus::Deprecated {
+                        return Err(ContentError::Invalido(format!(
+                            "{}: deprecated não volta a published por republish",
+                            chave(artefacto)
+                        )));
+                    }
+                    return Ok(());
+                }
                 e.status = ContentStatus::Published;
                 e.publisher = Some(publisher.clone());
                 e.signing_key = Some(signing_key.clone());
@@ -321,6 +359,14 @@ impl ContentState {
                 if e.status == ContentStatus::Revoked {
                     return Err(ContentError::Revogado(chave(artefacto)));
                 }
+                Self::conferir_digest(e, artefacto)?;
+                if e.status != ContentStatus::Published {
+                    return Err(ContentError::Invalido(format!(
+                        "{}: só published pode ser staged (está {:?})",
+                        chave(artefacto),
+                        e.status
+                    )));
+                }
                 e.por_tenant
                     .insert(tenant_id.clone(), TenantRollout::Staged);
             }
@@ -337,6 +383,19 @@ impl ContentState {
                 if e.status == ContentStatus::Revoked {
                     return Err(ContentError::Revogado(chave(artefacto)));
                 }
+                Self::conferir_digest(e, artefacto)?;
+                // Deprecated continua a correr onde já estava (não se
+                // desliga por decreto), mas não ganha tenants nem modos
+                // novos — e RolledBack por rollout directo também não:
+                // rollback é o evento RolledBack, com histórico.
+                if e.status != ContentStatus::Published && *rollout != TenantRollout::RolledBack {
+                    return Err(ContentError::Invalido(format!(
+                        "{}: rollout {:?} exige published (está {:?})",
+                        chave(artefacto),
+                        rollout,
+                        e.status
+                    )));
+                }
                 e.por_tenant.insert(tenant_id.clone(), *rollout);
                 if *rollout == TenantRollout::Canary {
                     e.canary_datasources
@@ -346,14 +405,23 @@ impl ContentState {
                 }
             }
             ContentEvent::Deprecated { artefacto, .. } => {
-                if let Some(e) = self.artefactos.get_mut(&chave(artefacto)) {
-                    if e.status != ContentStatus::Revoked {
-                        e.status = ContentStatus::Deprecated;
-                    }
+                let e = self
+                    .artefactos
+                    .get_mut(&chave(artefacto))
+                    .ok_or_else(|| ContentError::NaoPublicado(chave(artefacto)))?;
+                Self::conferir_digest(e, artefacto)?;
+                if e.status == ContentStatus::Revoked {
+                    return Err(ContentError::Revogado(chave(artefacto)));
                 }
+                e.status = ContentStatus::Deprecated;
             }
             ContentEvent::Revoked { artefacto, .. } => {
-                if let Some(e) = self.artefactos.get_mut(&chave(artefacto)) {
+                let e = self
+                    .artefactos
+                    .get_mut(&chave(artefacto))
+                    .ok_or_else(|| ContentError::NaoPublicado(chave(artefacto)))?;
+                Self::conferir_digest(e, artefacto)?;
+                {
                     e.status = ContentStatus::Revoked;
                     // Revogar tira de TODOS os tenants. Deixar um activo seria
                     // deixar a correr precisamente o que se revogou.
@@ -368,23 +436,49 @@ impl ContentState {
                 para,
                 reason,
             } => {
-                if let Some(e) = self.artefactos.get_mut(&chave(de)) {
-                    e.por_tenant
-                        .insert(tenant_id.clone(), TenantRollout::RolledBack);
-                    // O histórico ACRESCENTA. A §7.5: "rollback cria novo
-                    // evento de ativação; não apaga o histórico".
-                    e.historico_rollback.push((
-                        tenant_id.clone(),
-                        para.digest.clone(),
-                        reason.clone(),
+                // Auditoria 2027-01-01: rollback sem máquina de estados era
+                // Ok silencioso para artefacto inexistente, digest forjado
+                // (a chave ignora o digest) e alvo revogado/deprecated —
+                // e ainda deixava histórico como se tivesse acontecido.
+                // Validar TUDO antes de mutar qualquer coisa.
+                if chave(de) == chave(para) {
+                    return Err(ContentError::Invalido(
+                        "rollback de um artefacto para si próprio".into(),
                     ));
                 }
-                if let Some(alvo) = self.artefactos.get_mut(&chave(para)) {
-                    if alvo.status != ContentStatus::Revoked {
-                        alvo.por_tenant
-                            .insert(tenant_id.clone(), TenantRollout::Active);
-                    }
+                let origem = self
+                    .artefactos
+                    .get(&chave(de))
+                    .ok_or_else(|| ContentError::NaoPublicado(chave(de)))?;
+                Self::conferir_digest(origem, de)?;
+                let alvo = self
+                    .artefactos
+                    .get(&chave(para))
+                    .ok_or_else(|| ContentError::NaoPublicado(chave(para)))?;
+                Self::conferir_digest(alvo, para)?;
+                if alvo.status == ContentStatus::Revoked {
+                    return Err(ContentError::Revogado(chave(para)));
                 }
+                if alvo.status != ContentStatus::Published {
+                    return Err(ContentError::Invalido(format!(
+                        "{}: rollback só activa published (está {:?})",
+                        chave(para),
+                        alvo.status
+                    )));
+                }
+                let e = self.artefactos.get_mut(&chave(de)).expect("validado acima");
+                e.por_tenant
+                    .insert(tenant_id.clone(), TenantRollout::RolledBack);
+                // O histórico ACRESCENTA. A §7.5: "rollback cria novo
+                // evento de ativação; não apaga o histórico".
+                e.historico_rollback
+                    .push((tenant_id.clone(), para.digest.clone(), reason.clone()));
+                let alvo = self
+                    .artefactos
+                    .get_mut(&chave(para))
+                    .expect("validado acima");
+                alvo.por_tenant
+                    .insert(tenant_id.clone(), TenantRollout::Active);
             }
         }
         Ok(())
@@ -693,6 +787,90 @@ mod tests {
             estado.artefactos[&chave(&a)].status,
             ContentStatus::Published
         );
+    }
+
+    #[test]
+    fn maquina_de_estados_recusa_republish_rollback_e_deprecated() {
+        // Auditoria 2027-01-01: republicar a mesma id@versão trocava
+        // digest/publisher/signing_key; rollback para digest forjado ou
+        // artefacto inexistente era Ok silencioso; deprecated activava.
+        let a = artefacto("postgresql", "1.2.0", 0xaa);
+        let mut estado = ContentState::default();
+        estado.aplicar(&publicar(&a, "c1")).unwrap();
+        // Republicar idêntico é idempotente; divergente é recusado.
+        estado.aplicar(&publicar(&a, "c1b")).unwrap();
+        let trocado = artefacto("postgresql", "1.2.0", 0xbb);
+        assert!(
+            estado.aplicar(&publicar(&trocado, "c2")).is_err(),
+            "republish com outro digest tem de ser recusado"
+        );
+        assert_eq!(estado.artefactos[&chave(&a)].artefacto.digest, a.digest);
+        // Rollout/stage com digest que não é o publicado: recusado.
+        assert!(estado
+            .aplicar(&env(
+                "c3",
+                ContentEvent::RolloutChanged {
+                    artefacto: trocado.clone(),
+                    tenant_id: "t1".into(),
+                    rollout: TenantRollout::Active,
+                    datasources: vec![],
+                }
+            ))
+            .is_err());
+        // Rollback para artefacto inexistente / digest forjado: recusado,
+        // e não deixa histórico nem activa nada.
+        let fantasma = artefacto("postgresql", "1.1.0", 0xcc);
+        assert!(estado
+            .aplicar(&env(
+                "c4",
+                ContentEvent::RolledBack {
+                    tenant_id: "t1".into(),
+                    de: a.clone(),
+                    para: fantasma,
+                    reason: "x".into(),
+                }
+            ))
+            .is_err());
+        assert!(estado.artefactos[&chave(&a)].historico_rollback.is_empty());
+        // Deprecated não activa nem volta a Published por republish.
+        estado
+            .aplicar(&env(
+                "c5",
+                ContentEvent::Deprecated {
+                    artefacto: a.clone(),
+                    reason: "velho".into(),
+                },
+            ))
+            .unwrap();
+        assert!(
+            estado
+                .aplicar(&env(
+                    "c6",
+                    ContentEvent::RolloutChanged {
+                        artefacto: a.clone(),
+                        tenant_id: "t1".into(),
+                        rollout: TenantRollout::Active,
+                        datasources: vec![],
+                    }
+                ))
+                .is_err(),
+            "deprecated não pode ser activado"
+        );
+        assert!(
+            estado.aplicar(&publicar(&a, "c7")).is_err(),
+            "deprecated não volta a published por republish"
+        );
+        // Revogar/deprecar o que não existe não é Ok silencioso.
+        let nada = artefacto("nada", "0.0.1", 0xdd);
+        assert!(estado
+            .aplicar(&env(
+                "c8",
+                ContentEvent::Revoked {
+                    artefacto: nada,
+                    reason: "x".into(),
+                }
+            ))
+            .is_err());
     }
 
     #[test]

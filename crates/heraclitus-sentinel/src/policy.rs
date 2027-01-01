@@ -320,6 +320,23 @@ pub struct HumanApproval {
     pub approved: bool,
     pub reason: String,
     pub evidence: Vec<EvidenceRef>,
+    /// Unix seconds em que esta decisao deixa de autorizar. Auditoria
+    /// 2027-01-01 #9: sem expiracao, uma aprovacao antiga autorizava a
+    /// accao para sempre. `0` (registos legados sem o campo) = expirada:
+    /// fail closed, nunca "sem prazo".
+    #[serde(default)]
+    pub expires_at_unix_seconds: u64,
+}
+
+/// Validade por omissao de uma aprovacao humana Sentinel: 1h, alinhada com
+/// o `max_ttl_secs` das accoes de alto impacto da policy default.
+pub const HUMAN_APPROVAL_TTL_SECS: u64 = 3_600;
+
+pub fn unix_now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl HumanApproval {
@@ -333,6 +350,11 @@ impl HumanApproval {
             if value.trim().is_empty() {
                 return Err(PolicyError::Invalid(format!("{name} vazio")));
             }
+        }
+        if self.expires_at_unix_seconds == 0 {
+            return Err(PolicyError::Invalid(
+                "expires_at_unix_seconds obrigatorio (aprovacao sem prazo nao autoriza)".into(),
+            ));
         }
         if self.reason.len() > 16 * 1024 {
             return Err(PolicyError::Invalid(
@@ -368,6 +390,10 @@ impl HumanApproval {
         episode
             .attrs
             .insert("sentinel.approved".into(), self.approved.to_string());
+        episode.attrs.insert(
+            "sentinel.approval_expires_at".into(),
+            self.expires_at_unix_seconds.to_string(),
+        );
         Ok(episode)
     }
 }
@@ -634,7 +660,21 @@ impl PolicyDecision {
         proposal: &ActionProposal,
         approval: Option<&HumanApproval>,
     ) -> Result<AuthorizedAction, PolicyError> {
-        self.authorized_action_with_policy_version("response-policy-v1", proposal, approval)
+        self.authorized_action_at(proposal, approval, unix_now_seconds())
+    }
+
+    pub fn authorized_action_at(
+        &self,
+        proposal: &ActionProposal,
+        approval: Option<&HumanApproval>,
+        now_unix_seconds: u64,
+    ) -> Result<AuthorizedAction, PolicyError> {
+        self.authorized_action_with_policy_version_at(
+            "response-policy-v1",
+            proposal,
+            approval,
+            now_unix_seconds,
+        )
     }
 
     pub fn authorized_action_with_policy_version(
@@ -642,6 +682,21 @@ impl PolicyDecision {
         policy_version: &str,
         proposal: &ActionProposal,
         approval: Option<&HumanApproval>,
+    ) -> Result<AuthorizedAction, PolicyError> {
+        self.authorized_action_with_policy_version_at(
+            policy_version,
+            proposal,
+            approval,
+            unix_now_seconds(),
+        )
+    }
+
+    pub fn authorized_action_with_policy_version_at(
+        &self,
+        policy_version: &str,
+        proposal: &ActionProposal,
+        approval: Option<&HumanApproval>,
+        now_unix_seconds: u64,
     ) -> Result<AuthorizedAction, PolicyError> {
         if policy_version.trim().is_empty() {
             return Err(PolicyError::Invalid("policy_version vazio".into()));
@@ -658,6 +713,9 @@ impl PolicyDecision {
                     ));
                 };
                 approval.validate()?;
+                if now_unix_seconds >= approval.expires_at_unix_seconds {
+                    return Err(PolicyError::Invalid("aprovação humana expirada".into()));
+                }
                 if !approval.approved
                     || approval.approval_id != *approval_id
                     || approval.incident_id != proposal.incident_id
@@ -722,6 +780,11 @@ impl PolicyEngine for DeterministicPolicyEngine {
         if !rule.enabled {
             return deny("ação desabilitada");
         }
+        // NaN < minimo e falso: sem esta guarda, um fused_score NaN
+        // passava o gate de risco (auditoria 2027-01-01 #9).
+        if !assessment.fused_score.is_finite() {
+            return deny("fused_score nao finito");
+        }
         if assessment.fused_score < rule.minimum_risk {
             return deny(format!(
                 "risco {:.3} abaixo do mínimo {:.3}",
@@ -735,12 +798,18 @@ impl PolicyEngine for DeterministicPolicyEngine {
                 rule.minimum_evidence
             ));
         }
-        if incident.signals.len() < rule.minimum_signals {
+        // Quorum e sobre sinais DISTINTOS: ["s1","s1"] nao sao dois sinais.
+        let sinais_distintos: BTreeSet<&str> =
+            incident.signals.iter().map(String::as_str).collect();
+        if sinais_distintos.len() < rule.minimum_signals {
             return deny(format!(
                 "quorum insuficiente: {} < {}",
-                incident.signals.len(),
+                sinais_distintos.len(),
                 rule.minimum_signals
             ));
+        }
+        if !alvo_vinculado(incident, &proposal.action) {
+            return deny("alvo da accao nao e sujeito do incidente (target nao vinculado)");
         }
         let target = action_target(&proposal.action);
         if self.allowlisted_targets.contains(&target) {
@@ -822,6 +891,35 @@ fn deny(reason: impl Into<String>) -> PolicyDecision {
     }
 }
 
+/// O alvo da accao tem de ser um sujeito do incidente (ou o proprio
+/// incidente, para snapshot/telemetria). Sem isto, uma proposta gerada a
+/// partir de um incidente sobre alice podia bloquear/quarentenar/desactivar
+/// qualquer alvo arbitrario com o risco/evidencia desse incidente (#9).
+fn alvo_vinculado(incident: &SecurityIncident, action: &SecurityAction) -> bool {
+    let candidatos: BTreeSet<String> = incident
+        .subjects
+        .iter()
+        .flat_map(|s| {
+            [
+                s.id.clone(),
+                format!("{}:{}", s.kind.to_ascii_lowercase(), s.id),
+            ]
+        })
+        .chain(std::iter::once(incident.incident_id.clone()))
+        .collect();
+    let alvo = match action {
+        SecurityAction::RevokeSession { user_id, .. } => user_id,
+        SecurityAction::BlockIp { ip, .. } => ip,
+        SecurityAction::QuarantineHost { host_id, .. } => host_id,
+        SecurityAction::RateLimitPrincipal { principal_id, .. } => principal_id,
+        SecurityAction::DisableApiToken { token_hash } => token_hash,
+        SecurityAction::RequireMfa { user_id } => user_id,
+        SecurityAction::IncreaseTelemetry { target, .. }
+        | SecurityAction::SnapshotEvidence { target } => target,
+    };
+    candidatos.contains(alvo)
+}
+
 fn action_target(action: &SecurityAction) -> String {
     match action {
         SecurityAction::RevokeSession { session_id, .. } => format!("session:{session_id}"),
@@ -864,6 +962,11 @@ fn decision_id(
     append_part(&mut bytes, proposal.proposal_id.as_bytes());
     append_part(&mut bytes, assessment.model_version.as_bytes());
     append_part(&mut bytes, &assessment.fused_score.to_bits().to_le_bytes());
+    // A accao inteira (kind + alvo + ttl) entra no hash: sem isto, o mesmo
+    // proposal_id com outro alvo produzia o MESMO approval_id e uma
+    // aprovacao dada para um host autorizava outro (auditoria #9).
+    let accao = serde_json::to_vec(&proposal.action).unwrap_or_default();
+    append_part(&mut bytes, &accao);
     format!(
         "{}-{}",
         prefix.trim_end_matches("-"),
@@ -896,7 +999,11 @@ mod tests {
             state: IncidentState::New,
             severity: 5,
             risk_score: 1.0,
-            subjects: vec![EntityRef::new("User", "alice")],
+            subjects: vec![
+                EntityRef::new("User", "alice"),
+                EntityRef::new("Host", "ws17"),
+                EntityRef::new("Ip", "203.0.113.25"),
+            ],
             signals: vec!["s1".into(), "s2".into()],
             evidence: vec![],
             first_seen_lsn: 1,
@@ -1025,6 +1132,7 @@ mod tests {
             approved: true,
             reason: "confirmado".into(),
             evidence: p.evidence.clone(),
+            expires_at_unix_seconds: unix_now_seconds() + HUMAN_APPROVAL_TTL_SECS,
         };
         let authorized = PolicyDecision::RequireHumanApproval {
             approval_id: approval.approval_id.clone(),
@@ -1033,6 +1141,101 @@ mod tests {
         .authorized_action(&p, Some(&approval))
         .unwrap();
         assert_eq!(authorized.incident_id, "inc-1");
+    }
+
+    /// Auditoria 2027-01-01 #9 (Sentinel): NaN passa no gate de risco
+    /// (`NaN < minimo` e falso), quorum conta sinais duplicados, o alvo nao
+    /// esta vinculado aos sujeitos do incidente e o approval_id nao inclui
+    /// a accao/alvo (aprovacao transplantavel para outro alvo).
+    #[test]
+    fn nan_e_quorum_duplicado_nao_aprovam() {
+        let engine = DeterministicPolicyEngine::new(PolicyConfig::default()).unwrap();
+        let p = proposal(SecurityAction::RequireMfa {
+            user_id: "alice".into(),
+        });
+        let mut nan = assessment();
+        nan.fused_score = f32::NAN;
+        assert!(
+            matches!(
+                engine.evaluate(&incident(), &nan, &p),
+                PolicyDecision::Deny { .. }
+            ),
+            "fused_score NaN tem de negar"
+        );
+        // RevokeSession exige minimum_signals=2: ["s1","s1"] nao e quorum.
+        let mut inc = incident();
+        inc.signals = vec!["s1".into(), "s1".into()];
+        let mut rev = proposal(SecurityAction::RevokeSession {
+            user_id: "alice".into(),
+            session_id: "sess-1".into(),
+        });
+        rev.evidence.push(EvidenceRef {
+            lsn: 2,
+            event_id: heraclitus_core::EventId::new(),
+        });
+        assert!(
+            matches!(
+                engine.evaluate(&inc, &assessment(), &rev),
+                PolicyDecision::Deny { .. }
+            ),
+            "sinais duplicados nao contam duas vezes para o quorum"
+        );
+    }
+
+    #[test]
+    fn alvo_fora_dos_sujeitos_do_incidente_e_negado() {
+        let engine = DeterministicPolicyEngine::new(PolicyConfig::default()).unwrap();
+        // Incidente sobre alice; proposta mira bob / um IP que nao e sujeito.
+        let p = proposal(SecurityAction::RequireMfa {
+            user_id: "bob".into(),
+        });
+        assert!(
+            matches!(
+                engine.evaluate(&incident(), &assessment(), &p),
+                PolicyDecision::Deny { .. }
+            ),
+            "RequireMfa(bob) num incidente sobre alice tem de negar"
+        );
+        let p = proposal(SecurityAction::BlockIp {
+            ip: "198.51.100.9".into(),
+            ttl_secs: 60,
+        });
+        assert!(
+            matches!(
+                engine.evaluate(&incident(), &assessment(), &p),
+                PolicyDecision::Deny { .. }
+            ),
+            "BlockIp de IP que nao e sujeito do incidente tem de negar"
+        );
+    }
+
+    #[test]
+    fn approval_id_vincula_accao_e_alvo() {
+        let engine = DeterministicPolicyEngine::new(PolicyConfig::default()).unwrap();
+        let mut inc = incident();
+        inc.subjects.push(EntityRef::new("Host", "ws17"));
+        inc.subjects.push(EntityRef::new("Host", "prod-db"));
+        let mk = |host: &str| {
+            let mut p = proposal(SecurityAction::QuarantineHost {
+                host_id: host.into(),
+                ttl_secs: 60,
+            });
+            p.evidence.push(EvidenceRef {
+                lsn: 2,
+                event_id: heraclitus_core::EventId::new(),
+            });
+            p
+        };
+        let id = |d: PolicyDecision| match d {
+            PolicyDecision::RequireHumanApproval { approval_id, .. } => approval_id,
+            other => panic!("esperava RequireHumanApproval, recebeu {other:?}"),
+        };
+        let a = id(engine.evaluate(&inc, &assessment(), &mk("ws17")));
+        let b = id(engine.evaluate(&inc, &assessment(), &mk("prod-db")));
+        assert_ne!(
+            a, b,
+            "mesmo proposal_id, alvo diferente: approval_id tem de diferir"
+        );
     }
 }
 

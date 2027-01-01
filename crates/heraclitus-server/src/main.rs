@@ -69,6 +69,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(feature = "agent"))]
     {
+        // Um ficheiro que liga o módulo de agentes não pode arrancar calado numa
+        // edição que não o traz.
+        if std::env::var("HERACLITUS_AGENT_ENABLED")
+            .is_ok_and(|v| heraclitus_core::config::parse_strict_bool("", &v).unwrap_or(false))
+        {
+            return Err(
+                "HERACLITUS_AGENT_ENABLED está ligado, mas esta edição do servidor não \
+                        traz o módulo agent; use a edição completa"
+                    .into(),
+            );
+        }
+        if let Some(p) = &config_path {
+            let toml: toml::Table = std::fs::read_to_string(p)?.parse()?;
+            for tabela in ["agent_black_box", "agent_gateway"] {
+                let ligado = toml.get(tabela).and_then(|t| t.get("enabled"));
+                if ligado.and_then(toml::Value::as_bool) == Some(true) {
+                    return Err(format!(
+                        "[{tabela}] está ligado, mas esta edição do servidor não traz o módulo \
+                         agent; use a edição completa"
+                    )
+                    .into());
+                }
+            }
+        }
         heraclitus_server::serve(config, heraclitus_platform::wait_for_shutdown_signal()).await?;
         Ok(())
     }

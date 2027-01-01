@@ -39,6 +39,7 @@
 //! `migrar_nao_toca_no_segmento_legado` prova-o. Apagar o legado é decisão do
 //! operador, depois de o recibo ter sido verificado.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::path::Path;
 
 use heraclitus_core::{Lsn, SegmentId};
@@ -104,7 +105,7 @@ pub fn migrate_legacy_segment(
 ) -> V6Result<MigrationOutcome> {
     const CTX: &str = "hrkl v6 migrate";
 
-    let bytes = std::fs::read(source)?;
+    let bytes = heraclitus_core::mundo::fs::read(source)?;
     let header = format::SegmentHeader::decode(&bytes)?;
     if header.version > format::FORMAT_VERSION {
         return Err(corrupt(
@@ -142,7 +143,7 @@ pub fn migrate_legacy_segment(
                     return Err(corrupt(
                         CTX,
                         format!(
-                            "o rodapé legado declara {} registos, o varrimento encontrou {}",
+                            "o rodapé legado declara {} registros, o varrimento encontrou {}",
                             f.record_count,
                             registos.len()
                         ),
@@ -166,7 +167,7 @@ pub fn migrate_legacy_segment(
         }
     }
     if registos.is_empty() {
-        return Err(corrupt(CTX, "segmento legado sem registos"));
+        return Err(corrupt(CTX, "segmento legado sem registros"));
     }
 
     let legacy_recomputed_root = crate::merkle_root(&legacy_leaves);
@@ -242,7 +243,7 @@ pub fn verify_migration_equivalence(
     v6_target: &Path,
 ) -> V6Result<MigrationEquivalence> {
     const CTX: &str = "hrkl v6 migrate verify";
-    let bytes = std::fs::read(legacy_source)?;
+    let bytes = heraclitus_core::mundo::fs::read(legacy_source)?;
     let header = format::SegmentHeader::decode(&bytes)?;
 
     let mut legado: Vec<(Lsn, u64, heraclitus_core::Episode)> = Vec::new();
@@ -297,7 +298,7 @@ pub fn verify_migration_equivalence(
             return Ok(MigrationEquivalence {
                 equivalente: false,
                 registos: legado.len() as u64,
-                divergencia: Some(format!("registo {i}: {d}")),
+                divergencia: Some(format!("registro {i}: {d}")),
             });
         }
     }
@@ -432,13 +433,17 @@ pub fn migrate_database(
 ) -> V6Result<DatabaseMigrationReport> {
     const CTX: &str = "hrkl v6 migrate database";
 
-    if !legacy_dir.is_dir() {
+    if !legacy_dir.e_pasta() {
         return Err(corrupt(
             CTX,
             format!("origem não é um diretório: {}", legacy_dir.display()),
         ));
     }
-    if v6_root.exists() && std::fs::read_dir(v6_root)?.next().is_some() {
+    if v6_root.existe()
+        && heraclitus_core::mundo::fs::read_dir(v6_root)?
+            .next()
+            .is_some()
+    {
         return Err(corrupt(
             CTX,
             format!(
@@ -448,7 +453,7 @@ pub fn migrate_database(
         ));
     }
 
-    let mut ids: Vec<SegmentId> = std::fs::read_dir(legacy_dir)?
+    let mut ids: Vec<SegmentId> = heraclitus_core::mundo::fs::read_dir(legacy_dir)?
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
@@ -470,7 +475,7 @@ pub fn migrate_database(
 
     let segments_dir = v6_root.join("segments");
     let receipts_dir = v6_root.join("receipts");
-    std::fs::create_dir_all(&segments_dir)?;
+    heraclitus_core::ficheiros::criar_pastas(&segments_dir)?;
     let store = super::manifest::ManifestStore::open(v6_root.join("manifests"))?;
     let mut manifest = heraclitus_core::runtime::DatabaseManifest {
         storage_namespace_id: namespace,
@@ -488,7 +493,7 @@ pub fn migrate_database(
         let target = v6_root.join(&location);
 
         let legacy_format = {
-            let head = std::fs::read(&source)?;
+            let head = heraclitus_core::mundo::fs::read(&source)?;
             format::SegmentHeader::decode(&head)?.version
         };
 
@@ -507,7 +512,7 @@ pub fn migrate_database(
         if outcome.records == 0 {
             // Um segmento vazio não representa história alguma; catalogá-lo
             // criaria um descritor com intervalo de LSN degenerado.
-            std::fs::remove_file(&target)?;
+            heraclitus_core::mundo::fs::remove_file(&target)?;
             continue;
         }
         if outcome.legacy_sealed_root.is_none() {
@@ -552,7 +557,7 @@ pub fn migrate_database(
             None
         };
 
-        let physical_size = std::fs::metadata(&target)?.len();
+        let physical_size = heraclitus_core::mundo::fs::metadata(&target)?.len();
         super::manifest::register_sealed_raw(
             &mut manifest,
             id,

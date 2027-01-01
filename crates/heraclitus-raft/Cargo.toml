@@ -31,7 +31,10 @@ replication = [
     "dep:tokio-stream",
     "dep:heraclitus-proto",
     "dep:tempfile",
+    "dep:blake3",
 ]
+# Só para o `heraclitus-sim`: o consenso corre dentro de máquinas inventadas.
+simulacao = ["replication", "heraclitus-core/simulacao", "dep:rand"]
 
 [dependencies]
 heraclitus-core = { workspace = true }
@@ -42,8 +45,11 @@ tokio = { workspace = true, optional = true, features = ["fs"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic = { workspace = true, optional = true }
 bincode = { workspace = true, optional = true }
+serde_json = { workspace = true }
 serde = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 crc32fast = { workspace = true }
+blake3 = { workspace = true, optional = true }
 # Directório dos snapshots da máquina em memória (sem `sm_dir`).
 tempfile = { workspace = true, optional = true }
 

@@ -646,19 +646,24 @@ mod tests {
     #[test]
     fn integridade_parcial_nao_vira_verde() {
         let mut s = EvidenceIntegritySummary::default();
-        s.observe(&ProofAvailability::Available(crate::store::StorageProof {
-            lsn: 1,
-            canonical_record_hash: String::new(),
-            canonical_evidence_hash: String::new(),
-            logical_root: String::new(),
-            segment_id: 0,
-            generation: 0,
-            inclusion_path: vec![],
-            leaf_index: 0,
-            leaf_count: 1,
-            timestamp_receipt: None,
-            verified: true,
-        }));
+        s.observe(&ProofAvailability::Available(Box::new(
+            crate::store::StorageProof {
+                lsn: 1,
+                canonical_record_hash: String::new(),
+                canonical_evidence_hash: String::new(),
+                logical_root: String::new(),
+                segment_id: 0,
+                generation: 0,
+                inclusion_path: vec![],
+                leaf_index: 0,
+                leaf_count: 1,
+                timestamp_receipt: None,
+                verified: true,
+                record_hlc: None,
+                record_payload: None,
+                commitment_salt: None,
+            },
+        )));
         s.observe(&ProofAvailability::PendingSeal);
         assert_eq!(s.state(), IntegrityState::Partial);
     }

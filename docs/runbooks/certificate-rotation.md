@@ -89,7 +89,7 @@ Uma chave privada comprometida não tem janela de manutenção.
    completo do controlo de acesso e siga
    [incident-response.md](incident-response.md).
 4. **Preservar prova** antes de limpar: quem teve acesso, desde quando, e o que
-   os registos de auditoria mostram nesse período.
+   os registros de auditoria mostram nesse período.
 5. Rode também tudo o que a chave protegia e que possa ter passado por esse
    canal — tokens de acesso, credenciais RBAC.
 

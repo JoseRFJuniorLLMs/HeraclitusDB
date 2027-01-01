@@ -20,6 +20,28 @@ Sim. O núcleo de persistência, temporalidade, índices e consulta não depende
 
 O modelo primário é append-only: mudanças são registradas como novos eventos. A integridade física e lógica precisa ser protegida também por controles de infraestrutura, chaves, permissões e verificação criptográfica.
 
+## E se o administrador do servidor refizer a história inteira?
+
+Quem controla a máquina pode apagar tudo e assinar uma história nova. O que ele não consegue é fazer essa
+história combinar com um comprovante já entregue, nem com o estado que um
+[auditor](../../README.md#vigiar-de-fora) em outra máquina guardou. Sem comprovante e sem auditor, ninguém
+percebe: por isso os dois existem.
+
+## Um comprovante vale sem o HeraclitusDB?
+
+Sim. O `heraclitus-verify` confere sem rede e sem a base, e o [formato](../md/FORMATO_DAS_PROVAS.md) está
+escrito para quem quiser fazer o seu próprio conferidor.
+
+## Preciso trocar o banco que já uso?
+
+Não. O HeraclitusDB fica ao lado. O `heraclitus-carontes` recebe eventos por HTTP ou das tabelas de um
+PostgreSQL, sem mudar o sistema que as usa.
+
+## Como apago os dados de uma pessoa?
+
+Destruindo a chave dela. O conteúdo deixa de ser legível e as provas continuam conferindo. Exige a cifra em
+disco ligada desde a gravação. Veja [Apagar uma pessoa](../../README.md#apagar-uma-pessoa-lgpd).
+
 ## Qual a diferença entre backup e replay?
 
 Backup preserva artefatos necessários para recuperação. Replay reconstrói estado derivado a partir do histórico canônico. Eles se complementam e não devem ser tratados como a mesma coisa.
@@ -30,11 +52,11 @@ Não. A arquitetura considera índices e views estruturas derivadas. A fonte can
 
 ## Há suporte a grafo, texto e vetor?
 
-O workspace possui crates dedicados a índices de grafo, texto, vetores e atributos, além de uma camada de retrieval para combinar resultados.
+Sim, na edição completa, com `modules = ["search", "graph"]`. O núcleo procura por atributos, tipo, autor, data e ordem.
 
 ## Há replicação?
 
-O workspace possui `heraclitus-raft`. A presença da implementação não elimina a necessidade de qualificar quorum, partições de rede, failover, RPO e RTO na topologia real.
+Sim, na edição completa, com três ou mais nós. A presença da implementação não elimina a necessidade de qualificar quorum, partições de rede, failover, RPO e RTO na topologia real.
 
 ## Há aceleração por GPU?
 

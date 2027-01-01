@@ -1,131 +1,71 @@
-# Quickstart — HeraclitusDB
+# Primeiros passos, a partir do código
 
-SPEC-0077 §26. Este quickstart demonstra **a plataforma**. Não precisa de um
-agente de IA, de um LLM, de uma chave de API nem de rede para fora.
+Para usar o HeraclitusDB, o caminho curto é o [instalador](../../README.md#instalar) e os
+[primeiros cinco minutos](../../README.md#primeiros-cinco-minutos) do README. Esta página é para
+quem clonou o repositório e quer ver o banco funcionando sem instalar nada. Não precisa de agente
+de IA, de chave de API nem de internet depois de compilar.
 
-Para o módulo de evidência de agentes, ver [`docs/agent/quickstart.md`](../agent/quickstart.md).
-
----
-
-## 1. Arrancar
+## 1. Iniciar
 
 ```bash
 git clone https://github.com/JoseRFJuniorLLMs/HeraclitusDB
 cd HeraclitusDB
-cargo build --release
+cargo build --release -p heraclitus-server -p heraclitus-cli -p heraclitus-proof
 ./target/release/heraclitus-server config.toml.example
 ```
 
-O arranque é narrado: cada linha diz o que subiu e onde.
+Atende só a própria máquina, sem credenciais, e guarda tudo em `./data`. O gRPC fica na porta 7474
+e o HTTP na 7475. Uma instalação de verdade tem credenciais e cifra: é o que o instalador faz.
 
-| porta | superfície |
-|---|---|
-| 8080 | Platform Console (`/`) e Agent Evidence Console (`/agent`, se o módulo estiver ligado) |
-| 7474 | gRPC |
-| 7475 | REST |
-
-Abra <http://localhost:8080>.
-
-O que vai encontrar: `Last LSN`, o formato de armazenamento, o estado de
-integridade, as fontes presentes no log, e a lista de módulos com o estado real
-de cada um. Num banco vazio, quase tudo é `0` ou `N/A` — de propósito. A consola
-não escreve um número que não tenha lido do log.
-
----
-
-## 2. Carregar dados
+## 2. Carregar dados e ver o que ele faz
 
 ```bash
 pip install ./sdk/python
-python examples/data-platform/tour.py --addr 127.0.0.1:7474
+python examples/data-platform/tour.py
 ```
 
-As fixtures estão no repositório. O passeio ingere organizações, pessoas,
-fornecedores, contratos, pagamentos e uma sanção — e mostra, pela ordem, as
-capacidades que distinguem o produto.
-
-Recarregue a consola: a fonte `data-platform-demo` aparece em **Data**, com a
-contagem de eventos e o intervalo de LSN que ela realmente ocupa.
-
----
+O [passeio](../../examples/data-platform/) grava órgãos, fornecedores, contratos, pagamentos e uma
+sanção, todos fictícios, e mostra: dois fornecedores com o mesmo dono, o que se sabia antes de a
+sanção chegar, e de onde veio cada pagamento.
 
 ## 3. Consultar
 
 ```python
 import heraclitusdb
+
 db = heraclitusdb.connect("127.0.0.1:7474")
-
-db.query("MATCH (n) RETURN n LIMIT 20")
-db.head()
+db.query('MATCH (n:Contract) WHERE n.org = "ORG-1" RETURN n LIMIT 20')
+db.query("MATCH (n) RETURN n LIMIT 20", as_of="2026-12-31")   # o que se sabia no fim desse dia
 ```
 
----
+Nada do passado foi reescrito para que isto funcione: `AS OF` lê o histórico até aquele ponto.
 
-## 4. Consultar o passado
-
-A capacidade que não se substitui com um backup:
+## 4. Provar
 
 ```python
-# o estado do banco ANTES de a sanção ter sido registada
-db.query("MATCH (n) RETURN n", as_of=<lsn>)
+open("prova.json", "w").write(db.prove([0, 1]))
 ```
-
-Nada do passado foi reescrito para que isto funcionasse. `AS OF LSN` reconstrói
-o estado a partir do log, e o log é append-only.
-
----
-
-## 5. Verificar a integridade
-
-Dentro do processo:
-
-```python
-db.verify()
-```
-
-E, o que realmente conta, **fora** dele — porque uma verificação que depende de
-o servidor ser honesto não prova nada contra um servidor comprometido:
 
 ```bash
-./target/release/heraclitus log-inspect ./data     # head, segmentos, raízes
-./target/release/heraclitus verify    ./data       # Merkle + CRC de tudo
-./target/release/heraclitus manifest show ./data   # o HRKM interno
-./target/release/heraclitus prove <segmento> --lsn <n>
+./target/release/heraclitus-verify prova.json --key @data/signing/state.pub
 ```
 
-Se um byte do disco tiver sido alterado por qualquer via, isto diz.
+O conferidor não fala com o servidor e não abre a base. Troque uma letra de `prova.json` e confira de
+novo.
 
----
+Com o servidor parado, `heraclitus verify ./data` relê tudo e confere cada registro.
 
-## 6. Ligar módulos
+## 5. Ligar módulos
 
-Todos são opcionais; o núcleo funciona sem nenhum deles. A página **Modules** da
-consola mostra o estado real de cada um, e distingue:
+Busca por texto e vetores, grafo, segurança e agentes estão na edição completa e vêm desligados:
 
-| estado | significa |
-|---|---|
-| `ENABLED` | ligado e configurado |
-| `DISABLED` | compilado, desligado na configuração |
-| `DEGRADED` | ligado, a funcionar mal |
-| `NOT CONFIGURED` | ligado mas sem o que precisa para fazer alguma coisa |
-| `NOT BUILT` | compilado para fora por uma feature do Cargo |
-
-A distinção entre os dois últimos é operacional: um resolve-se no ficheiro de
-configuração, o outro exige recompilar.
-
-Por exemplo, o módulo de evidência de agentes:
-
-```toml
-[agent_black_box]
-enabled = true
+```bash
+cargo build --release -p heraclitus-server --features full
+HERACLITUS_MODULES=search,graph ./target/release/heraclitus-server config.toml.example
 ```
-
-ou `HERACLITUS_AGENT_ENABLED=1`. Depois, <http://localhost:8080/agent>.
-
----
 
 ## A seguir
 
-- [`examples/data-platform/`](../../examples/data-platform/) — o exemplo deste quickstart
-- [`docs/agent/`](../agent/) — o módulo Agent Evidence & Control
-- `demo/` — ETL sobre dados públicos reais (**precisa de rede**)
+- [README](../../README.md): gravar, consultar, provar, operar
+- [Agentes de IA](../agent/quickstart.md): o módulo `agent`
+- [Procedimentos de operação](../runbooks/README.md)

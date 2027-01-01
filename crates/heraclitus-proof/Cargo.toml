@@ -1,0 +1,26 @@
+[package]
+name = "heraclitus-proof"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Conferidor independente das provas do HeraclitusDB: sem rede e sem nenhuma dependência do banco"
+
+# Nenhum crate `heraclitus-*` aqui, de propósito: um conferidor que partilhasse
+# código com o banco repetiria os erros dele. O formato está escrito em
+# docs/md/FORMATO_DAS_PROVAS.md e chega para refazer isto noutra linguagem.
+[dependencies]
+sha2 = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = "0.22"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "heraclitus-verify"
+path = "src/main.rs"

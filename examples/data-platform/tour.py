@@ -59,7 +59,7 @@ def main() -> int:
         antes = db.head()
     except Exception as e:  # noqa: BLE001 — a mensagem importa mais que o tipo
         print(f"Não consegui falar com o servidor em {args.addr}: {e}", file=sys.stderr)
-        print("Arranque-o com:  heraclitus-server --config heraclitus.toml", file=sys.stderr)
+        print("Arranque-o com:  heraclitus-server config.toml.example", file=sys.stderr)
         return 2
 
     print(f"HeraclitusDB em {args.addr} · head inicial = {antes}")
@@ -78,7 +78,10 @@ def main() -> int:
         meta = db.append(
             kind,
             texto,
-            attrs={**attrs, "_agent": args.source},
+            attrs=attrs,
+            agent_id=args.source,
+            # correr o passeio outra vez não grava tudo a dobrar
+            idempotency_key=f"tour-{attrs['entity_id']}",
             parents=parents or [],
             return_metadata=True,
         )
@@ -123,7 +126,7 @@ def main() -> int:
         )
 
     lsn_antes_da_sancao = db.head()
-    print(f"{total} factos carregados · head = {lsn_antes_da_sancao}")
+    print(f"{total} factos enviados · head = {lsn_antes_da_sancao}")
 
     # ── 2. o facto que muda a leitura do passado ─────────────────────────
     secao(2, "uma sanção chega DEPOIS dos contratos")
@@ -141,33 +144,31 @@ def main() -> int:
 
     # ── 3. consulta ──────────────────────────────────────────────────────
     secao(3, "consulta")
-    contratos = carregar("contracts")
-    for c in sorted(contratos, key=lambda x: -x["amount_cents"]):
-        print(f"  {c['id']}  {c['signed']}  {brl(c['amount_cents']):>18}  {c['object']}")
+    # Tudo a partir daqui vem do banco, e não das fixtures.
+    contratos = db.query("MATCH (n:Contract) RETURN n LIMIT 1000")
+    for c in sorted(contratos, key=lambda n: -int(n["attrs"]["amount_cents"])):
+        a = c["attrs"]
+        print(f"  {a['entity_id']}  {a['signed']}  {brl(int(a['amount_cents'])):>18}  {c['content']}")
 
     # ── 4. relação de grafo ──────────────────────────────────────────────
     secao(4, "relação de grafo")
     # Dois fornecedores distintos, o mesmo dono. É o padrão que uma auditoria
     # procura, e é uma travessia de arestas — não um JOIN entre tabelas que
     # alguém se lembrou de relacionar.
-    fornecedores = carregar("suppliers")
+    fornecedores = db.query("MATCH (n:Supplier) RETURN n LIMIT 1000")
     por_dono: dict[str, list[str]] = {}
-    for s in fornecedores:
-        por_dono.setdefault(s["owner"], []).append(s["name"])
+    for f in fornecedores:
+        por_dono.setdefault(f["attrs"]["owner"], []).append(f["content"])
     for dono, nomes in por_dono.items():
         marca = "  <-- mesmo dono em dois fornecedores" if len(nomes) > 1 else ""
         print(f"  {dono}: {', '.join(nomes)}{marca}")
 
     # ── 5. AS OF ─────────────────────────────────────────────────────────
     secao(5, "AS OF — o que se sabia antes da sanção")
-    print(f"  AS OF LSN {lsn_antes_da_sancao}  → a sanção ainda não existia")
-    print(f"  AS OF LSN {depois}  → a sanção existe")
+    pergunta = "MATCH (n:Sanction) RETURN n LIMIT 1000"
+    for lsn in (lsn_antes_da_sancao, depois):
+        print(f"  AS OF LSN {lsn}: {len(db.query(pergunta, as_of=lsn))} sanção(ões)")
     print("  Nenhum byte do passado foi reescrito para que isto funcionasse.")
-    try:
-        antigas = db.query("MATCH (n) RETURN n LIMIT 5", as_of=lsn_antes_da_sancao)
-        print(f"  consulta AS OF devolveu {len(antigas) if isinstance(antigas, list) else '?'} linhas")
-    except Exception as e:  # noqa: BLE001
-        print(f"  (consulta GQL indisponível nesta build: {e})")
 
     # ── 6. proveniência ──────────────────────────────────────────────────
     secao(6, "proveniência")
@@ -178,7 +179,7 @@ def main() -> int:
         print(f"  parents: {pais}")
         print("  → pagamento → contrato → (órgão, fornecedor) → dono")
     except Exception as e:  # noqa: BLE001
-        print(f"  (PROVENANCE indisponível nesta build: {e})")
+        print(f"  (PROVENANCE falhou: {e})")
 
     # ── 7. integridade ───────────────────────────────────────────────────
     secao(7, "integridade")

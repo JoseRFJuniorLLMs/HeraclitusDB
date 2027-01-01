@@ -1,121 +1,100 @@
 # Instalação
 
-Pré-requisitos, sequência, e a validação que prova que ficou instalado — não
-que os ficheiros foram copiados.
+## 1. Instalar
 
-## 1. Verificar o artefacto antes de o abrir
-
-Nunca instale um pacote que não verificou. O bundle traz o seu próprio digest e
-a proveniência Sigstore.
+Linux x86_64, como serviço:
 
 ```bash
-sha256sum -c heraclitus-<versão>-linux-x86_64.tar.gz.sha256
-gh attestation verify heraclitus-<versão>-linux-x86_64.tar.gz --repo <owner>/HeraclitusDB
+curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh    # ESCREVE
 ```
 
-Num ambiente sem rede, use o bundle offline e o `Test-OfflineBundle.ps1`:
+O instalador Linux confere a soma do pacote, cria uma conta sem privilégios, as credenciais e a configuração, liga a cifra e arranca o serviço systemd, a atender só a própria máquina. Rodar outra vez atualiza.
 
-```powershell
-./qa/qualification/harness/Test-OfflineBundle.ps1 -BundlePath <caminho>
+| Item | Caminho Linux |
+|---|---|
+| programas | `/usr/local/bin` |
+| configuração | `/etc/heraclitusdb/heraclitus.toml` |
+| credenciais | `/etc/heraclitusdb/credentials` |
+| dados | `/var/lib/heraclitusdb` |
+| log do processo | `journalctl -u heraclitusdb` |
+
+Há também pacotes `.deb` e `.rpm`, a imagem de contentor (`deploy/compose.yaml`) e
+o chart do Helm (`deploy/helm/heraclitus`).
+
+### Conferir a proveniência antes de abrir
+
+A soma diz que o ficheiro chegou inteiro. Que foi a CI do projeto que o fez, e a
+partir de que commit, diz a atestação:
+
+```bash
+gh attestation verify heraclitus-<versão>-linux-x86_64.tar.gz --repo JoseRFJuniorLLMs/HeraclitusDB
 ```
 
-Se a assinatura ou o digest não conferem, **pare aqui**. Um artefacto que não
-verifica não se instala "só para testar".
+Sem rede: leve o pacote e o `.sha256`, e use `--arquivo` (ou `-Arquivo`). Ver
+[air-gap-update.md](air-gap-update.md).
 
-## 2. Escolher o formato de armazenamento
+## 2. Guardar as chaves e os tokens
 
-`storage_format = "v6"` é o default e é o que se quer numa instalação nova.
-`"legacy"` só faz sentido quando já existem recibos RFC 3161 emitidos sobre a
-raiz física antiga — nesse caso leia [upgrade.md](upgrade.md) antes de migrar.
+```bash
+heraclitus backup keys /var/lib/heraclitusdb --to <fora desta máquina>    # ESCREVE
+```
 
-Os dois layouts **recusam abrir a raiz um do outro**, de propósito. Uma
-instalação nova nunca vê esse erro; uma atualização mal feita vê-o logo no
-arranque, que é onde deve ver.
+Sem as chaves, o conteúdo cifrado não se lê. Passe o `admin.token` para um cofre e
+apague-o do servidor; as aplicações usam o `writer.token`, ou melhor, uma credencial
+para cada uma em `credentials.json`, que o servidor relê sozinho.
 
-## 3. Escrever a configuração
+## 3. Atender outras máquinas
 
-Comece por `qa/qualification/configs/reference-loopback.toml` e endureça-o. Uma
-instalação governamental precisa, no mínimo:
+Em `heraclitus.toml`:
 
 ```toml
-data_dir = "/var/lib/heraclitus"
-storage_format = "v6"
-segment_max_bytes = 8388608          # dentro da janela medida de 4-16 MiB
-
 grpc_addr = "0.0.0.0:7474"
-rest_addr = "127.0.0.1:7475"         # admin fica em loopback
+tls_cert_path = "/etc/heraclitusdb/tls/server.crt"
+tls_key_path = "/etc/heraclitusdb/tls/server.key"
+tls_client_ca_path = "/etc/heraclitusdb/tls/clientes.crt"   # opcional: mTLS
+```
 
-tls_cert_path = "/etc/heraclitus/tls/server.crt"
-tls_key_path  = "/etc/heraclitus/tls/server.key"
-tls_client_ca_path = "/etc/heraclitus/tls/clients-ca.crt"   # mTLS
+Fora de `127.0.0.1` o servidor não arranca sem TLS e sem credenciais. O HTTP não tem
+TLS: deixe-o em `127.0.0.1`, com um proxy com TLS à frente se precisar dele.
 
+## 4. Apertar para produção
+
+```toml
 production_mode = true
 encryption_at_rest = true
 audit_queries = true
 telemetry_interval_secs = 0
-
-[fsync]
-mode = "always"
+fsync = { mode = "always" }
+signing_dir = "/outro-disco/signing"
 ```
 
-As credenciais **não** se escrevem à mão. Gere-as:
+`production_mode` recusa arrancar sem cifra, credenciais, auditoria e carimbo do tempo
+verificável; as mensagens dizem o que falta.
 
 ```bash
-heraclitus init-credentials /etc/heraclitus/credentials   # ESCREVE
+heraclitus-qualifier doctor --config /etc/heraclitusdb/heraclitus.toml
 ```
 
-Isto produz `credentials.json` e os tokens em ficheiros separados, sem os
-imprimir no terminal — o histórico da shell é o sítio errado para um token de
-Admin.
+Siga só com `blocking=0`.
 
-## 4. Qualificar a configuração antes de arrancar
-
-Uma release qualificada não torna toda a configuração segura (§138). Corra o
-doctor contra a **sua** configuração:
+## 5. Provar que está instalado
 
 ```bash
-heraclitus-qualifier doctor --config /etc/heraclitus/heraclitus.toml
+curl -fsS http://127.0.0.1:7475/healthz
+T=$(sudo cat /etc/heraclitusdb/credentials/writer.token)
+curl -fsS -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"agent_id":"instalacao","kind":"Teste","content":"gravei","receipt":true}' \
+  http://127.0.0.1:7475/v1/events                                   # ESCREVE
+curl -fsS -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"gql":"MATCH (n) RETURN n ORDER BY n.lsn DESC LIMIT 1"}' http://127.0.0.1:7475/v1/query
 ```
 
-Exit code 0 e `blocking=0` é o requisito para prosseguir. O doctor lê o TOML em
-bruto, por isso apanha o erro que um parser tipado engole: uma chave mal
-escrita como `tls_key` em vez de `tls_key_path` aparece como **Blocking**, e
-não como um servidor silenciosamente sem TLS.
+## 6. Antes de dizer que está em produção
 
-## 5. Arrancar
-
-Linux (systemd) ou Windows (SCM):
-
-```powershell
-./windows/heraclitus-service.ps1 install -BinaryPath $BIN\heraclitus-service.exe -ConfigPath C:\ProgramData\Heraclitus\heraclitus.toml
-Start-Service HeraclitusDB
-```
-
-## 6. Provar que está instalado
-
-Copiar ficheiros não é instalar. Estes quatro passos são o critério de aceite:
-
-```bash
-curl -fsS http://127.0.0.1:7475/healthz          # panta rhei
-curl -fsS http://127.0.0.1:7475/stats            # storage_format, head
-heraclitus storage doctor $DATA                  # status: CLEAN
-heraclitus verify $DATA --logical                # raiz canónica confere
-```
-
-Depois escreva e leia de facto — um servidor que arranca e não aceita escritas
-passa nos três primeiros:
-
-```bash
-heraclitus-qualifier load --target http://127.0.0.1:7474 \
-    --profile mixed --operations-per-stage 200 --concurrency 4 \
-    --ramp-percent 100 --report /tmp/install-smoke.json
-```
-
-## 7. Antes de declarar o serviço em produção
-
-- [ ] backup configurado e **um restore já testado** ([restore.md](restore.md)) —
-      §PQ7: um backup sem restore testado não é um backup;
-- [ ] rotação de certificados agendada ([certificate-rotation.md](certificate-rotation.md));
-- [ ] `heraclitus-qualifier doctor` sem findings Blocking;
-- [ ] relógio do host sincronizado (o doctor não consegue verificar isto por si
-      — anexe a atestação de time-sync ao gate `runbooks`).
+- [ ] cópia dos dados e das chaves agendadas, e **um restore já testado**
+      ([restore.md](restore.md));
+- [ ] `heraclitus-auditor watch` a correr noutra máquina;
+- [ ] um alerta para `heraclitus_scrub_failures` acima de zero;
+- [ ] troca dos certificados marcada ([certificate-rotation.md](certificate-rotation.md));
+- [ ] `doctor` sem achados que impeçam;
+- [ ] relógio do servidor sincronizado.

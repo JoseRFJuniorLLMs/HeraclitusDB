@@ -47,9 +47,32 @@ pub struct AppendResult {
     pub lsn: u64,
     pub deduplicated: bool,
     pub event_id: String,
+    /// O comprovante, se foi pedido: guarde-o fora do servidor e confira-o com
+    /// `heraclitus-verify`.
+    pub receipt: Option<String>,
 }
 
-#[derive(Debug, Default)]
+/// "Só grava se a última versão ainda for esta."
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Expect {
+    pub attr: String,
+    pub value: String,
+    /// `None`: ainda não pode haver nenhuma.
+    pub last_lsn: Option<u64>,
+}
+
+impl Expect {
+    /// A última versão do documento `id` (atributo `doc_id`) é a do LSN dado.
+    pub fn document(id: impl Into<String>, last_lsn: Option<u64>) -> Self {
+        Self {
+            attr: "doc_id".into(),
+            value: id.into(),
+            last_lsn,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct AppendOptions {
     pub session_id: String,
     pub kind: String,
@@ -58,6 +81,47 @@ pub struct AppendOptions {
     pub parents: Vec<String>,
     /// Chave estável para retries exactly-once. Vazio mantém o comportamento legado.
     pub idempotency_key: String,
+    /// Pede o comprovante assinado. O registo já está no disco quando ele chega.
+    pub receipt: bool,
+    pub expect: Option<Expect>,
+    /// Desde quando e até quando (exclusive) o facto vale no mundo: ISO 8601 ou
+    /// milissegundos desde 1970. Vazio = sem limite desse lado.
+    pub valid_from: String,
+    pub valid_to: String,
+}
+
+impl AppendOptions {
+    fn pedido(self, agent_id: &str, content: &[u8]) -> pb::AppendRequest {
+        pb::AppendRequest {
+            agent_id: agent_id.to_string(),
+            session_id: self.session_id,
+            kind: self.kind,
+            content: content.to_vec(),
+            hyp: self.hyp,
+            sph: vec![],
+            euc: vec![],
+            attrs: self.attrs,
+            parents: self.parents,
+            idempotency_key: self.idempotency_key,
+            receipt: self.receipt,
+            expect: self.expect.map(|e| pb::Expect {
+                attr: e.attr,
+                value: e.value,
+                last_lsn: e.last_lsn,
+            }),
+            valid_from: self.valid_from,
+            valid_to: self.valid_to,
+        }
+    }
+}
+
+fn resultado(r: pb::AppendResponse) -> AppendResult {
+    AppendResult {
+        lsn: r.lsn,
+        deduplicated: r.deduplicated,
+        event_id: r.event_id,
+        receipt: (!r.receipt.is_empty()).then_some(r.receipt),
+    }
 }
 
 impl Client {
@@ -116,6 +180,35 @@ impl Client {
         })
     }
 
+    /// Liga como o ligaria um programa de linha de comando: com a CA, o nome no
+    /// certificado e o token que lhe derem, e um erro que se pode mostrar.
+    pub async fn open(
+        server: &str,
+        ca_pem: Option<Vec<u8>>,
+        tls_name: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<Self, String> {
+        const PRAZO: Duration = Duration::from_secs(10);
+        let c = match ca_pem {
+            Some(ca) => {
+                let sem = server.trim_start_matches("https://").trim_end_matches('/');
+                let host = sem.rsplit_once(':').map_or(sem, |(h, _)| h);
+                let nome = tls_name.unwrap_or(host).to_string();
+                Self::connect_tls(server, ca, nome, None, PRAZO).await
+            }
+            None => Self::connect_with(server, PRAZO).await,
+        }
+        .map_err(|e| {
+            let causa = std::error::Error::source(&e).map(|c| format!(": {c}"));
+            format!("{e}{}", causa.unwrap_or_default())
+        })?
+        .with_request_timeout(PRAZO * 3);
+        match token.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => c.with_bearer_token(t).map_err(|e| e.to_string()),
+            None => Ok(c),
+        }
+    }
+
     /// Aplica `Authorization: Bearer ...` em todas as RPCs, inclusive streams.
     pub fn with_bearer_token(mut self, token: &str) -> Result<Self, InvalidMetadataValue> {
         self.authorization = Some(format!("Bearer {token}").parse()?);
@@ -160,25 +253,54 @@ impl Client {
         content: &[u8],
         opts: AppendOptions,
     ) -> Result<AppendResult, tonic::Status> {
-        let req = pb::AppendRequest {
-            agent_id: agent_id.to_string(),
-            session_id: opts.session_id,
-            kind: opts.kind,
-            content: content.to_vec(),
-            hyp: opts.hyp,
-            sph: vec![],
-            euc: vec![],
-            attrs: opts.attrs,
-            parents: opts.parents,
-            idempotency_key: opts.idempotency_key,
-        };
-        let request = self.req(req);
-        let response = self.inner.append(request).await?.into_inner();
-        Ok(AppendResult {
-            lsn: response.lsn,
-            deduplicated: response.deduplicated,
-            event_id: response.event_id,
-        })
+        let request = self.req(opts.pedido(agent_id, content));
+        Ok(resultado(self.inner.append(request).await?.into_inner()))
+    }
+
+    /// Grava todos os itens, seguidos, ou nenhum. Com `receipt`, o segundo valor é
+    /// um comprovante do lote inteiro.
+    pub async fn append_atomic<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = (&'a str, &'a [u8], AppendOptions)>,
+        receipt: bool,
+    ) -> Result<(Vec<AppendResult>, Option<String>), tonic::Status> {
+        let request = self.req(pb::AppendBatchRequest {
+            items: items
+                .into_iter()
+                .map(|(agente, conteudo, o)| o.pedido(agente, conteudo))
+                .collect(),
+            atomic: true,
+            receipt,
+        });
+        let r = self.inner.append_batch(request).await?.into_inner();
+        Ok((
+            r.results.into_iter().map(resultado).collect(),
+            (!r.receipt.is_empty()).then_some(r.receipt),
+        ))
+    }
+
+    /// Envia um lote já montado.
+    pub async fn append_batch(
+        &mut self,
+        lote: pb::AppendBatchRequest,
+    ) -> Result<pb::AppendBatchResponse, tonic::Status> {
+        let request = self.req(lote);
+        Ok(self.inner.append_batch(request).await?.into_inner())
+    }
+
+    /// Um pacote de evidência com estes registos, para o `heraclitus-verify`.
+    pub async fn prove(&mut self, lsns: &[u64]) -> Result<String, tonic::Status> {
+        let request = self.req(pb::ProveRequest {
+            lsns: lsns.to_vec(),
+        });
+        Ok(self.inner.prove(request).await?.into_inner().json)
+    }
+
+    /// O estado assinado de agora, com a prova de que continua o que tinha
+    /// `known_size` registos (0 = nenhum).
+    pub async fn signed_state(&mut self, known_size: u64) -> Result<String, tonic::Status> {
+        let request = self.req(pb::SignedStateRequest { known_size });
+        Ok(self.inner.signed_state(request).await?.into_inner().json)
     }
 
     /// Execute a GQL statement (supports EXPLAIN / AS OF / RECALL / NEAREST).

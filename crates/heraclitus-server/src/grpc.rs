@@ -1,16 +1,30 @@
 //! The gRPC service over the engine.
 
-use crate::engine::Engine;
-use heraclitus_core::{AccessRole, Episode, EventKind, ProductPoint};
+use crate::engine::{Engine, Gravado, Pedido};
+use crate::modulos::SentinelRuntime;
+#[cfg(not(feature = "soc"))]
+use crate::modulos::{Modulo, Presenca};
+use heraclitus_core::condicao::{Condicao, DOC_ATTR};
+use heraclitus_core::{data, AccessRole, Episode, EventKind, ProductPoint};
 use heraclitus_log::EpisodeLog;
 use heraclitus_proto::v1 as pb;
+use heraclitus_query::alcance::Alcance;
 use std::sync::Arc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+#[cfg(feature = "soc")]
+use crate::grpc_soc::sentinel_op;
+#[cfg(not(feature = "soc"))]
+fn sentinel_op(_: Option<&SentinelRuntime>, _: &str, _: &str, _: &str) -> (bool, String) {
+    (false, Modulo::Soc.ausente().to_string())
+}
+
 pub struct Service {
     engine: Arc<Engine>,
-    sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
+    sentinel: Option<Arc<SentinelRuntime>>,
+    autenticador: Option<Arc<crate::auth::Authenticator>>,
+    a_parar: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Service {
@@ -18,14 +32,31 @@ impl Service {
         Self {
             engine,
             sentinel: None,
+            autenticador: None,
+            a_parar: None,
         }
     }
 
-    pub fn new_with_sentinel(
-        engine: Arc<Engine>,
-        sentinel: Option<Arc<heraclitus_sentinel::SentinelRuntime>>,
-    ) -> Self {
-        Self { engine, sentinel }
+    pub fn new_with_sentinel(engine: Arc<Engine>, sentinel: Option<Arc<SentinelRuntime>>) -> Self {
+        Self {
+            engine,
+            sentinel,
+            autenticador: None,
+            a_parar: None,
+        }
+    }
+
+    /// Para as subscrições abertas se fecharem quando a credencial é revogada.
+    pub fn com_autenticador(mut self, a: Arc<crate::auth::Authenticator>) -> Self {
+        self.autenticador = Some(a);
+        self
+    }
+
+    /// Para as subscrições abertas acabarem quando o servidor pára. Sem isto ele
+    /// espera que quem as abriu se vá embora.
+    pub fn com_paragem(mut self, a_parar: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.a_parar = Some(a_parar);
+        self
     }
 }
 
@@ -44,8 +75,55 @@ fn status_do_append(e: heraclitus_core::HeraclitusError) -> Status {
         heraclitus_core::HeraclitusError::ResourceExhausted(_) => {
             Status::resource_exhausted(e.to_string())
         }
+        heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+        // O código que diz "não repita igual: leia primeiro o que mudou".
+        heraclitus_core::HeraclitusError::ConditionFailed { .. } => {
+            Status::failed_precondition(e.to_string())
+        }
+        heraclitus_core::HeraclitusError::NotReady(_) => Status::unavailable(e.to_string()),
+        e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
+            Status::failed_precondition(e.to_string())
+        }
         _ => internal(e),
     }
+}
+
+/// O registo está gravado e só o comprovante falhou: quem repete a gravação sem
+/// chave de idempotência duplica.
+fn sem_comprovante(lsn: u64) -> impl Fn(heraclitus_core::HeraclitusError) -> Status {
+    move |e| {
+        let s = status_do_append(e);
+        Status::new(
+            s.code(),
+            format!(
+                "gravado no LSN {lsn}, mas sem comprovante; peça-o com Prove em vez de gravar \
+                 outra vez: {}",
+                s.message()
+            ),
+        )
+    }
+}
+
+/// Um instante de validade: ISO 8601 ou milissegundos desde 1970. Vazio, nenhum.
+///
+/// Antes de 1970 vale o mesmo que 1970, que é onde as consultas por validade
+/// começam.
+#[allow(clippy::result_large_err)]
+fn instante(campo: &str, texto: &str, sem_fuso: data::Fuso) -> Result<Option<u64>, Status> {
+    if texto.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(ms) = texto.parse::<u64>() {
+        return Ok(Some(ms));
+    }
+    data::ler_iso(texto)
+        .map(|d| Some(u64::try_from(d.inicio(sem_fuso)).unwrap_or(0)))
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "{campo} = '{texto}' não é uma data: use 2026-03-10, \
+                 2026-03-10T14:30:00-03:00 ou milissegundos desde 1970"
+            ))
+        })
 }
 
 /// Itens por `AppendBatch` (o lote inteiro continua sob `MAX_REQUEST_BYTES`).
@@ -84,10 +162,14 @@ fn episode_json(lsn: u64, e: &Episode) -> String {
         "lsn": lsn,
         "id": e.id.to_string(),
         "agent_id": e.agent_id,
+        "session_id": e.session_id,
         "kind": kind,
         "content": crate::rest::bytes_str(&e.content),
         "attrs": e.attrs,
+        "parents": e.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "ts_hlc": e.ts_hlc,
+        "valid_from": e.valid_from,
+        "valid_to": e.valid_to,
     })
     .to_string()
 }
@@ -97,12 +179,25 @@ impl Service {
     /// o `Append` e para cada item do `AppendBatch`, para as duas portas nunca
     /// divergirem no que aceitam.
     #[allow(clippy::result_large_err)]
-    fn episodio_do_pedido(
-        &self,
-        r: pb::AppendRequest,
-        principal: &str,
-    ) -> Result<(Episode, String), Status> {
-        let idempotency_key = r.idempotency_key.clone();
+    fn episodio_do_pedido(&self, r: pb::AppendRequest, principal: &str) -> Result<Pedido, Status> {
+        let condicao = r
+            .expect
+            .map(|c| {
+                if c.value.is_empty() {
+                    return Err(Status::invalid_argument("expect.value está vazio"));
+                }
+                Ok(Condicao {
+                    atributo: if c.attr.is_empty() {
+                        DOC_ATTR.into()
+                    } else {
+                        c.attr
+                    },
+                    valor: c.value,
+                    ultimo: c.last_lsn,
+                    alcance: Vec::new(),
+                })
+            })
+            .transpose()?;
         let kind = match r.kind.as_str() {
             "" | "Observation" => EventKind::Observation,
             "Action" => EventKind::Action,
@@ -112,6 +207,16 @@ impl Service {
         };
         let mut e = Episode::new(r.agent_id, kind, r.content);
         e.session_id = r.session_id;
+        let fuso = heraclitus_query::backend::QueryBackend::fuso(self.engine.as_ref());
+        e.valid_from = instante("valid_from", &r.valid_from, fuso)?;
+        e.valid_to = instante("valid_to", &r.valid_to, fuso)?;
+        if let (Some(de), Some(ate)) = (e.valid_from, e.valid_to) {
+            if de > ate {
+                return Err(Status::invalid_argument(
+                    "valid_from é posterior a valid_to",
+                ));
+            }
+        }
         if !(r.hyp.is_empty() && r.sph.is_empty() && r.euc.is_empty()) {
             // Auditoria 2026-09-05, vaga 2 (R60): incomparável = recusado à
             // entrada. Este é o ÚNICO sítio de produção onde se constrói um
@@ -164,17 +269,19 @@ impl Service {
             ));
         }
         e.attrs = r.attrs.into_iter().collect();
-        e.attrs.insert(
-            "__heraclitus_authenticated_principal".into(),
-            principal.to_owned(),
-        );
+        e.attrs
+            .insert(crate::engine::PRINCIPAL_ATTR.into(), principal.to_owned());
         for p in r.parents {
             e.parents.push(
                 p.parse()
                     .map_err(|_| Status::invalid_argument("bad parent ULID"))?,
             );
         }
-        Ok((e, idempotency_key))
+        Ok(Pedido {
+            episodio: e,
+            chave: r.idempotency_key,
+            condicao,
+        })
     }
 }
 
@@ -185,22 +292,32 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::AppendRequest>,
     ) -> Result<Response<pb::AppendResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Writer)?;
-        let (e, idempotency_key) = self.episodio_do_pedido(req.into_inner(), &principal.name)?;
+        let r = req.into_inner();
+        let comprovante = r.receipt;
+        let pedido = self.episodio_do_pedido(r, &principal.name)?;
         // `append` BLOQUEIA (fsync do log e, com replicação, o commit por quórum
         // do raft). Correr isso num worker assíncrono estagnaria o reactor sob
         // escrita concorrente — daí `spawn_blocking`, o padrão correto para uma
         // operação bloqueante dentro de um handler async.
         let engine = self.engine.clone();
-        let result =
-            tokio::task::spawn_blocking(move || engine.append_idempotent(e, &idempotency_key))
-                .await
-                .map_err(internal)?
+        tokio::task::spawn_blocking(move || {
+            let g = engine
+                .gravar(&principal, pedido)
                 .map_err(status_do_append)?;
-        Ok(Response::new(pb::AppendResponse {
-            lsn: result.0,
-            deduplicated: result.1,
-            event_id: result.2,
-        }))
+            let receipt = if comprovante {
+                engine.evidencia(&[g.lsn]).map_err(sem_comprovante(g.lsn))?
+            } else {
+                String::new()
+            };
+            Ok(Response::new(pb::AppendResponse {
+                lsn: g.lsn,
+                deduplicated: g.repetido,
+                event_id: g.id,
+                receipt,
+            }))
+        })
+        .await
+        .map_err(internal)?
     }
 
     /// Vários appends numa só ida e volta (otimizacao-20m §3.6, conferido em
@@ -218,7 +335,11 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::AppendBatchRequest>,
     ) -> Result<Response<pb::AppendBatchResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Writer)?;
-        let items = req.into_inner().items;
+        let pb::AppendBatchRequest {
+            items,
+            atomic,
+            receipt,
+        } = req.into_inner();
         if items.len() > MAX_BATCH_ITEMS {
             return Err(Status::invalid_argument(format!(
                 "lote com {} itens excede o tecto de {MAX_BATCH_ITEMS}",
@@ -238,11 +359,22 @@ impl pb::heraclitus_server::Heraclitus for Service {
         for (i, item) in items.into_iter().enumerate() {
             let com_indice =
                 |s: Status| Status::new(s.code(), format!("item {i}: {}", s.message()));
-            let (e, key) = self
+            if item.receipt {
+                return Err(com_indice(Status::invalid_argument(
+                    "num lote o comprovante é um só: peça-o no lote",
+                )));
+            }
+            let pedido = self
                 .episodio_do_pedido(item, &principal.name)
                 .map_err(com_indice)?;
+            if pedido.condicao.is_some() && !atomic {
+                return Err(com_indice(Status::invalid_argument(
+                    "`expect` só se aceita num lote com `atomic`",
+                )));
+            }
+            let (e, key) = (&pedido.episodio, &pedido.chave);
             self.engine
-                .validar_append(&e, &key)
+                .validar_append(e, key)
                 .map_err(|err| com_indice(status_do_append(err)))?;
             if let Some(p) = &e.embedding {
                 let esta = (p.hyp.len(), p.sph.len(), p.euc.len());
@@ -262,28 +394,55 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     "idempotency_key '{key}' repetida no mesmo lote"
                 ))));
             }
-            episodios.push((e, key));
+            episodios.push(pedido);
         }
         let engine = self.engine.clone();
         let resultado = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(episodios.len());
-            for (i, (e, key)) in episodios.into_iter().enumerate() {
-                match engine.append_idempotent(e, &key) {
-                    Ok((lsn, deduplicated, event_id)) => out.push(pb::AppendResponse {
-                        lsn,
-                        deduplicated,
-                        event_id,
-                    }),
-                    Err(err) => return Err((i, out.len(), err)),
+            let resposta = |g: Gravado| pb::AppendResponse {
+                lsn: g.lsn,
+                deduplicated: g.repetido,
+                event_id: g.id,
+                receipt: String::new(),
+            };
+            let out: Vec<_> = if atomic {
+                engine
+                    .gravar_junto(&principal, episodios)
+                    .map_err(|err| (None, 0, err))?
+                    .into_iter()
+                    .map(resposta)
+                    .collect()
+            } else {
+                let mut out = Vec::with_capacity(episodios.len());
+                for (i, p) in episodios.into_iter().enumerate() {
+                    match engine.gravar(&principal, p) {
+                        Ok(g) => out.push(resposta(g)),
+                        Err(err) => return Err((Some(i), out.len(), err)),
+                    }
                 }
-            }
-            Ok(out)
+                out
+            };
+            let comprovante = if receipt && !out.is_empty() {
+                let lsns: Vec<_> = out.iter().map(|r| r.lsn).collect();
+                engine.evidencia(&lsns).map(Some)
+            } else {
+                Ok(None)
+            };
+            Ok((out, comprovante))
         })
         .await
         .map_err(internal)?;
         match resultado {
-            Ok(results) => Ok(Response::new(pb::AppendBatchResponse { results })),
-            Err((i, gravados, err)) => {
+            Ok((results, comprovante)) => {
+                let ultimo = results.last().map_or(0, |r| r.lsn);
+                Ok(Response::new(pb::AppendBatchResponse {
+                    results,
+                    receipt: comprovante
+                        .map_err(sem_comprovante(ultimo))?
+                        .unwrap_or_default(),
+                }))
+            }
+            Err((None, _, err)) => Err(status_do_append(err)),
+            Err((Some(i), gravados, err)) => {
                 let s = status_do_append(err);
                 Err(Status::new(
                     s.code(),
@@ -314,19 +473,82 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // replicação está ativa. Corre o bloco inteiro em `spawn_blocking` para
         // não estagnar o reactor (mesmo motivo do `append`).
         let engine = self.engine.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let result = heraclitus_query::execute(&gql, engine.as_ref());
+        let v = tokio::task::spawn_blocking(move || {
+            let visto = heraclitus_query::alcance::ComAlcance {
+                be: engine.as_ref(),
+                alcance: &principal,
+            };
+            let result = heraclitus_query::execute(&gql, &visto);
             // Meta-auditoria (quando ligada por config): a execução — com sucesso
             // OU falha — vira um evento AuditQuery no log, antes de responder.
-            engine.audit_query(&gql, result.is_ok(), &principal.name);
-            result
+            // Uma leitura que não ficou registada não se entrega. Uma escrita já
+            // está no log com o seu autor, e recusá-la aqui só a faria repetir.
+            let auditada = engine.audit_query(&gql, result.is_ok(), &principal.name);
+            if required == AccessRole::Reader {
+                auditada.map_err(|e| Status::unavailable(e.to_string()))?;
+            }
+            result.map_err(|e| match e {
+                heraclitus_core::HeraclitusError::Forbidden(m) => Status::permission_denied(m),
+                e @ heraclitus_core::HeraclitusError::ModuleDisabled { .. } => {
+                    Status::failed_precondition(e.to_string())
+                }
+                e @ heraclitus_core::HeraclitusError::NotReady(_) => {
+                    Status::unavailable(e.to_string())
+                }
+                e => Status::invalid_argument(e.to_string()),
+            })
         })
         .await
-        .map_err(internal)?;
-        let v = result.map_err(|e| Status::invalid_argument(e.to_string()))?;
+        .map_err(internal)??;
         Ok(Response::new(pb::QueryResponse {
             json: v.to_string(),
         }))
+    }
+
+    async fn prove(
+        &self,
+        req: Request<pb::ProveRequest>,
+    ) -> Result<Response<pb::ProveResponse>, Status> {
+        let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        let lsns = req.into_inner().lsns;
+        if lsns.len() > MAX_BATCH_ITEMS {
+            return Err(Status::invalid_argument(format!(
+                "{} registros excedem o tecto de {MAX_BATCH_ITEMS} por pacote",
+                lsns.len()
+            )));
+        }
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || {
+            // Fora do alcance responde-se como a um registo que não existe.
+            let resultado = lsns
+                .iter()
+                .try_for_each(|&lsn| match engine.log.read(lsn)? {
+                    Some((_, e)) if principal.ve(&e) => Ok(()),
+                    _ => Err(heraclitus_core::HeraclitusError::Query(format!(
+                        "o LSN {lsn} não existe"
+                    ))),
+                })
+                .and_then(|()| engine.evidencia(&lsns));
+            engine.leitura_auditada(&format!("gRPC Prove {lsns:?}"), &principal.name, resultado)
+        })
+        .await
+        .map_err(internal)?
+        .map_err(status_do_append)?;
+        Ok(Response::new(pb::ProveResponse { json }))
+    }
+
+    async fn signed_state(
+        &self,
+        req: Request<pb::SignedStateRequest>,
+    ) -> Result<Response<pb::SignedStateResponse>, Status> {
+        crate::auth::require(&req, AccessRole::Reader)?;
+        let conhecido = req.into_inner().known_size;
+        let engine = self.engine.clone();
+        let json = tokio::task::spawn_blocking(move || engine.estado_assinado(conhecido))
+            .await
+            .map_err(internal)?
+            .map_err(status_do_append)?;
+        Ok(Response::new(pb::SignedStateResponse { json }))
     }
 
     async fn recall(
@@ -334,27 +556,31 @@ impl pb::heraclitus_server::Heraclitus for Service {
         req: Request<pb::RecallRequest>,
     ) -> Result<Response<pb::QueryResponse>, Status> {
         let principal = crate::auth::require(&req, AccessRole::Reader)?;
+        if principal.limitado() {
+            return Err(Status::permission_denied(
+                "o Recall não respeita o alcance desta credencial; use Query com MATCH",
+            ));
+        }
         let r = req.into_inner();
         // R11: hidratação lê do disco (log.read por hit) — fora do reactor.
         let engine = self.engine.clone();
         let v = tokio::task::spawn_blocking(move || {
             let k = r.k.max(1) as usize;
-            let result = engine.recall(&r.text, k);
+            let result = engine.recall_visivel(&r.text, k, &|e| principal.ve(e));
             // Auditoria recursiva 2026-10-03, iteração 2: o Recall devolve o
             // conteúdo hidratado e não deixava rasto, enquanto o MESMO `RECALL`
             // pelo Query (GQL), o Flight e o REST ficam auditados — e o
             // `production_mode` exige `audit_queries`. O texto vai no registo
             // para o relatório LGPD art. 18 (`titular_acessos`) o encontrar.
-            engine.audit_query(
+            engine.leitura_auditada(
                 &format!("gRPC Recall k={k} {}", r.text),
-                result.is_ok(),
                 &principal.name,
-            );
-            result
+                result,
+            )
         })
         .await
         .map_err(internal)?
-        .map_err(internal)?;
+        .map_err(status_do_append)?;
         Ok(Response::new(pb::QueryResponse {
             json: v.to_string(),
         }))
@@ -376,24 +602,37 @@ impl pb::heraclitus_server::Heraclitus for Service {
         // stream (o append é bloqueante, daí a pool bloqueante) para o
         // registo preceder a entrega.
         let audit_engine = engine.clone();
+        let quem = principal.name.clone();
         tokio::task::spawn_blocking(move || {
-            audit_engine.audit_query(
-                &format!("gRPC Subscribe from_lsn={from}"),
-                true,
-                &principal.name,
-            )
+            audit_engine.audit_query(&format!("gRPC Subscribe from_lsn={from}"), true, &quem)
         })
         .await
-        .map_err(internal)?;
+        .map_err(internal)?
+        .map_err(|e| Status::unavailable(e.to_string()))?;
         let (tx, rx) = tokio::sync::mpsc::channel(256);
         let mut live = engine.log.tail_subscribe();
-        tokio::spawn(async move {
+        let autenticador = self.autenticador.clone();
+        let quem_le = principal.clone();
+        let revogada = move || {
+            autenticador
+                .as_ref()
+                .is_some_and(|a| !a.ainda_vale(&principal, AccessRole::Reader))
+        };
+        const REVOGADA: &str = "a credencial desta subscrição foi revogada";
+        let (saida, a_parar) = (tx.clone(), self.a_parar.clone());
+        let entregar = async move {
+            let mut conferir = tokio::time::interval(std::time::Duration::from_secs(2));
+            conferir.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // History first, then bridge the live tail. Audit #6: when the
             // broadcast lags (slow consumer during a burst), we fall back to
             // re-reading history by LSN — gap-free, never silent drops.
             let mut next = from;
             'catchup: loop {
                 loop {
+                    if revogada() {
+                        let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
+                        return;
+                    }
                     // `log.scan` é BLOQUEANTE (abre e lê ficheiros de segmento).
                     // Chamá-lo direto aqui estagnava um worker do reactor durante
                     // todo o catch-up de histórico de um subscritor (milhares de
@@ -432,6 +671,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     }
                     for (lsn, e) in &batch {
                         next = lsn + 1;
+                        if !quem_le.ve(e) {
+                            continue;
+                        }
                         let msg = pb::EventMessage {
                             lsn: *lsn,
                             episode_json: episode_json(*lsn, e),
@@ -442,7 +684,17 @@ impl pb::heraclitus_server::Heraclitus for Service {
                     }
                 }
                 loop {
-                    match live.recv().await {
+                    let recebido = tokio::select! {
+                        r = live.recv() => r,
+                        _ = conferir.tick() => {
+                            if revogada() {
+                                let _ = tx.send(Err(Status::unauthenticated(REVOGADA))).await;
+                                return;
+                            }
+                            continue;
+                        }
+                    };
+                    match recebido {
                         Ok((lsn, e)) => {
                             if lsn < next {
                                 continue;
@@ -452,6 +704,9 @@ impl pb::heraclitus_server::Heraclitus for Service {
                                 continue 'catchup;
                             }
                             next = lsn + 1;
+                            if !quem_le.ve(&e) {
+                                continue;
+                            }
                             let msg = pb::EventMessage {
                                 lsn,
                                 episode_json: episode_json(lsn, &e),
@@ -465,6 +720,22 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     }
+                }
+            }
+        };
+        tokio::spawn(async move {
+            let parar = async {
+                match a_parar {
+                    Some(mut p) => drop(p.wait_for(|p| *p).await),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = entregar => {}
+                // Quem lia foi-se embora.
+                () = saida.closed() => {}
+                () = parar => {
+                    let _ = saida.try_send(Err(Status::unavailable("o servidor está a parar")));
                 }
             }
         });
@@ -572,112 +843,14 @@ impl pb::heraclitus_server::Heraclitus for Service {
                         Ok(v) => (true, v.to_string()),
                         Err(e) => (false, e.to_string()),
                     },
-                    "sentinel-status" => match sentinel.as_ref() {
-                        Some(runtime) => (
-                            true,
-                            serde_json::to_string(&runtime.status()).unwrap_or_default(),
-                        ),
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-incidents" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime
-                            .query_incidents(heraclitus_sentinel::IncidentFilter::default())
-                        {
-                            Ok(incidents) => {
-                                (true, serde_json::to_string(&incidents).unwrap_or_default())
-                            }
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-actions" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime.l4_events(None, None, None, 10_000) {
-                            Ok(rows) => {
-                                let values: Vec<_> = rows
-                                    .into_iter()
-                                    .map(|(lsn, episode)| {
-                                        serde_json::json!({
-                                            "lsn": lsn,
-                                            "kind": episode.kind.label(),
-                                            "attrs": episode.attrs,
-                                            "content": crate::rest::bytes_str(&episode.content),
-                                        })
-                                    })
-                                    .collect();
-                                (true, serde_json::to_string(&values).unwrap_or_default())
-                            }
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-checkpoint" => match sentinel.as_ref() {
-                        Some(runtime) => match runtime.checkpoint() {
-                            Ok(lsn) => (true, format!("checkpoint_lsn={lsn}")),
-                            Err(error) => (false, error.to_string()),
-                        },
-                        None => (false, "sentinel desabilitado".into()),
-                    },
-                    "sentinel-approve" | "sentinel-deny" => match sentinel.as_ref() {
-                        Some(runtime) => {
-                            let body = serde_json::from_str::<serde_json::Value>(&r.arg);
-                            let result = body
-                                .ok()
-                                .and_then(|body| {
-                                    Some((
-                                        body.get("incident_id")?.as_str()?.to_owned(),
-                                        body.get("proposal_id")?.as_str()?.to_owned(),
-                                        body.get("approval_id")?.as_str()?.to_owned(),
-                                        body.get("approver")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::to_owned),
-                                        body.get("reason")
-                                            .and_then(serde_json::Value::as_str)
-                                            .unwrap_or("")
-                                            .to_owned(),
-                                    ))
-                                })
-                                .ok_or_else(|| {
-                                    "arg deve conter incident_id, proposal_id e approval_id"
-                                        .to_string()
-                                })
-                                .and_then(
-                                    |(incident_id, proposal_id, approval_id, approver, reason)| {
-                                        // O `approver` vinha do CORPO do pedido: quem
-                                        // alcancasse esta chamada registava uma
-                                        // aprovacao humana em nome de qualquer pessoa,
-                                        // e um registo de aprovacao existe precisamente
-                                        // para atribuir responsabilidade. Passa a ser
-                                        // sempre a identidade AUTENTICADA (a mesma que
-                                        // ja vai para `audit_admin` na linha de baixo —
-                                        // nao fazia sentido a auditoria saber quem era
-                                        // e o registo de aprovacao nao saber).
-                                        //
-                                        // Se o corpo indicar um aprovador, tem de
-                                        // coincidir: 403 em vez de correccao silenciosa,
-                                        // para que a tentativa fique visivel.
-                                        let approver = crate::auth::vincular_aprovador(
-                                            approver.as_deref(),
-                                            &audit_principal,
-                                        )?;
-                                        runtime
-                                            .persist_human_approval_for(
-                                                &incident_id,
-                                                &proposal_id,
-                                                &approval_id,
-                                                approver,
-                                                operation == "sentinel-approve",
-                                                &reason,
-                                            )
-                                            .map(|lsn| format!("approval_lsn={lsn}"))
-                                            .map_err(|error| error.to_string())
-                                    },
-                                );
-                            match result {
-                                Ok(message) => (true, message),
-                                Err(error) => (false, error),
-                            }
-                        }
-                        None => (false, "sentinel desabilitado".into()),
+                    op if op.starts_with("sentinel-") => {
+                        sentinel_op(sentinel.as_deref(), op, &r.arg, &audit_principal)
+                    }
+                    // Fecha o segmento activo para que os registos dele passem a
+                    // ter prova. Admin por omissão do mapa de papéis.
+                    "seal" => match engine.selar_segmento() {
+                        Ok(v) => (true, v.to_string()),
+                        Err(e) => (false, e.to_string()),
                     },
                     "rebuild" => {
                         let view = if r.arg.is_empty() {
@@ -1366,7 +1539,7 @@ mod testes_dimensao_do_embedding {
     fn motor(dir: &std::path::Path) -> Arc<Engine> {
         let cfg = HeraclitusConfig {
             data_dir: dir.to_path_buf(),
-            ..HeraclitusConfig::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         Arc::new(Engine::open(&cfg).unwrap())
     }
@@ -1374,6 +1547,7 @@ mod testes_dimensao_do_embedding {
     /// Um Append autenticado como Writer — o principal vive nas extensões do
     /// pedido porque é lá que o interceptor o põe e é lá que `auth::require` o
     /// procura.
+    #[cfg(feature = "search")]
     fn pedido(hyp: Vec<f32>, sph: Vec<f32>, euc: Vec<f32>) -> Request<pb::AppendRequest> {
         let mut req = Request::new(pb::AppendRequest {
             agent_id: "cliente".into(),
@@ -1387,15 +1561,22 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(Principal {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
+            credencial: None,
+            scopes: Default::default(),
         });
         req
     }
 
     fn lote(itens: Vec<pb::AppendRequest>) -> Request<pb::AppendBatchRequest> {
-        let mut req = Request::new(pb::AppendBatchRequest { items: itens });
+        let mut req = Request::new(pb::AppendBatchRequest {
+            items: itens,
+            ..Default::default()
+        });
         req.extensions_mut().insert(Principal {
             name: "escritor".into(),
             roles: Arc::new(vec![AccessRole::Writer]),
+            credencial: None,
+            scopes: Default::default(),
         });
         req
     }
@@ -1417,6 +1598,8 @@ mod testes_dimensao_do_embedding {
         req.extensions_mut().insert(Principal {
             name: "chefe".into(),
             roles: Arc::new(vec![AccessRole::Admin]),
+            credencial: None,
+            scopes: Default::default(),
         });
         req
     }
@@ -1537,6 +1720,7 @@ mod testes_dimensao_do_embedding {
     /// Auditoria recursiva 2026-10-03, iteração 2: com `audit_queries`
     /// ligado (obrigatório em `production_mode`), o Recall e o Subscribe
     /// devolviam conteúdo a um Reader sem escrever nenhum AuditQuery.
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn recall_e_subscribe_ficam_na_meta_auditoria() {
         use tokio_stream::StreamExt;
@@ -1544,7 +1728,7 @@ mod testes_dimensao_do_embedding {
         let cfg = HeraclitusConfig {
             data_dir: dir.path().to_path_buf(),
             audit_queries: true,
-            ..HeraclitusConfig::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let engine = Arc::new(Engine::open(&cfg).unwrap());
         let svc = Service::new(engine.clone());
@@ -1552,6 +1736,8 @@ mod testes_dimensao_do_embedding {
         let leitor = Principal {
             name: "leitor".into(),
             roles: Arc::new(vec![AccessRole::Reader]),
+            credencial: None,
+            scopes: Default::default(),
         };
 
         let mut req = Request::new(pb::RecallRequest {
@@ -1733,6 +1919,7 @@ mod testes_dimensao_do_embedding {
     /// IMUTÁVEL, ocupa um nó permanente do HNSW que nunca casa nada, e o
     /// escritor recebe OK. Este é o último instante em que ainda se pode dizer
     /// "não".
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn append_recusa_embedding_incomparavel_com_a_dimensao_em_vigor() {
         let dir = tempfile::tempdir().unwrap();
@@ -1783,6 +1970,7 @@ mod testes_dimensao_do_embedding {
     /// serde_json converte não-finito em `Value::Null`. O cliente recebia o
     /// episódio incomparável como hit-de-enchimento com `"dist": null`. A
     /// guarda de ingestão é a única coisa que impede essa linha de existir.
+    #[cfg(feature = "search")]
     #[tokio::test]
     async fn nenhum_hit_de_nearest_sai_com_dist_nula() {
         let dir = tempfile::tempdir().unwrap();

@@ -1462,6 +1462,8 @@ impl SentinelRuntime {
             approved,
             reason: reason.into(),
             evidence,
+            expires_at_unix_seconds: crate::policy::unix_now_seconds()
+                + crate::policy::HUMAN_APPROVAL_TTL_SECS,
         })
     }
 
@@ -1649,7 +1651,14 @@ impl SentinelRuntime {
             )?
             .into_iter()
             .filter_map(|(_, episode)| {
-                (episode.attrs.get("sentinel.approved").map(String::as_str) == Some("true"))
+                // Aprovacao expirada (ou legada sem prazo) nao autoriza (#9).
+                let expira: u64 = episode
+                    .attrs
+                    .get("sentinel.approval_expires_at")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                (episode.attrs.get("sentinel.approved").map(String::as_str) == Some("true")
+                    && crate::policy::unix_now_seconds() < expira)
                     .then(|| episode.attrs.get("sentinel.approval_id").cloned())
                     .flatten()
             })
@@ -4545,7 +4554,14 @@ mod tests {
             state: IncidentState::New,
             severity: 8,
             risk_score: 1.0,
-            subjects: vec![EntityRef::new("User", "alice")],
+            subjects: vec![
+                EntityRef::new("User", "alice"),
+                EntityRef::new("Ip", "203.0.113.25"),
+                EntityRef::new("Host", "host-17"),
+                EntityRef::new("Host", "host-0"),
+                EntityRef::new("Host", "host-1"),
+                EntityRef::new("Host", "host-2"),
+            ],
             signals: vec!["s1".into(), "s2".into()],
             evidence: vec![evidence.clone()],
             first_seen_lsn: 0,
@@ -4645,6 +4661,8 @@ mod tests {
             approved: true,
             reason: "confirmado".into(),
             evidence: high_proposal.evidence.clone(),
+            expires_at_unix_seconds: crate::policy::unix_now_seconds()
+                + crate::policy::HUMAN_APPROVAL_TTL_SECS,
         };
         let authorized = high_decision
             .authorized_action_with_policy_version(
@@ -4717,7 +4735,14 @@ mod tests {
             state: IncidentState::New,
             severity: 8,
             risk_score: 1.0,
-            subjects: vec![EntityRef::new("User", "alice")],
+            subjects: vec![
+                EntityRef::new("User", "alice"),
+                EntityRef::new("Ip", "203.0.113.25"),
+                EntityRef::new("Host", "host-17"),
+                EntityRef::new("Host", "host-0"),
+                EntityRef::new("Host", "host-1"),
+                EntityRef::new("Host", "host-2"),
+            ],
             signals: vec!["s1".into(), "s2".into()],
             evidence: evidence.clone(),
             first_seen_lsn: 0,
@@ -7258,8 +7283,16 @@ mod testes_snapshot_spec0072 {
         let runtime = SentinelRuntime::start(log.clone(), config)
             .unwrap()
             .unwrap();
+        let relogio = |r: &SentinelRuntime| *r.inner.ultimo_snapshot.lock().unwrap();
+        let antes = relogio(&runtime);
         log.append(evento_bruto("heidi")).unwrap();
         esperar_normalizados(&runtime, 1);
+        // O worker também publica o seu, e enquanto o faz mais ninguém publica.
+        let prazo = Instant::now() + Duration::from_secs(30);
+        while relogio(&runtime) == antes && Instant::now() < prazo {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(runtime.inner.publicacao_snapshot.lock().unwrap());
         let _ = std::fs::remove_file(&caminho);
 
         // Prender o relogio a partir de outra thread, com sinalizacao, para o

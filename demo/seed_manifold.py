@@ -1,6 +1,5 @@
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
-# joseribamar.junior@inss.gov.br
 
 """Semeia nós com EMBEDDINGS sintéticos no HeraclitusDB para popular o Manifold 3D.
 

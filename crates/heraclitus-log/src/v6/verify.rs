@@ -18,7 +18,7 @@ use heraclitus_core::Lsn;
 use super::error::{corrupt, V6Result};
 use super::footer::FooterV6;
 use super::header::PhysicalLayout;
-use super::merkle::{build_inclusion_proof, InclusionProof, MerkleAccumulatorV1};
+use super::merkle::{InclusionProof, MerkleAccumulatorV1};
 use super::packed::{open_packed, BlockSource, PackedSegmentReader, ScanCounters};
 use super::packer::CanonicalHasher;
 use super::raw::{parece_selado, rasgo_corrompido, scan_raw_segment, RawScan};
@@ -85,7 +85,7 @@ pub fn verify_segment(
 
 fn read_head(path: &Path) -> V6Result<PhysicalLayout> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+    let mut f = heraclitus_core::mundo::fs::File::open(path)?;
     let mut buf = [0u8; super::header::FILE_HEADER_LEN];
     f.read_exact(&mut buf)?;
     Ok(super::header::FileHeaderV6::decode(&buf)?.physical_layout)
@@ -280,6 +280,10 @@ pub fn verify_packed_reader<S: BlockSource>(
 pub struct LsnProof {
     pub lsn: Lsn,
     pub canonical_record_hash: [u8; 32],
+    /// HLC e payload persistido (cifrado, se a base cifra): o que é preciso
+    /// para recalcular `canonical_record_hash` sem acreditar nele.
+    pub record_hlc: u64,
+    pub payload: Vec<u8>,
     pub proof: InclusionProof,
     pub logical_root: [u8; 32],
     pub envelope: AttestationEnvelopeV1,
@@ -296,67 +300,89 @@ pub fn prove_lsn(
     max_block_bytes: usize,
     hasher: CanonicalHasher<'_>,
 ) -> V6Result<Option<LsnProof>> {
-    const CTX: &str = "hrkl v6 prove";
-    let layout = read_head(path)?;
-    let (hashes, index, footer, segment_id, namespace) = match layout {
-        PhysicalLayout::Raw => {
-            let scan = scan_raw_segment(path)?;
-            let footer = scan
-                .footer
-                .ok_or_else(|| corrupt(CTX, "cannot prove against an unsealed segment"))?;
-            let mut hashes = Vec::with_capacity(scan.records.len());
-            let mut index = None;
-            for (i, r) in scan.records.iter().enumerate() {
-                if r.lsn == lsn {
-                    index = Some(i);
-                }
-                hashes.push(hasher(r.lsn, r.hlc, &r.payload)?);
+    SegmentoProvavel::abrir(path, max_block_bytes, hasher)?.provar(lsn)
+}
+
+/// Um segmento selado lido uma vez, para provar vários dos seus registos.
+///
+/// [`prove_lsn`] relê o ficheiro e refaz a árvore em cada chamada, e um pacote
+/// com mil registos do mesmo segmento fazia-o mil vezes. Fica em memória do
+/// tamanho do segmento: guarde um de cada vez.
+pub struct SegmentoProvavel {
+    registos: Vec<(Lsn, u64, Vec<u8>)>,
+    hashes: Vec<[u8; 32]>,
+    arvore: super::merkle::MerkleTreeV1,
+    logical_root: [u8; 32],
+    envelope: AttestationEnvelopeV1,
+}
+
+impl SegmentoProvavel {
+    pub fn abrir(
+        path: &Path,
+        max_block_bytes: usize,
+        hasher: CanonicalHasher<'_>,
+    ) -> V6Result<Self> {
+        const CTX: &str = "hrkl v6 prove";
+        let mut registos = Vec::new();
+        let (footer, segment_id, namespace) = match read_head(path)? {
+            PhysicalLayout::Raw => {
+                let scan = scan_raw_segment(path)?;
+                let footer = scan
+                    .footer
+                    .ok_or_else(|| corrupt(CTX, "cannot prove against an unsealed segment"))?;
+                registos.extend(scan.records.into_iter().map(|r| (r.lsn, r.hlc, r.payload)));
+                (
+                    footer,
+                    scan.header.segment_id,
+                    scan.header.storage_namespace_id,
+                )
             }
-            (
-                hashes,
-                index,
-                footer,
-                scan.header.segment_id,
-                scan.header.storage_namespace_id,
-            )
-        }
-        PhysicalLayout::Packed => {
-            let reader = open_packed(path, max_block_bytes)?;
-            let mut counters = ScanCounters::default();
-            // Mesmo motivo do `decode_block_records`: o `record_count` vem do
-            // rodapé no disco e uma reserva cega a partir dele transforma um
-            // ficheiro corrompido num `abort` do processo. O tecto é só uma
-            // dica — o vector cresce na mesma se os registos existirem mesmo.
-            const DICA_MAXIMA: usize = 1 << 20;
-            let mut hashes =
-                Vec::with_capacity((reader.footer.record_count as usize).min(DICA_MAXIMA));
-            let mut index = None;
-            reader.for_each_record(&mut counters, |r| {
-                if r.lsn == lsn {
-                    index = Some(hashes.len());
-                }
-                hashes.push(hasher(r.lsn, r.hlc, r.payload)?);
-                Ok(())
-            })?;
-            (
-                hashes,
-                index,
-                reader.footer,
-                reader.header.segment_id,
-                reader.header.storage_namespace_id,
-            )
-        }
-    };
-    let Some(index) = index else { return Ok(None) };
-    let proof = build_inclusion_proof(&hashes, index)
-        .ok_or_else(|| corrupt(CTX, "inclusion proof index out of range"))?;
-    Ok(Some(LsnProof {
-        lsn,
-        canonical_record_hash: hashes[index],
-        proof,
-        logical_root: footer.logical_root,
-        envelope: attestation_for(namespace, segment_id, &footer),
-    }))
+            PhysicalLayout::Packed => {
+                let reader = open_packed(path, max_block_bytes)?;
+                reader.for_each_record(&mut ScanCounters::default(), |r| {
+                    registos.push((r.lsn, r.hlc, r.payload.to_vec()));
+                    Ok(())
+                })?;
+                (
+                    reader.footer,
+                    reader.header.segment_id,
+                    reader.header.storage_namespace_id,
+                )
+            }
+        };
+        let hashes = registos
+            .iter()
+            .map(|(lsn, hlc, payload)| hasher(*lsn, *hlc, payload))
+            .collect::<V6Result<Vec<_>>>()?;
+        Ok(Self {
+            arvore: super::merkle::MerkleTreeV1::new(&hashes),
+            hashes,
+            registos,
+            logical_root: footer.logical_root,
+            envelope: attestation_for(namespace, segment_id, &footer),
+        })
+    }
+
+    /// `None` se o segmento não tem este LSN.
+    pub fn provar(&self, lsn: Lsn) -> V6Result<Option<LsnProof>> {
+        let Ok(index) = self.registos.binary_search_by_key(&lsn, |r| r.0) else {
+            return Ok(None);
+        };
+        let proof = self
+            .arvore
+            .prove(index)
+            .ok_or_else(|| corrupt("hrkl v6 prove", "inclusion proof index out of range"))?;
+        let (_, record_hlc, payload) = &self.registos[index];
+        Ok(Some(LsnProof {
+            lsn,
+            canonical_record_hash: self.hashes[index],
+            record_hlc: *record_hlc,
+            payload: payload.clone(),
+            proof,
+            logical_root: self.logical_root,
+            envelope: self.envelope,
+        }))
+    }
 }
 
 impl LsnProof {
@@ -382,7 +408,7 @@ pub fn hex32(b: &[u8; 32]) -> String {
 /// Resumo humano de um segmento — o `heraclitus inspect` de §119.
 pub fn inspect(path: &Path, max_block_bytes: usize) -> V6Result<String> {
     let layout = read_head(path)?;
-    let physical_size = std::fs::metadata(path)?.len();
+    let physical_size = heraclitus_core::mundo::fs::metadata(path)?.len();
     let mut out = String::new();
     out.push_str("HRKL Segment\n\n");
     match layout {
@@ -489,7 +515,7 @@ mod tests {
         };
         let mut w = RawSegmentWriter::create(path, init).unwrap();
         for i in 0..n {
-            let p = format!("registo {i} com conteudo").into_bytes();
+            let p = format!("registro {i} com conteudo").into_bytes();
             w.append(500 + i, 10 + i, &p, &hasher(500 + i, 10 + i, &p).unwrap())
                 .unwrap();
         }
@@ -590,7 +616,7 @@ mod tests {
         };
         let mut w = RawSegmentWriter::create(&raw, init).unwrap();
         for i in 0..20u64 {
-            let p = format!("registo {i} com conteudo").into_bytes();
+            let p = format!("registro {i} com conteudo").into_bytes();
             w.append(500 + i, 10 + i, &p, &hasher(500 + i, 10 + i, &p).unwrap())
                 .unwrap();
         }

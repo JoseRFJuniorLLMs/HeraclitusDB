@@ -87,7 +87,9 @@ pub use classification::{
     ClassificationDowngradeAuthorization, ClassificationError, ClassificationPolicy,
     SourceClassification,
 };
-pub use commit::{commit_at, commit_now, current_watermark, Commitment};
+pub use commit::{
+    commit_at, commit_at_manifest, commit_now, current_watermark, current_watermark_of, Commitment,
+};
 pub use dashboard::{
     AnchorHealthSnapshot, ComplianceDashboardError, ComplianceDashboardSnapshot,
     ComplianceOverallStatus, DeadlineHealthSnapshot, LegalHoldSnapshot, SovereigntyHealthSnapshot,
@@ -129,6 +131,7 @@ pub use tsa::{HttpTsa, LocalTsa, TsaClient};
 pub use verify::{is_dev_token, verify_dev_token, VerifiedTime};
 pub use worker::{run_worker, tick};
 
+use heraclitus_core::runtime::DatabaseManifest;
 use heraclitus_core::Lsn;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -213,8 +216,21 @@ pub fn anchor<L: heraclitus_log::EpisodeLog + ?Sized>(
     receipts_dir: impl AsRef<Path>,
     watermark: Option<Lsn>,
 ) -> Result<LegalReceipt, CompError> {
-    let wm = watermark.unwrap_or_else(|| current_watermark(log));
-    let commitment = commit_at(log, wm);
+    anchor_manifest(&log.manifest(), tsa, receipts_dir, watermark)
+}
+
+/// Como [`anchor`], a partir de um catálogo já lido.
+///
+/// O compromisso só depende do catálogo, e quem confere uma cópia pericial não
+/// pode abrir o log: o arranque repara a cauda e escreve no que se quer provar.
+pub fn anchor_manifest(
+    manifest: &DatabaseManifest,
+    tsa: &dyn TsaClient,
+    receipts_dir: impl AsRef<Path>,
+    watermark: Option<Lsn>,
+) -> Result<LegalReceipt, CompError> {
+    let wm = watermark.unwrap_or_else(|| current_watermark_of(manifest));
+    let commitment = commit_at_manifest(manifest, wm);
     let imprint = commitment.message_imprint_sha256();
     let token = tsa.stamp(&imprint)?;
     // A caller cannot elevate its own output by naming a policy or URL. Only
@@ -290,7 +306,20 @@ pub fn verify_receipt<L: heraclitus_log::EpisodeLog + ?Sized>(
     receipts_dir: impl AsRef<Path>,
     receipt: &LegalReceipt,
 ) -> Result<ReceiptVerification, CompError> {
-    let commitment = commit_at(log, receipt.lsn);
+    verify_receipt_on_manifest(&log.manifest(), receipts_dir, receipt)
+}
+
+/// Como [`verify_receipt`], a partir de um catálogo já lido.
+///
+/// Confere o recibo contra as raízes que o catálogo declara. Quem chama tem de
+/// ter confirmado antes que os registos reproduzem essas raízes; de contrário
+/// está a conferir o catálogo, e não os dados.
+pub fn verify_receipt_on_manifest(
+    manifest: &DatabaseManifest,
+    receipts_dir: impl AsRef<Path>,
+    receipt: &LegalReceipt,
+) -> Result<ReceiptVerification, CompError> {
+    let commitment = commit_at_manifest(manifest, receipt.lsn);
     let imprint = commitment.message_imprint_sha256();
     if receipt::to_hex(&imprint) != receipt.imprint_hex {
         return Err(CompError::Verify(format!(
@@ -333,14 +362,24 @@ pub fn verify_receipt_with_verifier<L: heraclitus_log::EpisodeLog + ?Sized>(
     receipt: &LegalReceipt,
     verifier: &crate::icp::IcpBrasilTimestampVerifier,
 ) -> Result<ReceiptVerification, CompError> {
-    let base = verify_receipt(log, &receipts_dir, receipt)?;
+    verify_receipt_on_manifest_with_verifier(&log.manifest(), receipts_dir, receipt, verifier)
+}
+
+/// Como [`verify_receipt_with_verifier`], a partir de um catálogo já lido.
+pub fn verify_receipt_on_manifest_with_verifier(
+    manifest: &DatabaseManifest,
+    receipts_dir: impl AsRef<Path>,
+    receipt: &LegalReceipt,
+    verifier: &crate::icp::IcpBrasilTimestampVerifier,
+) -> Result<ReceiptVerification, CompError> {
+    let base = verify_receipt_on_manifest(manifest, &receipts_dir, receipt)?;
     // Um token de desenvolvimento não encadeia até âncora nenhuma, por
     // construção. Passá-lo ao verificador ICP daria um erro que se leria como
     // fraude, quando é só um token de outro formato.
     if receipt.validation_state == TimestampValidationState::DevelopmentOnly {
         return Ok(base);
     }
-    let commitment = commit_at(log, receipt.lsn);
+    let commitment = commit_at_manifest(manifest, receipt.lsn);
     let imprint = commitment.message_imprint_sha256();
     let token = receipt::read_token(&receipts_dir, receipt)?;
 

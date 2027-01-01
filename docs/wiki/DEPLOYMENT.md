@@ -63,6 +63,22 @@ Ambientes desconectados exigem disciplina adicional:
 - kit de rollback local;
 - documentação disponível sem depender da Internet.
 
+## Instalar
+
+O [README](../../README.md#instalar) tem o comando para Linux, Windows e Docker, e o runbook de
+[instalação](../runbooks/installation.md) explica cada passo. Para uma rede sem internet, baixe o pacote e
+o instalador da release em outra máquina e use `instalar.sh --arquivo` ou `instalar.ps1 -Arquivo`.
+
+O que cada perfil precisa ligar:
+
+| | laboratório | institucional | alta disponibilidade |
+|---|---|---|---|
+| edição | núcleo | núcleo | completa |
+| cifra em disco | opcional | sim | ainda não funciona com replicação |
+| TLS e credenciais | só fora da própria máquina | sempre | sempre, e certificados entre os nós |
+| auditor em outra máquina | não | sim | sim, um por nó |
+| cópia de segurança | não | diária, chaves à parte | diária, chaves à parte |
+
 ## Build
 
 Build básico:

@@ -132,6 +132,10 @@ pub struct EvidenceBundleManifestV1 {
     /// feito. Não é adulteração; é tempo.
     pub pending_seal: u64,
     pub producer: String,
+    /// Registos que a selecção encontrou e que o tecto deixou de fora. Maior do
+    /// que zero torna o pacote parcial.
+    #[serde(default)]
+    pub omitted_by_limit: u64,
 }
 
 /// Raiz lógica de um segmento tocado pela selecção.
@@ -180,6 +184,7 @@ pub struct BundleOutcome {
     pub record_count: u64,
     pub proofs_present: u64,
     pub pending_seal: u64,
+    pub omitted_by_limit: u64,
     pub bytes: u64,
 }
 
@@ -215,6 +220,7 @@ pub fn build_bundle(
         .filter(|r| opts.selection.matches(r))
         .collect();
     rows.sort_by_key(|r| r.lsn);
+    let omitted_by_limit = rows.len().saturating_sub(opts.max_records) as u64;
     rows.truncate(opts.max_records);
     if rows.is_empty() {
         return Err(BundleError::EmptySelection);
@@ -223,8 +229,9 @@ pub fn build_bundle(
     let mut proofs: BTreeMap<String, StorageProof> = BTreeMap::new();
     let mut roots: BTreeMap<u64, BundleRootV1> = BTreeMap::new();
     let mut pending_seal = 0u64;
-    for row in &rows {
-        match log.prove(row.lsn)? {
+    let lsns: Vec<_> = rows.iter().map(|r| r.lsn).collect();
+    for (row, prova) in rows.iter().zip(log.prove_many(&lsns)?) {
+        match prova {
             ProofAvailability::Available(p) => {
                 roots.entry(p.segment_id).or_insert_with(|| BundleRootV1 {
                     segment_id: p.segment_id,
@@ -237,7 +244,7 @@ pub fn build_bundle(
                     r.first_lsn = r.first_lsn.min(row.lsn);
                     r.last_lsn = r.last_lsn.max(row.lsn);
                 }
-                proofs.insert(row.evidence.evidence_id.clone(), p);
+                proofs.insert(row.evidence.evidence_id.clone(), *p);
             }
             ProofAvailability::PendingSeal => pending_seal += 1,
             ProofAvailability::NotFound => pending_seal += 1,
@@ -332,6 +339,7 @@ pub fn build_bundle(
         proofs_present: proofs.len() as u64,
         pending_seal,
         producer: format!("heraclitus-agent {}", env!("CARGO_PKG_VERSION")),
+        omitted_by_limit,
     };
 
     let sums = digests
@@ -364,6 +372,7 @@ pub fn build_bundle(
         record_count: rows.len() as u64,
         proofs_present: proofs.len() as u64,
         pending_seal,
+        omitted_by_limit,
         bytes: bytes.len() as u64,
     })
 }
@@ -404,12 +413,12 @@ fn readme_text(
     s.push_str("Sem o binário do Heraclitus, os digests continuam conferíveis:\n\n");
     s.push_str("  unzip -d bundle <este-ficheiro>.zip && cd bundle && sha256sum -c SHA256SUMS\n\n");
     s.push_str("O que este pacote prova\n-----------------------\n\n");
-    s.push_str("Que os registos aqui incluídos estavam no histórico append-only com\n");
+    s.push_str("Que os registros aqui incluídos estavam no histórico append-only com\n");
     s.push_str("o conteúdo exacto que aqui aparece, e que esse histórico não foi\n");
-    s.push_str("alterado depois. NÃO prova que as decisões registadas foram correctas.\n\n");
+    s.push_str("alterado depois. NÃO prova que as decisões registradas foram correctas.\n\n");
     if pending > 0 {
         s.push_str(&format!(
-            "Nota: {pending} registo(s) ainda estavam no segmento activo (por selar)\n\
+            "Nota: {pending} registro(s) ainda estavam no segmento activo (por selar)\n\
              quando o pacote foi criado e por isso não trazem prova de inclusão.\n\
              O resultado da verificação será PARTIAL, não VERIFIED.\n\n"
         ));
@@ -449,32 +458,7 @@ pub fn now_unix_nanos() -> u64 {
         .unwrap_or(0)
 }
 
-/// `2026-09-14T08:41:02Z` a partir de nanos Unix.
-///
-/// Escrito à mão (algoritmo civil-from-days de Howard Hinnant) porque a única
-/// coisa que precisamos de uma biblioteca de datas é esta função, e um formato
-/// de data num artefacto pericial não deve mudar porque uma dependência mudou.
-pub fn rfc3339_utc(unix_nanos: u64) -> String {
-    let secs = (unix_nanos / 1_000_000_000) as i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
+pub use heraclitus_core::data::rfc3339_utc;
 
 #[cfg(test)]
 mod tests {

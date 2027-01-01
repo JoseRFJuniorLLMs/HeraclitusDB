@@ -104,9 +104,9 @@ história alterada **não consegue passar por verificada**.
 ## Sem Docker
 
 ```bash
-cargo run --release -p heraclitus-cli -- agent demo ./data
-cargo run --release -p heraclitus-cli -- agent export ./data --to evidence.zip
-cargo run --release -p heraclitus-cli -- agent verify evidence.zip
+cargo run --release -p heraclitus-cli --features agent -- agent demo ./data
+cargo run --release -p heraclitus-cli --features agent -- agent export ./data --to evidence.zip
+cargo run --release -p heraclitus-cli --features agent -- agent verify evidence.zip
 ```
 
 `agent demo` cria um run completo — consulta de fornecedor, pagamento que exige

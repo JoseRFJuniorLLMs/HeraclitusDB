@@ -41,7 +41,7 @@ fn v2_segment_remains_readable_and_appendable() {
         let mut e = Episode::new(
             "v2-writer",
             EventKind::Observation,
-            format!("registo {i}").into_bytes(),
+            format!("registro {i}").into_bytes(),
         );
         e.ts_hlc = 1_000 + i;
         e.attrs.insert("k".into(), format!("v{i}"));
@@ -54,11 +54,11 @@ fn v2_segment_remains_readable_and_appendable() {
     // fresco continua o log; os registos v2 são descodificados pela versão
     // do SEGMENTO, não pela corrente.
     let log = Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
-    assert_eq!(log.head(), 3, "os 3 registos v2 foram recuperados");
+    assert_eq!(log.head(), 3, "os 3 registros v2 foram recuperados");
 
     let all = log.scan(0, 10).unwrap();
     assert_eq!(all.len(), 3);
-    assert_eq!(String::from_utf8_lossy(&all[0].1.content), "registo 0");
+    assert_eq!(String::from_utf8_lossy(&all[0].1.content), "registro 0");
     assert_eq!(all[2].1.attrs.get("k").map(|s| s.as_str()), Some("v2"));
     // A identidade sobrevive ao round-trip trans-versão.
     assert_eq!(all[1].1.id.to_string(), ids[1]);
@@ -66,7 +66,7 @@ fn v2_segment_remains_readable_and_appendable() {
     // read() pontual atravessa o segmento v2 selado.
     let (l, e) = log.read(1).unwrap().unwrap();
     assert_eq!(l, 1);
-    assert_eq!(String::from_utf8_lossy(&e.content), "registo 1");
+    assert_eq!(String::from_utf8_lossy(&e.content), "registro 1");
 
     // Appends novos vão para o ativo v3; o scan atravessa as duas versões.
     log.append(Episode::new(

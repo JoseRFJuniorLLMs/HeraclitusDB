@@ -7,7 +7,8 @@ authors:
     given-names: "José Ribamar"
   - name: "Claude (Anthropic)"
 repository-code: "https://github.com/JoseRFJuniorLLMs/HeraclitusDB"
-license: Apache-2.0
+# Com a permissão adicional de GPL-EXCEPTION.md.
+license: GPL-2.0-only
 version: 0.1.0
 date-released: 2026-06-10
 abstract: >-

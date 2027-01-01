@@ -1,0 +1,175 @@
+//! Gravar, consultar e provar em JSON por HTTP, com as mesmas regras do gRPC.
+
+mod comum;
+
+use comum::{chave, cred, token, Servidor};
+use heraclitus_core::{AccessRole, AccessScope, HeraclitusConfig};
+use heraclitus_proof::{avancar, conferir};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct Http {
+    addr: String,
+    quem: &'static str,
+}
+
+impl Http {
+    async fn cru(&self, linha: &str, extra: &str, corpo: &str) -> (u16, Value) {
+        let mut s = tokio::net::TcpStream::connect(&self.addr).await.unwrap();
+        let auth = if self.quem.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {}\r\n", token(self.quem))
+        };
+        let pedido = format!(
+            "{linha} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{auth}{extra}Content-Length: {}\r\n\r\n{corpo}",
+            corpo.len()
+        );
+        s.write_all(pedido.as_bytes()).await.unwrap();
+        let mut r = String::new();
+        s.read_to_string(&mut r).await.unwrap();
+        let corpo = r.split_once("\r\n\r\n").unwrap().1;
+        (
+            r[9..12].parse().unwrap(),
+            serde_json::from_str(corpo).unwrap_or_else(|_| corpo.into()),
+        )
+    }
+
+    async fn post(&self, rota: &str, corpo: Value) -> (u16, Value) {
+        let json = "Content-Type: application/json\r\n";
+        self.cru(&format!("POST {rota}"), json, &corpo.to_string())
+            .await
+    }
+}
+
+fn config() -> HeraclitusConfig {
+    let alcance = vec![serde_json::from_value::<AccessScope>(json!({"orgao": "saude"})).unwrap()];
+    HeraclitusConfig {
+        access_credentials: vec![
+            cred("autor", AccessRole::Writer, None),
+            cred("leitor", AccessRole::Reader, None),
+            cred("saude", AccessRole::Writer, Some(alcance)),
+            cred("chefe", AccessRole::Admin, None),
+        ],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grava_repete_consulta_e_prova() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Servidor::em(dir.path(), config()).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let autor = como("autor");
+    let k = chave(dir.path());
+    let evento = json!({
+        "agent_id": "protocolo", "kind": "Oficio", "content": "Ofício 12/2026",
+        "attrs": {"doc_id": "of-12", "folhas": 3},
+        "valid_from": "2026-03-10", "idempotency_key": "of-12-v1", "receipt": true,
+    });
+    let (c, r) = autor.post("/v1/events", evento.clone()).await;
+    assert_eq!((c, &r["deduplicated"]), (201, &json!(false)), "{r}");
+    let (_, provados) = conferir(&r["receipt"].to_string(), &k).unwrap();
+    assert_eq!(provados[0].registo.lsn, r["lsn"].as_u64().unwrap());
+    // Repetir não duplica; repetir com outro conteúdo é recusado.
+    let (c, outra) = autor.post("/v1/events", evento.clone()).await;
+    assert_eq!((c, &outra["lsn"]), (200, &r["lsn"]));
+    let mut mudado = evento.clone();
+    mudado["content"] = "outro".into();
+    let (c, e) = autor.post("/v1/events", mudado).await;
+    assert_eq!(
+        (c, &e["error"]),
+        (409, &json!("idempotency_conflict")),
+        "{e}"
+    );
+    // A chave também pode vir no cabeçalho.
+    let extra = "Content-Type: application/json\r\nIdempotency-Key: h1\r\n";
+    let corpo = json!({"agent_id": "a", "content": {"n": 1}}).to_string();
+    assert_eq!(autor.cru("POST /v1/events", extra, &corpo).await.0, 201);
+    assert_eq!(autor.cru("POST /v1/events", extra, &corpo).await.0, 200);
+
+    // Condição que já não é verdade, num lote: não entra nada.
+    let lote = |ultimo: Value| {
+        json!({"atomic": true, "events": [
+            {"agent_id": "a", "content": "solto"},
+            {"agent_id": "a", "content": "v2", "attrs": {"doc_id": "of-12"},
+             "expect": {"value": "of-12", "last_lsn": ultimo}},
+        ]})
+    };
+    let (c, e) = autor.post("/v1/events", lote(json!(99))).await;
+    assert_eq!((c, &e["error"]), (412, &json!("condition_failed")), "{e}");
+    let (c, r) = autor.post("/v1/events", lote(r["lsn"].clone())).await;
+    assert_eq!(c, 201, "{r}");
+    assert_eq!(r["results"].as_array().unwrap().len(), 2);
+
+    let leitor = como("leitor");
+    let q = json!({"gql": r#"HISTORY("of-12") WITH PROOF"#});
+    let (c, h) = leitor.post("/v1/query", q).await;
+    assert_eq!((c, &h["total_versions"]), (200, &json!(2)), "{h}");
+    assert_eq!(h["versions"][0]["content"], "Ofício 12/2026");
+    assert_eq!(conferir(&h["evidence"].to_string(), &k).unwrap().1.len(), 2);
+    let (c, p) = leitor.post("/v1/prove", json!({"lsns": [0, 1]})).await;
+    assert_eq!(c, 200);
+    conferir(&p.to_string(), &k).unwrap();
+    let (c, e) = leitor.cru("GET /v1/state", "", "").await;
+    assert_eq!(c, 200);
+    avancar(&k, None, &e.to_string()).unwrap();
+    s.parar().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recusa_o_que_o_grpc_recusa() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Servidor::em(dir.path(), config()).await;
+    let como = |quem| Http {
+        addr: s.rest.clone(),
+        quem,
+    };
+    let ev = |orgao: &str| json!({"agent_id": "a", "content": "x", "attrs": {"orgao": orgao}});
+    assert_eq!(como("").post("/v1/events", ev("saude")).await.0, 401);
+    assert_eq!(como("leitor").post("/v1/events", ev("saude")).await.0, 403);
+    let cria = json!({"gql": r#"CREATE (n:X {a: "b"})"#});
+    assert_eq!(como("leitor").post("/v1/query", cria).await.0, 403);
+    // Uma credencial limitada só grava e só vê o que é dela.
+    let saude = como("saude");
+    assert_eq!(saude.post("/v1/events", ev("saude")).await.0, 201);
+    assert_eq!(saude.post("/v1/events", ev("obras")).await.0, 403);
+    assert_eq!(como("autor").post("/v1/events", ev("obras")).await.0, 201);
+    let (c, v) = saude
+        .post("/v1/query", json!({"gql": "MATCH (n) RETURN n"}))
+        .await;
+    assert_eq!((c, v.as_array().unwrap().len()), (200, 1), "{v}");
+    assert_eq!(saude.cru("GET /stats", "", "").await.0, 403);
+    // As recusas ficaram na base, a do alcance também.
+    let q = json!({"gql": r#"MATCH (n:AuditDenied) WHERE n.principal = "saude" RETURN n"#});
+    let (_, v) = como("chefe").post("/v1/query", q).await;
+    assert_eq!(v.as_array().unwrap().len(), 2, "{v}");
+
+    let autor = como("autor");
+    for (corpo, diz) in [
+        (json!({"content": "x"}), "agent_id"),
+        (json!({"agent_id": "a", "kind_": "x"}), "kind_"),
+        (
+            json!({"agent_id": "a", "valid_from": "10/03/2026"}),
+            "valid_from",
+        ),
+        (json!({"agent_id": "heraclitus-audit"}), "reservados"),
+    ] {
+        let (c, e) = autor.post("/v1/events", corpo).await;
+        assert_eq!(c, 400, "{e}");
+        assert!(e["message"].as_str().unwrap().contains(diz), "{e}");
+    }
+    // Sem o tipo certo, um formulário de outra página não grava.
+    let (c, _) = autor
+        .cru(
+            "POST /v1/events",
+            "Content-Type: text/plain\r\n",
+            r#"{"agent_id":"a"}"#,
+        )
+        .await;
+    assert_eq!(c, 400);
+    s.parar().await;
+}

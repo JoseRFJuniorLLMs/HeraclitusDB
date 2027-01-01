@@ -1,3 +1,4 @@
+#![cfg(feature = "soc")]
 //! Regressão (auditoria recursiva 2026-10-03, iteração 2): a iteração 1 passou
 //! a recusar TODO o append idempotente enquanto o índice de atributos tem um
 //! buraco (`HERACLITUS_SKIP_VIEW_REPLAY`). O Sentinel interno grava todos os
@@ -20,7 +21,7 @@ fn abrir(dir: &std::path::Path) -> Engine {
     let cfg = HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     Engine::open(&cfg).unwrap()
 }
@@ -47,7 +48,7 @@ fn sentinel_continua_a_escrever_com_o_replay_saltado() {
                 .append(Episode::new(
                     "ana",
                     EventKind::Observation,
-                    format!("registo {i}").into_bytes(),
+                    format!("registro {i}").into_bytes(),
                 ))
                 .unwrap();
         }

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: Version recorded in the release dossier (3.0.0 or v3.0.0)
+        description: Version recorded in the release dossier (4.0.0 or v4.0.0)
         required: true
         type: string
       publish_release:
@@ -16,9 +16,8 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,12 +25,142 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
-  build-sbom-sign:
+  linux:
     # RC assets are qualified via workflow_dispatch BEFORE publication and
     # attached unchanged by the release operator. Do not rebuild/overwrite them.
     if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The edition distributed by default, and the one with the optional
+          # modules (still off until the configuration asks for them).
+          - { edicao: "", recursos: "" }
+          - { edicao: "-completa", recursos: "--features heraclitus-server/full,heraclitus-cli/full" }
+    env:
+      EDICAO: ${{ matrix.edicao }}
+      RECURSOS: ${{ matrix.recursos }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require manifest and requested release versions to agree
+        id: versao
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.release_version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG:-$INPUT_VERSION}"
+          actual="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          test "${version#v}" = "$actual"
+          test -f "docs/md/RELEASE_NOTES_v$actual.md"
+          echo "versao=$actual" >> "$GITHUB_OUTPUT"
+
+      # Built in Debian 11 so that the programs run on its glibc and anything
+      # newer: Debian 11+, Ubuntu 20.04+, RHEL 9+.
+      - name: Build twice and require reproducibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          epoch="$(git show -s --format=%ct HEAD)"
+          for n in a b; do
+            mkdir -p "$RUNNER_TEMP/$n"
+            docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/$n:/target-$n" -w /src \
+              -e CARGO_TERM_COLOR=always -e CARGO_INCREMENTAL=0 -e SOURCE_DATE_EPOCH="$epoch" \
+              -e CARGO_TARGET_DIR="/target-$n" \
+              -e RUSTFLAGS="--remap-path-prefix=/target-a=/build --remap-path-prefix=/target-b=/build --remap-path-prefix=/usr/local/cargo=/cargo" \
+              rust:1.96.0-bullseye bash -c 'git config --global --add safe.directory /src && exec "$@"' _ \
+              cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof \
+                -p heraclitus-auditor -p heraclitus-carontes -p heraclitus-qualifier $RECURSOS
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/a" "$RUNNER_TEMP/b"
+          for p in heraclitus-server heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-intake heraclitus-qualifier; do
+            cmp "$RUNNER_TEMP/a/release/$p" "$RUNNER_TEMP/b/release/$p"
+          done
+          "$RUNNER_TEMP/a/release/heraclitus-server" --version | grep -F "git $GITHUB_SHA clean"
+
+      - name: Assemble the package, twice, and require the same bytes
+        id: pacote
+        shell: bash
+        env:
+          VERSAO: ${{ steps.versao.outputs.versao }}
+        run: |
+          set -euo pipefail
+          a="$(bash packaging/montar-pacote.sh "$RUNNER_TEMP/a/release" "$VERSAO" "$EDICAO" "$RUNNER_TEMP/dist")"
+          b="$(bash packaging/montar-pacote.sh "$RUNNER_TEMP/b/release" "$VERSAO" "$EDICAO" "$RUNNER_TEMP/dist-b")"
+          cmp "$a" "$b"
+          echo "arquivo=$a" >> "$GITHUB_OUTPUT"
+
+      - name: Install it, as a folder and as a service, update it and remove it
+        shell: bash
+        env:
+          DESCARTAVEL: "1"
+        run: bash packaging/test_instalar.sh "${{ steps.pacote.outputs.arquivo }}"
+
+      - name: Build native Debian and RPM packages from the same payload
+        shell: bash
+        env:
+          ARQUIVO: ${{ steps.pacote.outputs.arquivo }}
+          VERSAO: ${{ steps.versao.outputs.versao }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev rpm cpio
+          mkdir -p "$RUNNER_TEMP/payload"
+          tar -xzf "$ARQUIVO" -C "$RUNNER_TEMP/payload" --strip-components=1
+          bash packaging/build-linux-packages.sh "$RUNNER_TEMP/payload" "$VERSAO" "$RUNNER_TEMP/dist" "$EDICAO"
+          sudo rm -rf /etc/heraclitusdb /var/lib/heraclitusdb
+          sudo apt-get install -y "$RUNNER_TEMP/dist/"*.deb
+          sudo systemctl enable --now heraclitusdb
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
+          sudo apt-get remove -y "heraclitusdb$EDICAO"
+          mkdir -p "$RUNNER_TEMP/rpm-check"
+          rpm2cpio "$RUNNER_TEMP/dist/"*.rpm | (cd "$RUNNER_TEMP/rpm-check" && cpio -id --quiet --no-absolute-filenames)
+          cmp "$RUNNER_TEMP/payload/bin/heraclitus-server" "$RUNNER_TEMP/rpm-check/usr/bin/heraclitus-server"
+
+      - name: Qualify the package by killing and restarting it
+        timeout-minutes: 30
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/payload/bin/heraclitus-qualifier" crash-loop \
+            --server-binary "$RUNNER_TEMP/payload/bin/heraclitus-server" \
+            --root "$RUNNER_TEMP/rc-crash-run" \
+            --cycles 40 --concurrency 8 --durability always --seed 428931 \
+            --report "$RUNNER_TEMP/dist/crash-report$EDICAO.json"
+          jq -e '.status == "passed" and .cycles_completed == 40 and
+            .total_acknowledged > 0 and .total_missing_after_restart == 0 and
+            all(.cycles[]; .restart_ok and .integrity_ok and
+              .verification_scope == "full" and .verified_acknowledgements == .acknowledged)' \
+            "$RUNNER_TEMP/dist/crash-report$EDICAO.json"
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: linux${{ matrix.edicao }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/dist/
+
+      - name: Preserve qualification diagnostics even on failure
+        if: failure()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: rc-qualification-failure${{ matrix.edicao }}
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/rc-crash-run/logs/
+
+  windows:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: windows-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        completa: [false, true]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -39,174 +168,73 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable action
         with:
           toolchain: 1.96.0
-      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
-
-      - name: Require manifest and requested release versions to agree
-        shell: bash
+      - name: Build, assemble, install as a service, update and remove
+        shell: powershell
         env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+          COMPLETA: ${{ matrix.completa }}
           INPUT_VERSION: ${{ inputs.release_version }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          set -euo pipefail
-          version="${RELEASE_TAG:-$INPUT_VERSION}"
-          actual="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "heraclitus-server") | .version')"
-          test "${version#v}" = "$actual"
+          $ErrorActionPreference = 'Stop'
+          $v = $(if ($env:RELEASE_TAG) { $env:RELEASE_TAG } else { $env:INPUT_VERSION }).TrimStart('v')
+          $completa = $env:COMPLETA -eq 'true'
+          $recursos = if ($completa) { @('--features', 'heraclitus-server/full,heraclitus-cli/full') } else { @() }
+          cargo build --release --locked -p heraclitus-server -p heraclitus-cli -p heraclitus-proof -p heraclitus-auditor -p heraclitus-carontes @recursos
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build' }
+          $zip = .\windows\montar-pacote.ps1 -Programas target\release -Versao $v -Saida dist -Completa:$completa
+          .\windows\test_instalar.ps1 -Pacote $zip
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: windows-${{ matrix.completa }}
+          if-no-files-found: error
+          path: dist/
 
-      - name: Build candidate twice and require reproducibility
-        shell: bash
-        run: |
-          set -euo pipefail
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/build-a"
-          # Identical flags for both builds, including both physical roots.
-          export RUSTFLAGS="--remap-path-prefix=$RUNNER_TEMP/build-a=/build --remap-path-prefix=$RUNNER_TEMP/build-b=/build --remap-path-prefix=$GITHUB_WORKSPACE=/src --remap-path-prefix=$HOME/.cargo=/cargo"
-          cargo build --release --locked -p heraclitus-server -p heraclitus-qualifier
-          mkdir -p "$RUNNER_TEMP/first"
-          cp "$CARGO_TARGET_DIR/release/heraclitus-server" "$RUNNER_TEMP/first/"
-          cp "$CARGO_TARGET_DIR/release/heraclitus-qualifier" "$RUNNER_TEMP/first/"
-
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/build-b"
-          cargo build --release --locked -p heraclitus-server -p heraclitus-qualifier
-          cmp "$RUNNER_TEMP/first/heraclitus-server" "$CARGO_TARGET_DIR/release/heraclitus-server"
-          cmp "$RUNNER_TEMP/first/heraclitus-qualifier" "$CARGO_TARGET_DIR/release/heraclitus-qualifier"
-
-      - name: Assemble offline release payload and CycloneDX SBOM
-        id: payload
-        shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.release_version }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          version="${RELEASE_TAG:-$INPUT_VERSION}"
-          test -n "$version"
-          source_date_epoch="$(git show -s --format=%ct HEAD)"
-          dist="$RUNNER_TEMP/heraclitus-${version}-linux-x86_64"
-          mkdir -p "$dist/bin" "$dist/windows" "$dist/docs/security" "$dist/docs/qualification" "$dist/docs/runbooks" "$dist/sbom"
-          cp "$RUNNER_TEMP/first/heraclitus-server" "$dist/bin/"
-          cp "$RUNNER_TEMP/first/heraclitus-qualifier" "$dist/bin/"
-          cp windows/heraclitus-service.ps1 windows/heraclitus-production.ps1 windows/heraclitus-backup.ps1 "$dist/windows/"
-          cp SECURITY.md "$dist/"
-          cp LICENSE "$dist/"
-          cp packaging/install.py "$dist/"
-          # Release notes are canonically named with a v-prefix; accept both
-          # `3.0.0` and `v3.0.0` as manual dispatch input.
-          cp "docs/md/RELEASE_NOTES_v${version#v}.md" "$dist/RELEASE_NOTES.md"
-          cp docs/security/vulnerability-response.md "$dist/docs/security/"
-          cp -R docs/qualification/. "$dist/docs/qualification/"
-          # SPEC-0049 §117/§119 — the eleven operational runbooks travel with
-          # the release, and the check runs against the *packaged* copy so a
-          # broken copy step fails here instead of in a data centre.
-          cp -R docs/runbooks/. "$dist/docs/runbooks/"
-          "$RUNNER_TEMP/first/heraclitus-qualifier" runbooks --root "$dist/docs/runbooks"
-          cp Cargo.lock "$dist/"
-          "$dist/bin/heraclitus-qualifier" sbom --out "$dist/sbom/bom.cdx.json"
-          jq -n \
-            --arg release "$version" \
-            --arg commit "$GITHUB_SHA" \
-            --arg source_date_epoch "$source_date_epoch" \
-            '{schema_version:1,release_version:$release,git_commit:$commit,source_date_epoch:$source_date_epoch,build_profile:"release",rust:"1.96.0",reproducible_same_runner:true}' \
-            > "$dist/build-manifest.json"
-          (
-            cd "$dist"
-            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-          )
-          tar --sort=name --mtime="@$source_date_epoch" --owner=0 --group=0 --numeric-owner \
-            -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$(basename "$dist").tar.gz" "$(basename "$dist")"
-          (cd "$RUNNER_TEMP" && sha256sum "$(basename "$dist").tar.gz") > "$RUNNER_TEMP/$(basename "$dist").tar.gz.sha256"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "dist=$dist" >> "$GITHUB_OUTPUT"
-          echo "archive=$RUNNER_TEMP/$(basename "$dist").tar.gz" >> "$GITHUB_OUTPUT"
-
-      - name: Build native Debian and RPM packages from the same payload
+  # Nada se publica se uma edição ou um sistema falhar.
+  publicar:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Collect every file of the release
         shell: bash
         env:
-          DIST: ${{ steps.payload.outputs.dist }}
-          VERSION: ${{ steps.payload.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dpkg-dev rpm cpio
-          bash packaging/build-linux-packages.sh "$DIST" "$VERSION" "$RUNNER_TEMP/native-packages"
-          mkdir -p "$RUNNER_TEMP/deb-check" "$RUNNER_TEMP/rpm-check"
-          dpkg-deb --extract "$RUNNER_TEMP/native-packages/"*.deb "$RUNNER_TEMP/deb-check"
-          rpm2cpio "$RUNNER_TEMP/native-packages/"*.rpm | (cd "$RUNNER_TEMP/rpm-check" && cpio -id --quiet --no-absolute-filenames)
-          for package in deb-check rpm-check; do
-            cmp "$DIST/bin/heraclitus-server" "$RUNNER_TEMP/$package/usr/bin/heraclitus-server"
-            cmp "$DIST/bin/heraclitus-qualifier" "$RUNNER_TEMP/$package/usr/bin/heraclitus-qualifier"
-            "$RUNNER_TEMP/$package/usr/bin/heraclitus-server" --version | grep -F "git $GITHUB_SHA clean"
-          done
-          (cd "$RUNNER_TEMP/native-packages" && sha256sum --check SHA256SUMS)
-
-      - name: Qualify the extracted Linux package by killing and restarting it
-        timeout-minutes: 30
-        shell: bash
-        env:
-          ARCHIVE: ${{ steps.payload.outputs.archive }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/package-check" "$RUNNER_TEMP/rc-evidence"
-          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/package-check"
-          package="$RUNNER_TEMP/package-check/$(basename "$ARCHIVE" .tar.gz)"
-          (cd "$package" && sha256sum --check SHA256SUMS)
-          INSTALL_TEST_BINARY="$package/bin/heraclitus-server" python3 packaging/test_install.py
-          "$package/bin/heraclitus-qualifier" crash-loop \
-            --server-binary "$package/bin/heraclitus-server" \
-            --root "$RUNNER_TEMP/rc-crash-run" \
-            --cycles 40 --concurrency 8 --durability always --seed 428931 \
-            --report "$RUNNER_TEMP/rc-evidence/crash-report.json"
-          jq -e '.status == "passed" and .cycles_completed == 40 and
-            .total_acknowledged > 0 and .total_missing_after_restart == 0 and
-            all(.cycles[]; .restart_ok and .integrity_ok and
-              .verification_scope == "full" and .verified_acknowledgements == .acknowledged)' \
-            "$RUNNER_TEMP/rc-evidence/crash-report.json"
-
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/recebido"
+          mkdir -p "$RUNNER_TEMP/dist"
+          find "$RUNNER_TEMP/recebido" -type f -exec mv -n -t "$RUNNER_TEMP/dist" {} +
+          cp packaging/instalar.sh windows/instalar.ps1 "$RUNNER_TEMP/dist/"
+          cd "$RUNNER_TEMP/dist"
+          rm -f SHA256SUMS
+          for f in *.sha256; do sha256sum --check "$f"; done
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+          ls -l
       - name: Sigstore build provenance for exact release subjects
         id: attest
         uses: actions/attest@59d89421af93a897026c735860bf21b6eb4f7b26 # v4.1.0
         with:
-          subject-path: |
-            ${{ steps.payload.outputs.archive }}
-            ${{ steps.payload.outputs.archive }}.sha256
-            ${{ steps.payload.outputs.dist }}/sbom/bom.cdx.json
-            ${{ runner.temp }}/rc-evidence/crash-report.json
-            ${{ runner.temp }}/native-packages/*.deb
-            ${{ runner.temp }}/native-packages/*.rpm
-            ${{ runner.temp }}/native-packages/SHA256SUMS
-
-      - name: Preserve attestation bundle with release payload
+          subject-path: ${{ runner.temp }}/dist/*
+      - name: Keep the attestation bundle with the release
         shell: bash
         env:
           BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
-          ARCHIVE: ${{ steps.payload.outputs.archive }}
-        run: |
-          cp "$BUNDLE_PATH" "$ARCHIVE.sigstore.json"
-          cp "$BUNDLE_PATH" "$RUNNER_TEMP/native-packages/linux-packages.sigstore.json"
-
-      - name: Upload immutable workflow artifact
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        run: cp "$BUNDLE_PATH" "$RUNNER_TEMP/dist/heraclitus.sigstore.json"
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: heraclitus-${{ steps.payload.outputs.version }}-linux-x86_64
+          name: release
           if-no-files-found: error
-          path: |
-            ${{ steps.payload.outputs.archive }}
-            ${{ steps.payload.outputs.archive }}.sha256
-            ${{ steps.payload.outputs.archive }}.sigstore.json
-            ${{ steps.payload.outputs.dist }}/sbom/bom.cdx.json
-            ${{ steps.payload.outputs.dist }}/build-manifest.json
-            ${{ runner.temp }}/rc-evidence/crash-report.json
-            ${{ runner.temp }}/rc-evidence/crash-report.json.sha256
-            ${{ runner.temp }}/native-packages/
-
-      - name: Preserve qualification diagnostics even on failure
-        if: failure()
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: rc-qualification-failure
-          if-no-files-found: warn
-          path: |
-            ${{ runner.temp }}/rc-evidence/
-            ${{ runner.temp }}/rc-crash-run/logs/
+          path: ${{ runner.temp }}/dist/
 
       - name: Attach assets to published GitHub release
         if: github.event_name == 'release'
@@ -214,25 +242,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-          ARCHIVE: ${{ steps.payload.outputs.archive }}
-        run: >-
-          gh release upload "$TAG"
-          "$ARCHIVE"
-          "$ARCHIVE.sha256"
-          "$ARCHIVE.sigstore.json"
-          "$RUNNER_TEMP/native-packages/"*.deb
-          "$RUNNER_TEMP/native-packages/"*.rpm
-          "$RUNNER_TEMP/native-packages/SHA256SUMS"
-          "$RUNNER_TEMP/native-packages/linux-packages.sigstore.json"
-          --repo "$GITHUB_REPOSITORY"
+        run: gh release upload "$TAG" "$RUNNER_TEMP/dist/"* --repo "$GITHUB_REPOSITORY"
 
-      - name: Publish the qualified version and native packages
+      - name: Publish the qualified version
         if: github.event_name == 'workflow_dispatch' && inputs.publish_release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.payload.outputs.version }}
-          ARCHIVE: ${{ steps.payload.outputs.archive }}
+          VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
           tag="v${VERSION#v}"
@@ -248,9 +265,5 @@ jobs:
           # GITHUB_TOKEN publication does not recursively trigger this workflow.
           gh release create "$tag" --draft --target "$GITHUB_SHA" \
             --title "HeraclitusDB $tag" --notes-file "docs/md/RELEASE_NOTES_$tag.md" \
-            "$ARCHIVE" "$ARCHIVE.sha256" "$ARCHIVE.sigstore.json" \
-            "$RUNNER_TEMP/native-packages/"*.deb "$RUNNER_TEMP/native-packages/"*.rpm \
-            "$RUNNER_TEMP/native-packages/SHA256SUMS" \
-            "$RUNNER_TEMP/native-packages/linux-packages.sigstore.json" \
-            --repo "$GITHUB_REPOSITORY"
+            "$RUNNER_TEMP/dist/"* --repo "$GITHUB_REPOSITORY"
           gh release edit "$tag" --draft=false --latest --repo "$GITHUB_REPOSITORY"

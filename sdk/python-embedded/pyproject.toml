@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "heraclitusdb-embedded"
 description = "Embedded HeraclitusDB — the full event-sourced engine in-process, no gRPC"
 requires-python = ">=3.8"
-license = { text = "BSL-1.1" }
+license = { text = "GPL-2.0-only, with the additional permission in GPL-EXCEPTION.md" }
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",

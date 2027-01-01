@@ -85,6 +85,8 @@ rest_addr = "127.0.0.1:$REST_PORT"
 grpc_addr = "127.0.0.1:$GRPC_PORT"
 fsync = { mode = "group_commit", interval_ms = 5 }
 
+modules = ["soc"]
+
 [sentinel]
 enabled = true
 mode = "observe"
@@ -188,7 +190,7 @@ echo "=== L7 — build ==="
 # Dois comandos e nao um: o `probe_grpc` vive no `heraclitus-ingestor`, e
 # `-p heraclitus-server --bin probe_grpc` falha com "no bin target named
 # probe_grpc in heraclitus-server".
-(cd "$RAIZ" && cargo build --release -p heraclitus-server --locked) || exit 1
+(cd "$RAIZ" && cargo build --release -p heraclitus-server --features full --locked) || exit 1
 (cd "$RAIZ" && cargo build --release --bin probe_grpc --locked) || exit 1
 SONDA="$RAIZ/target/release/probe_grpc"
 ok "binarios prontos"

@@ -81,11 +81,21 @@ impl AgentPlane {
         &mut self,
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<(), HeraclitusError> {
-        let truthy =
-            |v: &str| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        if let Some(v) = var("HERACLITUS_AGENT_ENABLED") {
-            self.black_box.enabled = truthy(&v);
-        }
+        let interruptor = |nome: &str, destino: &mut bool| -> Result<(), HeraclitusError> {
+            if let Some(v) = var(nome).filter(|v| !v.trim().is_empty()) {
+                *destino = heraclitus_core::config::parse_strict_bool(nome, &v)?;
+            }
+            Ok(())
+        };
+        interruptor("HERACLITUS_AGENT_ENABLED", &mut self.black_box.enabled)?;
+        interruptor(
+            "HERACLITUS_AGENT_CONSOLE_ENABLED",
+            &mut self.black_box.console.enabled,
+        )?;
+        interruptor(
+            "HERACLITUS_AGENT_CONSOLE_ALLOW_ANONYMOUS",
+            &mut self.black_box.console.allow_anonymous,
+        )?;
         if let Some(v) = var("HERACLITUS_AGENT_TENANT") {
             self.black_box.tenant_id = v;
         }
@@ -112,12 +122,14 @@ impl AgentPlane {
         if let Some(v) = var("HERACLITUS_AGENT_CONSOLE_BASIC_AUTH") {
             self.black_box.console.basic_auth = v;
         }
-        if let Some(v) = var("HERACLITUS_AGENT_OTLP_REQUIRE_AUTH") {
-            self.black_box.otlp.require_auth = truthy(&v);
-        }
-        if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_ENABLED") {
-            self.gateway.enabled = truthy(&v);
-        }
+        interruptor(
+            "HERACLITUS_AGENT_OTLP_REQUIRE_AUTH",
+            &mut self.black_box.otlp.require_auth,
+        )?;
+        interruptor(
+            "HERACLITUS_AGENT_GATEWAY_ENABLED",
+            &mut self.gateway.enabled,
+        )?;
         if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_MODE") {
             self.gateway.mode = GatewayMode::parse(&v).ok_or_else(|| {
                 HeraclitusError::Config(format!(
@@ -131,6 +143,9 @@ impl AgentPlane {
         if let Some(v) = var("HERACLITUS_AGENT_POLICY") {
             self.gateway.policy.active = v;
         }
+        if let Some(v) = var("HERACLITUS_AGENT_GATEWAY_ENVIRONMENT") {
+            self.gateway.environment = v;
+        }
         Ok(())
     }
 
@@ -140,7 +155,15 @@ impl AgentPlane {
 
     /// Os gates de §23 da 0074 e §29 da 0075, contra o perfil do host.
     pub fn validate(&self, host: &HeraclitusConfig) -> Result<(), HeraclitusError> {
-        let tls = host.tls_cert_path.is_some() && host.tls_key_path.is_some();
+        // Auditoria 2027-01-01 #5: `tls_cert_path`/`tls_key_path` do host
+        // terminam TLS no gRPC do Core — os listeners do plano de agentes
+        // (Consola, OTLP/HTTP, proxy MCP) sao HTTP claro (axum::serve sem
+        // TLS). Passar esse `tls` aos gates fazia producao aceitar HTTP
+        // claro fora de loopback porque "ha TLS" noutra superficie. Ate
+        // existir terminacao TLS nestes listeners (ou declaracao de reverse
+        // proxy), o valor honesto e `false`: em producao, fora de loopback
+        // e recusado.
+        let tls = false;
 
         // AUTH TRUTH: cada superfície conta apenas a credencial que ela
         // realmente consome. `rest_basic_auth` nunca protege a Console/OTLP.
@@ -225,6 +248,10 @@ impl EvidenceLog for EngineEvidenceStore {
 
     fn prove(&self, lsn: Lsn) -> Result<ProofAvailability, HeraclitusError> {
         self.direct.prove(lsn)
+    }
+
+    fn prove_many(&self, lsns: &[Lsn]) -> Result<Vec<ProofAvailability>, HeraclitusError> {
+        self.direct.prove_many(lsns)
     }
 }
 
@@ -335,7 +362,7 @@ upstream_url = "http://mcp:9000"
     fn enforce_recusa_core_grpc_anonimo_mesmo_em_loopback() {
         let host = HeraclitusConfig {
             rest_basic_auth: Some("admin:0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -354,7 +381,7 @@ upstream_url = "http://mcp:9000"
     fn enforce_recusa_core_rest_anonimo_mesmo_em_loopback() {
         let host = HeraclitusConfig {
             auth_token: Some("0123456789abcdef0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -374,7 +401,7 @@ upstream_url = "http://mcp:9000"
         let host = HeraclitusConfig {
             auth_token: Some("0123456789abcdef0123456789abcdef".into()),
             rest_basic_auth: Some("admin:0123456789abcdef".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
@@ -390,7 +417,7 @@ upstream_url = "http://mcp:9000"
 
     #[test]
     fn shadow_preserva_perfil_dev_loopback_sem_auth() {
-        let host = HeraclitusConfig::default();
+        let host = crate::modulos::configuracao_com_tudo();
         let plane = AgentPlane {
             gateway: AgentGatewayConfig {
                 enabled: true,
@@ -407,16 +434,17 @@ upstream_url = "http://mcp:9000"
     fn producao_sem_tls_recusa_bind_publico() {
         let mut host = HeraclitusConfig {
             production_mode: true,
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         host.tls_cert_path = None;
-        let plane = AgentPlane {
+        let mut plane = AgentPlane {
             black_box: AgentBlackBoxConfig {
                 enabled: true,
                 ..Default::default()
             },
             gateway: AgentGatewayConfig::default(),
         };
+        plane.black_box.otlp.http_addr = "0.0.0.0:4318".into();
         assert!(plane.validate(&host).is_err());
     }
 
@@ -431,15 +459,19 @@ upstream_url = "http://mcp:9000"
             production_mode: true,
             tls_cert_path: Some("cert.pem".into()),
             tls_key_path: Some("key.pem".into()),
-            ..Default::default()
+            ..crate::modulos::configuracao_com_tudo()
         };
         let mut plane = AgentPlane::default();
         assert!(!plane.enabled(), "pressuposto: módulo desligado");
+        plane.black_box.console.addr = "0.0.0.0:8080".into();
         let err = plane.validate(&host).unwrap_err().to_string();
         assert!(err.contains("console.addr"), "{err}");
 
         plane.black_box.console.basic_auth = "admin:a-strong-local-password".into();
-        assert!(plane.validate(&host).is_ok(), "TLS + credencial é aceite");
+        assert!(
+            plane.validate(&host).is_err(),
+            "TLS do gRPC nao cobre a Consola HTTP clara: producao fora de loopback recusa (#5)"
+        );
 
         plane.black_box.console.basic_auth.clear();
         plane.black_box.console.addr = "127.0.0.1:8080".into();
@@ -447,7 +479,7 @@ upstream_url = "http://mcp:9000"
 
         assert!(
             AgentPlane::default()
-                .validate(&HeraclitusConfig::default())
+                .validate(&crate::modulos::configuracao_com_tudo())
                 .is_ok(),
             "o perfil de dev não muda"
         );

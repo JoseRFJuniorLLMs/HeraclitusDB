@@ -1570,40 +1570,22 @@ Não esconder escolha automática.
 
 ---
 
-# 55. Windows
+# 55. Plataforma suportada
 
-`heraclitus-service` passa a:
+HeraclitusDB v4 é Linux-only.
 
-```text
-Tier 3
-legacy operational convenience
-```
-
-Não receberá trabalho específico de performance.
-
-Mudanças de formato e correctness ainda devem permanecer compatíveis enquanto Windows for suportado.
-
----
-
-# 56. Não remover Windows imediatamente
-
-Nesta SPEC:
+Plataformas oficiais:
 
 ```text
-Windows support SHALL NOT be deleted.
+Linux x86_64 — Tier 1
+Linux aarch64 — Tier 1
 ```
 
-A prioridade apenas muda.
+Windows não é plataforma suportada, não possui instalador, serviço, CI nem compromisso de compatibilidade. Não adicionar código, dependências ou documentação específicos de Windows ao produto.
 
-Isso permite:
+# 56. Política de plataforma
 
-* desenvolvimento local;
-* troubleshooting;
-* clientes;
-* testes de portabilidade;
-* redução de risco durante migração.
-
----
+O runtime oficial é `heraclitus-server` sob Linux, com systemd. A semântica do log e os formatos persistidos continuam independentes de arquitetura; essa portabilidade não implica suporte operacional a outros sistemas operacionais.
 
 # 57. CI Linux
 

@@ -47,7 +47,8 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
     assert!(clear.embedding.is_some());
 
     for entry in std::fs::read_dir(&log_dir).unwrap().flatten() {
-        if !entry.path().is_file() {
+        // Em Windows a trava não se lê enquanto a base está aberta.
+        if !entry.path().is_file() || entry.file_name() == ".heraclitus.lock" {
             continue;
         }
         let raw = std::fs::read(entry.path()).unwrap();
@@ -72,7 +73,9 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
     assert!(!shredded.attrs.contains_key("actor_name"));
     assert!(!shredded.attrs.contains_key("source_ip"));
     assert!(shredded.embedding.is_none());
-    assert!(shredded.attrs.contains_key("__heraclitus_idempotency_key"));
+    // A chave de idempotência é escolhida pelo cliente e costuma levar dados
+    // dele (um CPF, um número de processo): vai com o resto.
+    assert!(!shredded.attrs.contains_key("__heraclitus_idempotency_key"));
 
     drop(log);
     let reopened = Log::open_with_keystore(
@@ -98,7 +101,8 @@ fn encryption_covers_content_attrs_embedding_and_shred_keeps_replay_alive() {
 /// extraído para poder ser aplicado também DEPOIS do crypto-shred.
 fn varrer_log_dir_sem_pii(log_dir: &std::path::Path) {
     for entry in std::fs::read_dir(log_dir).unwrap().flatten() {
-        if !entry.path().is_file() {
+        // Em Windows a trava não se lê enquanto a base está aberta.
+        if !entry.path().is_file() || entry.file_name() == ".heraclitus.lock" {
             continue;
         }
         let raw = std::fs::read(entry.path()).unwrap();
@@ -381,7 +385,7 @@ macro_rules! shred_seguido_de_append_do_mesmo_agente {
         for &lsn in &antigos {
             let (_, ep) = log
                 .read(lsn)
-                .expect("registo selado com a chave destruída não é adulteração")
+                .expect("registro selado com a chave destruída não é adulteração")
                 .unwrap();
             assert_eq!(ep.content, SHREDDED);
             assert_eq!(
@@ -398,7 +402,7 @@ macro_rules! shred_seguido_de_append_do_mesmo_agente {
         // de outros titulares — tem de atravessar os registos antigos.
         let todos = log
             .scan(0, u64::MAX)
-            .expect("o scan do log inteiro não pode abortar nos registos shredded");
+            .expect("o scan do log inteiro não pode abortar nos registros shredded");
         assert_eq!(todos.len(), 5);
         let conteudo = |lsn| {
             todos
@@ -483,7 +487,7 @@ macro_rules! chave_ilegivel_nao_e_shred {
                 "chave ilegível devolvida como Ok (content={:?}): erro de I/O                  confundido com crypto-shredding",
                 String::from_utf8_lossy(&ep.content)
             ),
-            Ok(None) => panic!("o registo desapareceu"),
+            Ok(None) => panic!("o registro desapareceu"),
         }
         assert!(
             log.scan(0, u64::MAX).is_err(),

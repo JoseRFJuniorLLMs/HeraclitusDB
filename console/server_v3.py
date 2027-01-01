@@ -1,6 +1,5 @@
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
-# joseribamar.junior@inss.gov.br
 
 """Heraclitus Console V3 — ANÁLISE de fraude por CRUZAMENTO, on-demand.
 

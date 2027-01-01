@@ -40,6 +40,20 @@ pub trait TsaClient {
     /// Stamp `imprint`, returning DER token bytes to persist verbatim.
     fn stamp(&self, imprint: &[u8; 32]) -> Result<Vec<u8>, CompError>;
 
+    /// O endpoint de rede REAL deste cliente, se ele faz egress.
+    ///
+    /// Auditoria 2027-01-01: a guarda de soberania autorizava o endpoint
+    /// que o chamador DECLARAVA, sem o confrontar com o destino que o
+    /// cliente interno ia mesmo usar — a decisão Allow e a ligação podiam
+    /// ser para hosts diferentes. Quem faz egress declara aqui o destino
+    /// (derivado da mesma configuração que o `stamp` usa); `None` é só
+    /// para clientes sem rede (dev/local) ou que não sabem declarar, e a
+    /// guarda trata os dois casos de forma diferente ver
+    /// `GuardedTsaClient::new`.
+    fn egress_endpoint(&self) -> Option<crate::sovereignty::EgressEndpoint> {
+        None
+    }
+
     /// `genTime` da autoridade para um token que este cliente acabou de
     /// produzir — e **apenas** quando o próprio cliente o verificou contra um
     /// trust store.
@@ -167,6 +181,21 @@ impl HttpTsa {
 impl TsaClient for HttpTsa {
     fn policy_name(&self) -> &str {
         &self.policy
+    }
+
+    fn egress_endpoint(&self) -> Option<crate::sovereignty::EgressEndpoint> {
+        let resto = self.url.strip_prefix("http://")?;
+        let autoridade = resto.split('/').next().unwrap_or(resto);
+        let (host, port) = match autoridade.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().ok()?),
+            None => (autoridade.to_string(), 80),
+        };
+        Some(crate::sovereignty::EgressEndpoint {
+            scheme: "http".into(),
+            host,
+            port,
+            purpose: crate::sovereignty::EgressPurpose::TimestampAuthority,
+        })
     }
 
     fn validation_state(&self) -> TimestampValidationState {

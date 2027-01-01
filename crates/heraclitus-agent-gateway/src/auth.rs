@@ -38,7 +38,11 @@
 //! conveniente.
 
 use crate::runtime::AgentRuntime;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::Router;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -355,6 +359,26 @@ pub fn principal_from(
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
 
+    // Fail closed (auditoria 2027-01-01 #9): `identity.mode = "oidc"` sem
+    // validador carregado (jwks vazio/nao lido) ou um modo desconhecido
+    // degradava para basic/dev_local com TODOS os papeis. Configurado
+    // forte e a funcionar fraco e pior do que recusar.
+    match runtime.gateway.identity.mode.as_str() {
+        "dev_local" => {}
+        "oidc" if runtime.validator().is_some() => {}
+        "oidc" => {
+            return Err(AuthRejection::unauthorized(
+                "identity.mode=oidc mas nenhum validador JWKS esta carregado",
+                false,
+            ));
+        }
+        outro => {
+            return Err(AuthRejection::unauthorized(
+                format!("identity.mode `{outro}` nao existe (dev_local|oidc)"),
+                false,
+            ));
+        }
+    }
     let Some(validator) = runtime.validator() else {
         // ── 2. credencial partilhada ────────────────────────────────────────
         if let Some(credencial) = runtime.console_credential() {
@@ -414,6 +438,103 @@ pub fn principal_from(
         dev_local: false,
         mode: AuthMode::Oidc,
     })
+}
+
+/// `host[:porta]` de um endereco de bind ou header, sem porta nem colchetes.
+pub(crate) fn host_sem_porta(addr: &str) -> &str {
+    let addr = addr.trim();
+    if let Some(resto) = addr.strip_prefix('[') {
+        return resto.split(']').next().unwrap_or(resto);
+    }
+    match addr.rsplit_once(':') {
+        Some((h, porta)) if porta.bytes().all(|b| b.is_ascii_digit()) && !porta.is_empty() => h,
+        _ => addr,
+    }
+}
+
+pub(crate) fn host_e_loopback(host: &str) -> bool {
+    let h = host_sem_porta(host).to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.")
+}
+
+pub(crate) fn addr_e_loopback(addr: &str) -> bool {
+    addr.is_empty() || host_e_loopback(addr)
+}
+
+/// Auditoria 2027-01-01 #4 — CSRF/DNS-rebinding nas superficies HTTP.
+///
+/// Sem credenciais, dev_local da todos os papeis a quem chegar ao socket;
+/// o que separa o operador de uma pagina maliciosa no browser dele e o
+/// `Host`/`Origin`, nao a rede. Regras:
+///
+/// - bind loopback (`host_local`): `Host` tem de ser loopback. Um dominio
+///   com DNS rebinding para 127.0.0.1 chega com o Host do atacante e e
+///   recusado, mesmo em GET (leitura).
+/// - mutacao com `Origin`: a origem tem de ser a propria (host do Origin ==
+///   Host). `Origin: null` e cross-site recusam. Clientes nao-browser
+///   (curl, exporters, agentes MCP) nao mandam Origin e nao sao afectados.
+/// - `Sec-Fetch-Site: cross-site` em mutacao recusa mesmo sem Origin.
+pub(crate) fn camada_host_origin(routes: Router, host_local: bool) -> Router {
+    routes.layer(middleware::from_fn(
+        move |req: Request, next: Next| async move {
+            let host = req
+                .headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            if host_local {
+                match &host {
+                    Some(h) if host_e_loopback(h) => {}
+                    _ => {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "Host nao-loopback recusado numa superficie loopback",
+                        )
+                            .into_response()
+                    }
+                }
+            }
+            let mutacao = matches!(
+                *req.method(),
+                Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+            );
+            if mutacao {
+                if let Some(origin) = req
+                    .headers()
+                    .get(header::ORIGIN)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let origem_host = origin
+                        .split_once("://")
+                        .map(|(_, resto)| resto.split('/').next().unwrap_or(resto));
+                    let mesma = match (origem_host, &host) {
+                        (Some(o), Some(h)) => o.eq_ignore_ascii_case(h),
+                        _ => false,
+                    };
+                    if !mesma {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            "Origin cross-site recusada em mutacao (CSRF)",
+                        )
+                            .into_response();
+                    }
+                }
+                if req
+                    .headers()
+                    .get("sec-fetch-site")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("cross-site")
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Sec-Fetch-Site cross-site recusado em mutacao (CSRF)",
+                    )
+                        .into_response();
+                }
+            }
+            next.run(req).await
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -494,6 +615,37 @@ mod tests {
         );
         assert!(e.detail.contains("approver"), "{}", e.detail);
         assert!(e.detail.contains("viewer"), "{}", e.detail);
+    }
+
+    /// #9: oidc configurado sem validador nao degrada para dev_local.
+    #[test]
+    fn oidc_sem_validador_nao_degrada_para_todos_os_papeis() {
+        use heraclitus_agent::config::{AgentBlackBoxConfig, AgentGatewayConfig};
+        use heraclitus_agent::store::AnyLogEvidenceStore;
+        use heraclitus_core::{FsyncPolicy, StorageFormat};
+        use heraclitus_log::AnyLog;
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(
+            AnyLog::open(
+                StorageFormat::V6,
+                dir.path().join("log"),
+                64 * 1024,
+                FsyncPolicy::Always,
+            )
+            .unwrap(),
+        );
+        let mut gw = AgentGatewayConfig::default();
+        gw.identity.mode = "oidc".into();
+        let runtime = Arc::new(AgentRuntime::new(
+            AgentBlackBoxConfig::default(),
+            gw,
+            Arc::new(AnyLogEvidenceStore::new(log)),
+        ));
+        let r = principal_from(&runtime, &HeaderMap::new(), 0);
+        assert!(
+            r.is_err(),
+            "oidc sem JWKS tem de recusar, nao dar todos os papeis"
+        );
     }
 
     #[test]

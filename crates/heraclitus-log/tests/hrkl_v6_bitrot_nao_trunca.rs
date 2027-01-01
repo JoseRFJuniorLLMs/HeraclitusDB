@@ -103,14 +103,14 @@ fn bitrot_em_raw_selado_falha_alto_no_scan_e_no_read() {
             Err(e) => panic!("read({lsn}): esperava Corruption, veio {e}"),
         }
     }
-    assert!(corrompidos > 0, "nenhum read acusou o registo corrompido");
+    assert!(corrompidos > 0, "nenhum read acusou o registro corrompido");
 
     // O diário administrativo recupera-se por `scan_builtin_eq_capped`, cujo
     // ramo RAW também parava no rasgo e ignorava o `torn_at`.
     assert!(
         log.scan_builtin_eq_capped("agent_id", "a", 0, head, usize::MAX)
             .is_err(),
-        "varredura podada devolveu Ok sem os registos depois do corrompido"
+        "varredura podada devolveu Ok sem os registros depois do corrompido"
     );
 
     // Uma janela que não toca no segmento estragado continua a responder.
@@ -239,7 +239,7 @@ fn cauda_rasgada_com_imagem_de_footer_no_payload_recupera() {
     let (dir, _) = cortar_depois_de_imagem_de_footer(0);
     let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always)
         .expect("a cauda rasgada tem de ser recuperada, não recusada para sempre");
-    assert_eq!(log.head(), 1, "só o registo completo sobrevive ao corte");
+    assert_eq!(log.head(), 1, "só o registro completo sobrevive ao corte");
     let linhas = log.scan(0, 1).unwrap();
     assert_eq!(linhas[0].1.content, b"primeiro");
     let novo = log
@@ -249,7 +249,7 @@ fn cauda_rasgada_com_imagem_de_footer_no_payload_recupera() {
             b"depois".to_vec(),
         ))
         .unwrap();
-    assert_eq!(novo, 1, "o LSN do registo cortado é o próximo a atribuir");
+    assert_eq!(novo, 1, "o LSN do registro cortado é o próximo a atribuir");
     drop(log);
     let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
     assert_eq!(log.head(), 2);
@@ -329,6 +329,9 @@ fn cortar_depois_de_imagem_de_footer(record_count: u64) -> (tempfile::TempDir, P
     let f = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
     f.set_len((pos + imagem.len()) as u64).unwrap();
     drop(f);
+    // O 2.º `fsync` nunca voltou: a escrita foi cortada antes dele. Sem o limite
+    // confirmado decide só o conteúdo, que é o que estes testes cobrem.
+    std::fs::remove_file(dir.path().join(heraclitus_log::v6::duravel::FICHEIRO)).unwrap();
     (dir, a)
 }
 

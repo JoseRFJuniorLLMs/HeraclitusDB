@@ -22,11 +22,12 @@ use heraclitus_agent::bundle::{self, BundleSelectionV1, ExportOptions};
 use heraclitus_agent::config::{AgentBlackBoxConfig, AgentGatewayConfig};
 use heraclitus_agent::policy::DeterministicAgentPolicyEngine;
 use heraclitus_agent::store::{AnyLogEvidenceStore, EvidenceLog};
-use heraclitus_agent::verifier::verify_bundle;
 #[cfg(test)]
 use heraclitus_agent::verifier::VerifyExit;
+use heraclitus_agent::verifier::{verify_bundle_with, VerifyOptions};
 use heraclitus_agent::{demo, projection, zip};
 use heraclitus_core::{FsyncPolicy, HeraclitusError, StorageFormat};
+use heraclitus_crypto::KeyStore;
 use heraclitus_log::AnyLog;
 use std::path::Path;
 use std::sync::Arc;
@@ -65,18 +66,23 @@ fn log_dir_for(data_dir: &Path) -> std::path::PathBuf {
 /// log (`.../data/log`): quem corre um comando forense às três da manhã não
 /// devia ter de adivinhar qual dos dois a ferramenta espera.
 ///
-/// # Um escritor de cada vez
-///
-/// O HRKL não tem trinco entre processos — o resto desta CLI (`gc`,
-/// `rebuild-index`, `export`) assume a mesma convenção: o servidor está parado,
-/// ou usa-se a API dele. Abrir o directório de um servidor a correr é o mesmo
-/// que abrir o mesmo ficheiro com dois editores.
+/// Com o servidor de pé a abertura é recusada pela trava do log: nesse caso
+/// usa-se a API dele.
 fn open_log(data_dir: &Path) -> Result<Arc<AnyLog>, HeraclitusError> {
-    Ok(Arc::new(AnyLog::open(
+    let log_dir = log_dir_for(data_dir);
+    // Sem a keystore, uma base cifrada abria e não mostrava evidência nenhuma:
+    // "selecção vazia", sem dizer porquê.
+    let chaves = log_dir
+        .parent()
+        .map(|p| p.join("keys"))
+        .filter(|p| p.is_dir());
+    let keystore = chaves.map(KeyStore::open).transpose()?;
+    Ok(Arc::new(AnyLog::open_with_keystore(
         StorageFormat::V6,
-        log_dir_for(data_dir),
+        log_dir,
         8 * 1024 * 1024,
         FsyncPolicy::Always,
+        keystore,
     )?))
 }
 
@@ -84,8 +90,11 @@ fn open_log(data_dir: &Path) -> Result<Arc<AnyLog>, HeraclitusError> {
 ///
 /// Devolve `(saída, código)`. O `main` propaga o código: é a única função desta
 /// CLI que precisa de mais do que 0/1.
-pub fn verify(path: &Path, json: bool) -> (String, i32) {
-    let report = verify_bundle(path);
+///
+/// `expected_roots` são raízes lógicas obtidas fora do pacote: sem elas, um
+/// pacote fabricado de raiz não se distingue de um verdadeiro.
+pub fn verify(path: &Path, json: bool, expected_roots: Vec<String>) -> (String, i32) {
+    let report = verify_bundle_with(path, &VerifyOptions { expected_roots });
     let saida = if json {
         serde_json::to_string_pretty(&report).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
     } else {
@@ -160,16 +169,29 @@ pub fn export(
     ate: Option<u64>,
     tenant: &str,
 ) -> Result<String, String> {
-    let log = open_log(data_dir).map_err(|e| e.to_string())?;
-    let store = AnyLogEvidenceStore::new(log);
+    // Uma selecção parcial nunca cai para "tudo" em silêncio: quem pede
+    // --from sem --until (ou --run com janela) levava a base inteira.
     let selection = match (run_id, from, ate) {
-        (Some(run_id), _, _) => BundleSelectionV1::Run { run_id },
+        (Some(run_id), None, None) => BundleSelectionV1::Run { run_id },
+        (Some(_), _, _) => {
+            return Err(
+                "--run não se combina com --from/--until: escolha um run ou uma janela".into(),
+            )
+        }
         (None, Some(f), Some(t)) => BundleSelectionV1::TimeWindow {
             from_unix_nanos: f,
             to_unix_nanos: t,
         },
-        _ => BundleSelectionV1::Everything,
+        (None, Some(_), None) => {
+            return Err("--from sem --until: indique os dois limites da janela".into())
+        }
+        (None, None, Some(_)) => {
+            return Err("--until sem --from: indique os dois limites da janela".into())
+        }
+        (None, None, None) => BundleSelectionV1::Everything,
     };
+    let log = open_log(data_dir).map_err(|e| e.to_string())?;
+    let store = AnyLogEvidenceStore::new(log);
     let outcome = bundle::build_bundle(
         &store,
         to,
@@ -181,12 +203,13 @@ pub fn export(
     )
     .map_err(|e| e.to_string())?;
     Ok(format!(
-        "Bundle:         {}\nFicheiro:       {}\nRegistos:       {}\nProvas:         {}\nPor selar:      {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
+        "Bundle:         {}\nFicheiro:       {}\nRegistros:      {}\nProvas:         {}\nPor selar:      {}\nFora do tecto:  {}\nBytes:          {}\n\nVerificar:\n  heraclitus agent verify {}\n",
         outcome.bundle_id,
         outcome.path.display(),
         outcome.record_count,
         outcome.proofs_present,
         outcome.pending_seal,
+        outcome.omitted_by_limit,
         outcome.bytes,
         outcome.path.display()
     ))
@@ -469,7 +492,7 @@ mod tests {
         .unwrap();
         assert!(out.contains("Bundle:"), "{out}");
 
-        let (texto, codigo) = verify(&zip_path, false);
+        let (texto, codigo) = verify(&zip_path, false, vec![]);
         assert_eq!(codigo, VerifyExit::Verified.code(), "{texto}");
         assert!(texto.contains("VERDICT: VERIFIED"), "{texto}");
 
@@ -479,19 +502,61 @@ mod tests {
     }
 
     #[test]
+    fn janela_parcial_nao_exporta_tudo_em_silencio() {
+        // Auditoria 2027-01-01: `--from` sem `--until` (ou o contrário)
+        // caía para BundleSelectionV1::Everything sem aviso — quem pedia
+        // uma janela levava a base inteira.
+        let dir = tempfile::tempdir().unwrap();
+        run_demo(dir.path(), "http://localhost:8080").unwrap();
+        let zip_path = dir.path().join("evidence.zip");
+        let e = export(
+            dir.path(),
+            &zip_path,
+            None,
+            Some(1),
+            None,
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--until"), "{e}");
+        assert!(!zip_path.exists(), "exportou na mesma");
+        let e = export(
+            dir.path(),
+            &zip_path,
+            None,
+            None,
+            Some(1),
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--from"), "{e}");
+        // --run com janela também era ignorado em silêncio.
+        let e = export(
+            dir.path(),
+            &zip_path,
+            Some("run-x".into()),
+            Some(1),
+            Some(2),
+            demo::DEMO_TENANT,
+        )
+        .unwrap_err();
+        assert!(e.contains("--run"), "{e}");
+    }
+
+    #[test]
     fn um_byte_alterado_da_codigo_de_saida_nao_zero() {
         let dir = tempfile::tempdir().unwrap();
         run_demo(dir.path(), "http://localhost:8080").unwrap();
         let zip_path = dir.path().join("evidence.zip");
         export(dir.path(), &zip_path, None, None, None, demo::DEMO_TENANT).unwrap();
-        assert_eq!(verify(&zip_path, false).1, 0);
+        assert_eq!(verify(&zip_path, false, vec![]).1, 0);
 
         let mut bytes = std::fs::read(&zip_path).unwrap();
         let alvo = demo::DEMO_APPROVER.as_bytes();
         let pos = bytes.windows(alvo.len()).position(|w| w == alvo).unwrap();
         bytes[pos] = b'X';
         std::fs::write(&zip_path, &bytes).unwrap();
-        let (texto, codigo) = verify(&zip_path, false);
+        let (texto, codigo) = verify(&zip_path, false, vec![]);
         assert_ne!(codigo, 0, "{texto}");
     }
 
@@ -501,7 +566,7 @@ mod tests {
         run_demo(dir.path(), "http://localhost:8080").unwrap();
         let zip_path = dir.path().join("evidence.zip");
         export(dir.path(), &zip_path, None, None, None, demo::DEMO_TENANT).unwrap();
-        let (texto, _) = verify(&zip_path, true);
+        let (texto, _) = verify(&zip_path, true, vec![]);
         let v: serde_json::Value = serde_json::from_str(&texto).unwrap();
         assert_eq!(v["verdict"], "VERIFIED");
         assert!(v["records"].as_u64().unwrap() > 0);
@@ -509,7 +574,7 @@ mod tests {
 
     #[test]
     fn verificar_um_ficheiro_que_nao_existe_nao_entra_em_panico() {
-        let (texto, codigo) = verify(Path::new("nao-existe-de-certeza.zip"), false);
+        let (texto, codigo) = verify(Path::new("nao-existe-de-certeza.zip"), false, vec![]);
         assert_eq!(codigo, VerifyExit::InvalidBundle.code());
         assert!(texto.contains("INVALID_BUNDLE"), "{texto}");
     }
@@ -563,8 +628,8 @@ mod tests {
             demo::DEMO_TENANT,
         )
         .unwrap();
-        assert!(out.contains("Registos:"), "{out}");
-        assert_eq!(verify(&zip, false).1, 0);
+        assert!(out.contains("Registros:"), "{out}");
+        assert_eq!(verify(&zip, false, vec![]).1, 0);
     }
 
     #[test]

@@ -11,6 +11,12 @@ service Heraclitus {
   // idempotency_key to make a retry of the whole batch safe.
   rpc AppendBatch (AppendBatchRequest) returns (AppendBatchResponse);
   rpc Query (QueryRequest) returns (QueryResponse);
+  // Signed evidence for records already in the log, as the JSON package that the
+  // standalone `heraclitus-verify` reads.
+  rpc Prove (ProveRequest) returns (ProveResponse);
+  // The signed state of the log now, with the proof that it continues the state
+  // the caller already holds.
+  rpc SignedState (SignedStateRequest) returns (SignedStateResponse);
   rpc Recall (RecallRequest) returns (QueryResponse);
   rpc Subscribe (SubscribeRequest) returns (stream EventMessage);
   rpc Snapshot (SnapshotRequest) returns (SnapshotResponse);
@@ -31,14 +37,47 @@ message AppendRequest {
   // the original LSN for an identical retry and rejects reuse with a different
   // payload. Maximum 80 ASCII characters.
   string idempotency_key = 10;
+  // Return a signed receipt with the response. The record is on disk by then,
+  // whatever the fsync policy.
+  bool receipt = 11;
+  // Append only if this still holds when the record is written.
+  Expect expect = 12;
+  // When the fact is true in the world: [valid_from, valid_to). ISO 8601
+  // ("2026-03-10", "2026-03-10T14:30:00-03:00") or milliseconds since 1970.
+  // Empty = open on that side.
+  string valid_from = 13;
+  string valid_to = 14;
+}
+// "The latest record whose attribute `attr` is `value` is still `last_lsn`."
+message Expect {
+  string attr = 1; // empty = "doc_id"
+  string value = 2;
+  optional uint64 last_lsn = 3; // absent = there must be no such record yet
 }
 message AppendResponse {
   uint64 lsn = 1;
   bool deduplicated = 2;
   string event_id = 3; // ULID of the original or newly appended episode
+  string receipt = 4;  // evidence package, when asked for
 }
-message AppendBatchRequest { repeated AppendRequest items = 1; }
-message AppendBatchResponse { repeated AppendResponse results = 1; }
+message AppendBatchRequest {
+  repeated AppendRequest items = 1;
+  // All the items, one after the other, or none. Conditions (`expect`) are only
+  // accepted in an atomic batch and are all checked before the first item.
+  bool atomic = 2;
+  // One signed receipt for the whole batch.
+  bool receipt = 3;
+}
+message AppendBatchResponse {
+  repeated AppendResponse results = 1;
+  string receipt = 2;
+}
+
+message ProveRequest { repeated uint64 lsns = 1; }
+message ProveResponse { string json = 1; }
+
+message SignedStateRequest { uint64 known_size = 1; } // 0 = none yet
+message SignedStateResponse { string json = 1; }
 
 message QueryRequest { string gql = 1; }    // GQL subset incl. EXPLAIN/AS OF
 message QueryResponse { string json = 1; }  // rows (or plan text) as JSON

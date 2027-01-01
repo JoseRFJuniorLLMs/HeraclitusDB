@@ -1,6 +1,5 @@
-# ESTADO: chart escrito a 2026-09-02 e NUNCA INSTALADO nem passado por
-# `helm lint` — a máquina onde nasceu não tinha helm nem kubectl. A primeira
-# instalação faz parte da revisão.
+# ESTADO: passa em `helm lint` e `helm template` na CI; nunca foi instalado num
+# cluster por este projeto. A primeira instalação faz parte da revisão.
 
 image:
   repository: heraclitus
@@ -16,7 +15,19 @@ replicas: 1
 service:
   type: ClusterIP
   grpcPort: 7474
-  restPort: 7475
+
+# TLS e credenciais. Vazio ⇒ criam-se na primeira subida e ficam no volume do
+# pod (ver docker/entrypoint.sh). Em produção traga os seus:
+#   tls: um Secret do tipo kubernetes.io/tls (tls.crt, tls.key)
+#   credentials: um Secret com a chave credentials.json
+#     (`heraclitus init-credentials` gera-o; mudar o Secret troca as credenciais
+#     sem reiniciar)
+tls:
+  existingSecret: ""
+  # Nomes e IPs a pôr no certificado autoassinado, além dos do Service.
+  extraNames: []
+credentials:
+  existingSecret: ""
 
 persistence:
   enabled: true
@@ -28,11 +39,10 @@ persistence:
   accessMode: ReadWriteOnce
 
 config:
-  # fsync: "always" | "group_commit:<ms>".
-  # Medido a 2026-09-01 sobre 8,6 M eventos reais: `always` deu 491 ev/s onde a
-  # escrita agrupada dá ~1760 ev/s no mesmo caminho. `always` é a escolha certa
-  # quando não se pode perder a janela num corte de energia; é 3,5x mais lento.
-  fsync: "group_commit:50"
+  # fsync: "shared" | "always" | "group_commit:<ms>". Com `shared` cada gravação
+  # só é confirmada depois de estar no disco, e as que chegam ao mesmo tempo
+  # partilham o fsync. `group_commit` perde até <ms> num corte de energia.
+  fsync: "shared"
   encryptionAtRest: false
   auditQueries: false
   # Origens que podem falar com a API a partir de um browser. Vazio ⇒ CORS

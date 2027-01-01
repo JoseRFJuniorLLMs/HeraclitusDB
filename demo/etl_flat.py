@@ -1,6 +1,5 @@
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
-# joseribamar.junior@inss.gov.br
 
 r"""ETL plano (tabela de 1 ficheiro) -> HeraclitusDB, resiliente e retomável.
 

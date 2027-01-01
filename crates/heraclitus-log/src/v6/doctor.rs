@@ -5,6 +5,7 @@
 //! alterasse justamente o estado que pretende diagnosticar produziria prova
 //! inválida.
 
+use heraclitus_core::mundo::fs::Caminho as _;
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -104,14 +105,17 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             format!("storage root does not exist: {}", root.display()),
         ));
     }
-    let root = std::fs::canonicalize(root)?;
+    let root = heraclitus_core::mundo::fs::canonicalize(root)?;
     let store = ManifestStore::open_read_only(root.join("manifests"))?;
-    let loaded = store.load()?.ok_or_else(|| {
-        corrupt(
+    let Some(loaded) = store.load()? else {
+        if super::auditoria::sem_segmentos_selados(&root)? {
+            return Ok(StorageDoctorReport::default());
+        }
+        return Err(corrupt(
             "hrkl v6 storage doctor",
             "no valid HRKM generation could be loaded",
-        )
-    })?;
+        ));
+    };
     let manifest = &loaded.manifest;
     let mut report = StorageDoctorReport {
         manifest_generation: loaded.generation,
@@ -189,7 +193,7 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             } else {
                 DoctorSeverity::Critical
             };
-            let Ok(metadata) = std::fs::metadata(&path) else {
+            let Ok(metadata) = heraclitus_core::mundo::fs::metadata(&path) else {
                 finding(
                     &mut report,
                     severity,
@@ -271,7 +275,7 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
             };
             referenced_sidecars.insert(path.clone());
             let packed_path = resolve_declared(&root, &active.location)?;
-            let valid = std::fs::metadata(&path)
+            let valid = heraclitus_core::mundo::fs::metadata(&path)
                 .ok()
                 .filter(|metadata| metadata.len() == sidecar.size)
                 .and_then(|_| physical_digest_of_file(&path).ok())
@@ -319,10 +323,10 @@ pub fn doctor_storage(root: &Path) -> V6Result<StorageDoctorReport> {
     }
 
     let segments_dir = root.join("segments");
-    if segments_dir.is_dir() {
-        for entry in std::fs::read_dir(&segments_dir)? {
+    if segments_dir.e_pasta() {
+        for entry in heraclitus_core::mundo::fs::read_dir(&segments_dir)? {
             let path = entry?.path();
-            if !path.is_file() {
+            if !path.e_ficheiro() {
                 continue;
             }
             let name = path
@@ -545,5 +549,24 @@ mod tests {
             .findings
             .iter()
             .any(|finding| finding.code == "GENERATION_MISSING"));
+    }
+
+    #[test]
+    fn uma_base_que_ainda_nao_selou_nada_nao_esta_corrompida() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        log.append(Episode::new("a", EventKind::Observation, b"x".to_vec()))
+            .unwrap();
+        drop(log);
+        let r = doctor_storage(dir.path()).unwrap();
+        assert!(r.is_clean() && r.segments == 0, "{}", r.render());
+
+        // Com um segmento selado e o catálogo perdido, continua a ser grave.
+        let log = V6Log::open(dir.path(), 1 << 20, FsyncPolicy::Always).unwrap();
+        log.seal_active().unwrap();
+        drop(log);
+        std::fs::remove_dir_all(dir.path().join("manifests")).unwrap();
+        std::fs::create_dir(dir.path().join("manifests")).unwrap();
+        assert!(doctor_storage(dir.path()).is_err());
     }
 }

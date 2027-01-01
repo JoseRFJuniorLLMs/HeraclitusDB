@@ -61,7 +61,7 @@ fn scan_e_read_concordam_perante_crc_violado() {
         assert_eq!(
             v.len() as u64,
             head,
-            "scan devolveu Ok com {} de {head} registos — buraco silencioso",
+            "scan devolveu Ok com {} de {head} registros — buraco silencioso",
             v.len()
         );
     }

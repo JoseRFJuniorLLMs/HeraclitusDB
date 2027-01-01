@@ -22,7 +22,7 @@
 //! o segmento inteiro" e passa a ser footer → directório → `GET` por intervalo
 //! dos blocos que sobrevivem ao pruning.
 
-use std::fs::{File, OpenOptions};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -340,6 +340,32 @@ impl BlockSource for FileSource {
     }
 }
 
+/// Um ficheiro aberto só enquanto se lê. É o que os leitores em cache usam: abrir
+/// custa microssegundos ao lado de descomprimir um bloco, e guardar o descritor
+/// fazia-os crescer com o tamanho da base. Quem lê tem a geração pinada.
+pub struct PathSource {
+    path: std::path::PathBuf,
+    len: u64,
+}
+
+impl PathSource {
+    pub fn new(path: &Path) -> V6Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            len: heraclitus_core::mundo::fs::metadata(path)?.len(),
+        })
+    }
+}
+
+impl BlockSource for PathSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn read_at(&self, offset: u64, len: usize) -> V6Result<Vec<u8>> {
+        FileSource::open(&self.path)?.read_at(offset, len)
+    }
+}
+
 /// Contadores do que uma consulta leu e do que evitou ler — a matéria-prima do
 /// `EXPLAIN` de §151.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -419,7 +445,13 @@ pub struct PackedSegmentReader<S: BlockSource> {
     pub footer: FooterV6,
     pub directory: BlockDirectory,
     max_block_bytes: usize,
+    /// O último bloco que uma leitura pontual abriu. Quem hidrata uma lista de
+    /// LSN lê registos vizinhos: sem isto, cada linha descomprimia o bloco
+    /// inteiro outra vez. Um bloco por segmento, e a geração é imutável.
+    ultimo: std::sync::Mutex<Option<BlocoAberto>>,
 }
+
+type BlocoAberto = (usize, std::sync::Arc<(BlockHeaderV1, Vec<u8>)>);
 
 impl<S: BlockSource> PackedSegmentReader<S> {
     /// Abre o segmento lendo apenas header, footer e directório — nunca os
@@ -470,6 +502,7 @@ impl<S: BlockSource> PackedSegmentReader<S> {
             footer,
             directory,
             max_block_bytes,
+            ultimo: std::sync::Mutex::new(None),
         })
     }
 
@@ -548,8 +581,23 @@ impl<S: BlockSource> PackedSegmentReader<S> {
         counters.bytes_pruned += self
             .all_block_physical_bytes()
             .saturating_sub(self.block_physical_bytes(index));
-        let (header, body) = self.read_block(index, counters)?;
-        Ok(find_record_in_block(&header, &body, lsn)?.map(|r| (r.hlc, r.payload.to_vec())))
+        let guardado = self.ultimo.lock().ok().and_then(|u| {
+            u.as_ref()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, b)| b.clone())
+        });
+        let bloco = match guardado {
+            Some(bloco) => bloco,
+            None => {
+                let bloco = std::sync::Arc::new(self.read_block(index, counters)?);
+                if let Ok(mut u) = self.ultimo.lock() {
+                    *u = Some((index, bloco.clone()));
+                }
+                bloco
+            }
+        };
+        let (header, body) = &*bloco;
+        Ok(find_record_in_block(header, body, lsn)?.map(|r| (r.hlc, r.payload.to_vec())))
     }
 
     /// Varre `[lo, hi]` lendo apenas os blocos que sobreviveram ao pruning.
@@ -699,7 +747,7 @@ mod tests {
         assert!(footer.is_contiguous_lsn());
         assert!(
             stats.block_count > 1,
-            "5000 registos de 120 B tinham de dar vários blocos"
+            "5000 registros de 120 B tinham de dar vários blocos"
         );
 
         let r = open_packed(&path, HARD_MAX_BLOCK_BYTES).unwrap();

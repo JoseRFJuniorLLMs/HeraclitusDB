@@ -183,48 +183,53 @@ pub struct InclusionProof {
 /// segmento cabe em memória como 32 bytes/registo (20M registos = 640 MiB);
 /// para segmentos maiores a prova far-se-á em duas passagens sobre o ficheiro.
 pub fn build_inclusion_proof(hashes: &[[u8; 32]], index: usize) -> Option<InclusionProof> {
-    if index >= hashes.len() {
-        return None;
-    }
-    let mut level: Vec<[u8; 32]> = hashes.iter().map(merkle_leaf).collect();
-    let mut idx = index;
-    let mut path = Vec::new();
+    MerkleTreeV1::new(hashes).prove(index)
+}
 
-    while level.len() > 1 {
-        let mut next = Vec::with_capacity(level.len().div_ceil(2));
-        let mut i = 0;
-        while i + 1 < level.len() {
-            if idx == i {
-                path.push(ProofStep {
-                    sibling: level[i + 1],
-                    sibling_is_left: false,
-                });
-                idx = next.len();
-            } else if idx == i + 1 {
-                path.push(ProofStep {
-                    sibling: level[i],
-                    sibling_is_left: true,
-                });
-                idx = next.len();
-            }
-            next.push(merkle_node(&level[i], &level[i + 1]));
-            i += 2;
+/// A árvore de um segmento com todos os níveis, para quem prova mais do que um
+/// registo: construir custa `O(n)` uma vez, cada prova custa `O(log n)`.
+pub struct MerkleTreeV1 {
+    /// `niveis[0]` são as folhas; o último tem um só nó.
+    niveis: Vec<Vec<[u8; 32]>>,
+}
+
+impl MerkleTreeV1 {
+    pub fn new(hashes: &[[u8; 32]]) -> Self {
+        let mut niveis = vec![hashes.iter().map(merkle_leaf).collect::<Vec<_>>()];
+        while niveis[niveis.len() - 1].len() > 1 {
+            let acima = niveis[niveis.len() - 1]
+                .chunks(2)
+                // Promoção do ímpar: sobe sem par e sem entrada na prova.
+                .map(|par| par.get(1).map_or(par[0], |d| merkle_node(&par[0], d)))
+                .collect();
+            niveis.push(acima);
         }
-        if i < level.len() {
-            // Promoção do ímpar: sobe sem par e sem entrada na prova.
-            if idx == i {
-                idx = next.len();
-            }
-            next.push(level[i]);
-        }
-        level = next;
+        Self { niveis }
     }
 
-    Some(InclusionProof {
-        leaf_index: index as u64,
-        leaf_count: hashes.len() as u64,
-        path,
-    })
+    pub fn prove(&self, index: usize) -> Option<InclusionProof> {
+        let leaf_count = self.niveis[0].len();
+        if index >= leaf_count {
+            return None;
+        }
+        let path = self
+            .niveis
+            .iter()
+            .enumerate()
+            .filter_map(|(altura, nivel)| {
+                let i = index >> altura;
+                nivel.get(i ^ 1).map(|irmao| ProofStep {
+                    sibling: *irmao,
+                    sibling_is_left: i & 1 == 1,
+                })
+            })
+            .collect();
+        Some(InclusionProof {
+            leaf_index: index as u64,
+            leaf_count: leaf_count as u64,
+            path,
+        })
+    }
 }
 
 /// Verifica que `canonical_record_hash` está em `root` sob `proof`.

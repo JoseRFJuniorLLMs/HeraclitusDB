@@ -1,5 +1,5 @@
 //! Regressões G1/G2/G5/G6/G7 no Engine real.
-use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig, ProductPoint};
+use heraclitus_core::{Episode, EventKind, FsyncPolicy, HeraclitusConfig};
 use heraclitus_query::execute;
 use heraclitus_server::Engine;
 
@@ -7,13 +7,14 @@ fn open(dir: &std::path::Path) -> Engine {
     Engine::open(&HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..Default::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     })
     .unwrap()
 }
 fn count(e: &Engine, q: &str) -> usize {
     execute(q, e).unwrap().as_array().unwrap().len()
 }
+#[cfg(feature = "graph")]
 fn edge(op: &str, valid: Option<(u64, u64)>) -> Episode {
     let mut e = Episode::new("audit", EventKind::Observation, vec![]);
     for (k, v) in [
@@ -31,6 +32,7 @@ fn edge(op: &str, valid: Option<(u64, u64)>) -> Episode {
     e
 }
 
+#[cfg(feature = "graph")]
 #[test]
 fn regressao_g1_duas_relacoes_validas_colapsam_no_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -49,6 +51,7 @@ fn regressao_g1_duas_relacoes_validas_colapsam_no_engine() {
     assert_eq!(rows, 2, "sonda: dois appends legítimos viraram uma relação");
 }
 
+#[cfg(feature = "graph")]
 #[test]
 fn regressao_g2_mesma_query_historica_muda_com_append_futuro() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,6 +132,7 @@ fn regressao_g6_atributo_de_cliente_contamina_relatorio_de_outro_titular() {
     assert_eq!(e.head(), 0);
 }
 
+#[cfg(feature = "search")]
 #[test]
 fn regressao_g7_nearest_ressuscita_tombstone_na_memtable_ate_reiniciar() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +140,7 @@ fn regressao_g7_nearest_ressuscita_tombstone_na_memtable_ate_reiniciar() {
     {
         let e = open(dir.path());
         let mut ep = Episode::new("audit", EventKind::Observation, b"vetor retirado".to_vec());
-        ep.embedding = Some(ProductPoint {
+        ep.embedding = Some(heraclitus_core::ProductPoint {
             hyp: vec![0.1, 0.2],
             sph: vec![],
             euc: vec![],

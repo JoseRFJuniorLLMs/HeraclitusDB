@@ -17,13 +17,14 @@
 //! campo `crc` (§26), reutilizando o hasher acelerado por hardware que o v5 já
 //! usa ([`crate::cpm`]).
 
-use std::fs::{File, OpenOptions};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use heraclitus_core::Lsn;
 
 use super::canonical::CANONICAL_CODEC_V1;
+use super::duravel::Confirmado;
 use super::error::{corrupt, V6Result, HARD_MAX_RECORD_BYTES};
 use super::footer::{footer_flags, FooterV6, FOOTER_LEN, FOOTER_MAGIC};
 use super::header::{
@@ -171,6 +172,15 @@ pub struct SegmentInit {
     pub storage_namespace_id: StorageNamespaceId,
 }
 
+/// Um registo por gravar: já codificado e com o hash canónico calculado.
+#[derive(Clone, Copy)]
+pub struct RegistoNovo<'a> {
+    pub lsn: Lsn,
+    pub hlc: u64,
+    pub payload: &'a [u8],
+    pub hash: &'a [u8; 32],
+}
+
 impl RawSegmentWriter {
     /// Cria o ficheiro e escreve o `FileHeaderV6`.
     pub fn create(path: &Path, init: SegmentInit) -> V6Result<Self> {
@@ -290,7 +300,7 @@ impl RawSegmentWriter {
             max_hlc = max_hlc.max(record.hlc);
         }
 
-        let bytes_written = std::fs::metadata(path)?.len();
+        let bytes_written = heraclitus_core::mundo::fs::metadata(path)?.len();
         // Sem `append(true)`: no Windows esse modo abre o handle sem
         // FILE_WRITE_DATA e o `set_len` do rollback do `append` falharia
         // sempre. O cursor é posto à mão no fim (auditoria recursiva
@@ -354,11 +364,28 @@ impl RawSegmentWriter {
         payload: &[u8],
         canonical_record_hash: &[u8; 32],
     ) -> V6Result<()> {
-        if payload.len() > HARD_MAX_RECORD_BYTES {
+        self.append_lote(&[RegistoNovo {
+            lsn,
+            hlc,
+            payload,
+            hash: canonical_record_hash,
+        }])
+    }
+
+    /// Acrescenta vários registos numa só escrita: se falhar, nenhum fica.
+    pub fn append_lote(&mut self, lote: &[RegistoNovo<'_>]) -> V6Result<()> {
+        if lote.iter().any(|r| r.payload.len() > HARD_MAX_RECORD_BYTES) {
             return Err(corrupt("hrkl v6 raw writer", "record exceeds hard maximum"));
         }
         self.recusar_se_envenenado()?;
-        let bytes = encode_raw_record(lsn, hlc, payload);
+        let mut bytes = Vec::with_capacity(
+            lote.iter()
+                .map(|r| RAW_RECORD_HEADER_LEN + r.payload.len())
+                .sum(),
+        );
+        for r in lote {
+            encode_raw_record_into(&mut bytes, r.lsn, r.hlc, r.payload);
+        }
         if let Err(e) = self.escrever(&bytes) {
             // Nenhum estado foi actualizado ainda; basta o ficheiro voltar a
             // terminar em `bytes_written` para o retry do mesmo LSN cair no
@@ -369,22 +396,24 @@ impl RawSegmentWriter {
             }
             return Err(e.into());
         }
-        self.offsets.push(self.bytes_written);
-        self.bytes_written += bytes.len() as u64;
+        for r in lote {
+            self.offsets.push(self.bytes_written);
+            self.bytes_written += (RAW_RECORD_HEADER_LEN + r.payload.len()) as u64;
 
-        if lsn != self.next_expected_lsn {
-            self.contiguous = false;
+            if r.lsn != self.next_expected_lsn {
+                self.contiguous = false;
+            }
+            self.next_expected_lsn = r.lsn.saturating_add(1);
+            if self.record_count > 0 && r.hlc < self.max_hlc {
+                self.monotonic_hlc = false;
+            }
+            self.min_lsn = self.min_lsn.min(r.lsn);
+            self.max_lsn = self.max_lsn.max(r.lsn);
+            self.min_hlc = self.min_hlc.min(r.hlc);
+            self.max_hlc = self.max_hlc.max(r.hlc);
+            self.record_count += 1;
+            self.acc.push_record_hash(r.hash);
         }
-        self.next_expected_lsn = lsn.saturating_add(1);
-        if self.record_count > 0 && hlc < self.max_hlc {
-            self.monotonic_hlc = false;
-        }
-        self.min_lsn = self.min_lsn.min(lsn);
-        self.max_lsn = self.max_lsn.max(lsn);
-        self.min_hlc = self.min_hlc.min(hlc);
-        self.max_hlc = self.max_hlc.max(hlc);
-        self.record_count += 1;
-        self.acc.push_record_hash(canonical_record_hash);
         Ok(())
     }
 
@@ -421,6 +450,12 @@ impl RawSegmentWriter {
         self.envenenado
     }
 
+    /// Outro punho do mesmo ficheiro, para o sincronizar sem parar quem escreve.
+    pub fn outro_punho(&self) -> V6Result<File> {
+        self.recusar_se_envenenado()?;
+        Ok(self.file.try_clone()?)
+    }
+
     pub fn sync(&mut self) -> V6Result<()> {
         #[cfg(test)]
         if std::mem::take(&mut self.falha_sync) {
@@ -444,6 +479,9 @@ impl RawSegmentWriter {
     }
     pub fn max_hlc(&self) -> Option<u64> {
         (self.record_count > 0).then_some(self.max_hlc)
+    }
+    pub fn min_hlc(&self) -> Option<u64> {
+        (self.record_count > 0).then_some(self.min_hlc)
     }
     pub fn header(&self) -> &FileHeaderV6 {
         &self.header
@@ -534,12 +572,23 @@ pub fn scan_raw_segment(path: &Path) -> V6Result<RawScan> {
     let mut file = File::open(path)?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    scan_raw_bytes(&buf)
+    let id = FileHeaderV6::decode(&buf)?.segment_id;
+    let confirmado = match confirmado_de(path, id)? {
+        Confirmado::Ate(n) => n,
+        Confirmado::Desconhecido => u64::MAX,
+    };
+    varrer_bytes(&buf, confirmado)
 }
 
 /// Como [`scan_raw_segment`], mas sobre bytes já em memória (mmap, objecto
 /// remoto, teste).
 pub fn scan_raw_bytes(buf: &[u8]) -> V6Result<RawScan> {
+    varrer_bytes(buf, u64::MAX)
+}
+
+/// `confirmado`: até onde um `fsync` já garantiu os bytes; dali para a frente o
+/// que não se lê é uma escrita que um corte de energia deixou a meio.
+fn varrer_bytes(buf: &[u8], confirmado: u64) -> V6Result<RawScan> {
     let header = FileHeaderV6::decode(buf)?;
     if header.physical_layout != PhysicalLayout::Raw {
         return Err(corrupt("hrkl v6 raw scan", "segment is not RAW"));
@@ -587,8 +636,13 @@ pub fn scan_raw_bytes(buf: &[u8]) -> V6Result<RawScan> {
                 // validação (CRC/coerência). Tratá-lo como tail permitiria a
                 // `verify --physical` dizer "ok" para um segmento selado
                 // adulterado. Footer curto continua a ser o caso recuperável
-                // de crash durante a escrita do seal.
-                if buf[pos..].starts_with(&FOOTER_MAGIC) && buf.len() - pos >= FOOTER_LEN {
+                // de crash durante a escrita do seal, e um footer inteiro que
+                // nenhum `fsync` cobriu também: pode ter chegado ao disco um
+                // sector e não o outro.
+                if buf[pos..].starts_with(&FOOTER_MAGIC)
+                    && buf.len() - pos >= FOOTER_LEN
+                    && (pos as u64) < confirmado
+                {
                     return Err(corrupt(
                         "hrkl v6 raw scan",
                         "complete footer is malformed or corrupt",
@@ -1001,6 +1055,70 @@ fn validate_raw_footer(footer: &FooterV6, records: &[RawRecord]) -> V6Result<()>
     Ok(())
 }
 
+/// Retira do fim da cauda um lote tudo-ou-nada que não chegou inteiro ao disco.
+///
+/// `posicao` lê de um payload a sua posição no lote, `(índice, total)`, a contar
+/// de um. Chamar só depois de [`repair_active_tail`]. O lote é escrito e
+/// confirmado de uma vez, por isso um lote a meio abaixo do limite confirmado
+/// não é uma queda, é um ficheiro mexido, e o arranque recusa.
+pub(super) fn cortar_lote_incompleto(
+    path: &Path,
+    posicao: impl Fn(&[u8]) -> V6Result<Option<(usize, usize)>>,
+) -> V6Result<()> {
+    let scan = scan_raw_segment(path)?;
+    let Some(ultimo) = scan.records.last() else {
+        return Ok(());
+    };
+    let Some((indice, total)) = posicao(&ultimo.payload)? else {
+        return Ok(());
+    };
+    if indice >= total {
+        return Ok(());
+    }
+    let ficam = scan.records.len().checked_sub(indice).ok_or_else(|| {
+        corrupt(
+            "hrkl v6 raw recovery",
+            "an all-or-nothing batch starts before its segment",
+        )
+    })?;
+    let at = FILE_HEADER_LEN as u64
+        + scan.records[..ficam]
+            .iter()
+            .map(|r| (RAW_RECORD_HEADER_LEN + r.payload.len()) as u64)
+            .sum::<u64>();
+    if matches!(confirmado_de(path, scan.header.segment_id)?, Confirmado::Ate(n) if n > at) {
+        return Err(corrupt(
+            "hrkl v6 raw recovery",
+            format!(
+                "an all-or-nothing batch has {indice} of {total} records inside the part of the \
+                 log already confirmed on disk"
+            ),
+        ));
+    }
+    cortar_cauda(path, &scan, at).map(|_| ())
+}
+
+/// Quarentena seguida de corte em `at`.
+pub(super) fn cortar_cauda(path: &Path, scan: &RawScan, at: u64) -> V6Result<PathBuf> {
+    let raiz = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| corrupt("hrkl v6 raw recovery", "segment path has no log root"))?;
+    let bytes = heraclitus_core::mundo::fs::metadata(path)?
+        .len()
+        .saturating_sub(at);
+    let copia = super::duravel::por_em_quarentena(raiz, path, scan.header.segment_id, at)?;
+    tracing::warn!(
+        segmento = scan.header.segment_id,
+        offset = at,
+        bytes,
+        copia = %copia.display(),
+        "o fim do log não estava confirmado no disco (queda a meio de uma gravação) e foi \
+         retirado; os bytes ficaram na quarentena"
+    );
+    Ok(copia)
+}
+
 /// Um ficheiro curto demais para conter sequer o header é um **toco de crash**,
 /// não um segmento.
 ///
@@ -1012,14 +1130,17 @@ fn validate_raw_footer(footer: &FooterV6, records: &[RawRecord]) -> V6Result<()>
 /// isso, assumir que "um ficheiro que existe tem header completo" — foi essa
 /// suposição que pôs o crash-test a falhar com `short header`.
 ///
-/// A fronteira é deliberadamente só o **comprimento**, e é segura porque os
-/// registos começam *depois* do header: um ficheiro com menos de
-/// [`FILE_HEADER_LEN`] bytes não pode conter um único registo committed, logo
-/// descartá-lo não perde nada. Isto não colide com §123 ("não truncar e fingir
-/// que nada aconteceu") justamente porque não há nada a truncar.
+/// A fronteira é o **comprimento**, e é segura porque os registos começam
+/// *depois* do header: um ficheiro com menos de [`FILE_HEADER_LEN`] bytes não
+/// pode conter um único registo committed, logo descartá-lo não perde nada. Isto
+/// não colide com §123 ("não truncar e fingir que nada aconteceu") justamente
+/// porque não há nada a truncar.
 ///
-/// Um ficheiro com header completo mas bytes errados **não** entra aqui: isso é
-/// corrupção e tem de falhar alto.
+/// Um corte de energia deixa outro toco: o tamanho chegou ao disco e os bytes não,
+/// e o ficheiro tem um header inteiro de zeros. Também não tem registos. Só conta
+/// como toco se nunca lá se confirmou nenhum ([`super::duravel`] aponta para outro
+/// segmento, ou para o fim do header); se confirmou, o ficheiro encolheu, é
+/// corrupção e tem de falhar alto. O mesmo para qualquer ficheiro mais comprido.
 ///
 /// # Pré-condição
 /// Esta regra só é válida para a cauda **activa** (`{id}.active.hrkl`), e é
@@ -1030,7 +1151,48 @@ fn validate_raw_footer(footer: &FooterV6, records: &[RawRecord]) -> V6Result<()>
 /// de registos contra o manifesto. Aplicar este predicado a um segmento selado
 /// trocaria essa verificação apertada por um descarte silencioso.
 pub fn is_crash_stub(path: &Path) -> V6Result<bool> {
-    Ok(std::fs::metadata(path)?.len() < FILE_HEADER_LEN as u64)
+    let tamanho = heraclitus_core::mundo::fs::metadata(path)?.len();
+    if tamanho != FILE_HEADER_LEN as u64 {
+        return Ok(tamanho < FILE_HEADER_LEN as u64);
+    }
+    if FileHeaderV6::decode(&heraclitus_core::mundo::fs::read(path)?).is_ok() {
+        return Ok(false);
+    }
+    let id = path
+        .file_name()
+        .and_then(|n| n.to_str()?.strip_suffix(".active.hrkl")?.parse().ok());
+    Ok(match id {
+        Some(id) => !matches!(confirmado_de(path, id)?, Confirmado::Ate(n) if n > tamanho),
+        None => false,
+    })
+}
+
+/// Volta a escrever, no mesmo sítio, os bytes da cauda que nenhum `fsync`
+/// confirmou.
+///
+/// Quando um `fsync` falha, o sistema dá as páginas por escritas e continua a
+/// mostrá-las: o processo que arrancar a seguir lê-as da memória, e o `fsync` dele
+/// responde que sim sem as gravar. O buraco só aparecia no corte de energia
+/// seguinte. Escritas de novo, vão mesmo para o disco.
+pub(super) fn reescrever_por_confirmar(
+    path: &Path,
+    id: heraclitus_core::SegmentId,
+) -> V6Result<()> {
+    let desde = match confirmado_de(path, id)? {
+        Confirmado::Ate(n) => n,
+        Confirmado::Desconhecido => 0,
+    };
+    let mut f = OpenOptions::new().read(true).write(true).open(path)?;
+    if f.metadata()?.len() <= desde {
+        return Ok(());
+    }
+    let mut resto = Vec::new();
+    f.seek(SeekFrom::Start(desde))?;
+    f.read_to_end(&mut resto)?;
+    f.seek(SeekFrom::Start(desde))?;
+    f.write_all(&resto)?;
+    f.sync_data()?;
+    Ok(())
 }
 
 /// Trunca a cauda rasgada de um segmento **activo** (§123).
@@ -1043,6 +1205,9 @@ pub fn is_crash_stub(path: &Path) -> V6Result<bool> {
 /// Pressupõe um segmento com header. Um toco de crash (ver [`is_crash_stub`])
 /// não é reparável — não há prefixo válido para preservar — e o chamador deve
 /// filtrá-lo antes, como o motor faz no arranque.
+///
+/// Os bytes cortados vão primeiro para a quarentena (ver [`super::duravel`]):
+/// não estavam confirmados, mas quem decide que não fazem falta é o operador.
 pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
     let scan = scan_raw_segment(path)?;
     if scan.footer.is_some() {
@@ -1054,21 +1219,25 @@ pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
     // Varredura limpa até ao EOF numa fronteira de registo: não há cauda nem
     // footer. Seja o que for que esteja em EOF-128, está dentro de um registo
     // com CRC válido.
-    let Some(at) = scan.torn_at else {
-        return Ok(None);
-    };
-    if let Some(motivo) = rasgo_corrompido(path, &scan)? {
+    let motivo = rasgo_corrompido(path, &scan)?;
+    if let Some(motivo) = motivo {
+        let onde = match scan.torn_at {
+            Some(at) => format!("refusing to truncate at offset {at}"),
+            None => "refusing to open the active segment".into(),
+        };
         return Err(corrupt(
             "hrkl v6 raw recovery",
             format!(
-                "refusing to truncate at offset {at}: {motivo}; the file is preserved, \
-                 restore the segment from a backup or a replica"
+                "{onde}: {motivo}; the file is preserved, restore the segment from a backup \
+                 or a replica, or run `heraclitus recover-tail` to see exactly what would be \
+                 lost by continuing without it"
             ),
         ));
     }
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(at)?;
-    file.sync_all()?;
+    let Some(at) = scan.torn_at else {
+        return Ok(None);
+    };
+    cortar_cauda(path, &scan, at)?;
     Ok(Some(at))
 }
 
@@ -1091,7 +1260,24 @@ pub fn repair_active_tail(path: &Path) -> V6Result<Option<u64>> {
 /// Partilhado por [`repair_active_tail`] e pelo `verify` (auditoria recursiva
 /// 2026-10-03, iteração 1): o `verify` não pode chamar "cauda activa" àquilo que
 /// o arranque se recusa a truncar.
+///
+/// Com o limite confirmado de [`super::duravel`] a pergunta deixa de ser um
+/// palpite sobre os bytes: dano abaixo do limite é corrupção mesmo que pareça
+/// uma escrita cortada, e acima dele é cauda que nenhum `fsync` cobriu mesmo que
+/// pareça bit rot (páginas perdidas num corte de energia).
 pub(super) fn rasgo_corrompido(path: &Path, scan: &RawScan) -> V6Result<Option<String>> {
+    let confirmado = confirmado_de(path, scan.header.segment_id)?;
+    if let Confirmado::Ate(n) = confirmado {
+        // O tamanho lê-se agora, não na varredura: com o servidor a gravar, o
+        // limite pode ter avançado entretanto, e o ficheiro com ele.
+        let tamanho = heraclitus_core::mundo::fs::metadata(path)?.len();
+        if tamanho < n {
+            return Ok(Some(format!(
+                "the file has {tamanho} bytes but {n} were already confirmed on disk: \
+                 confirmed records are missing from the end"
+            )));
+        }
+    }
     let Some(at) = scan.torn_at else {
         return Ok(None);
     };
@@ -1120,12 +1306,34 @@ pub(super) fn rasgo_corrompido(path: &Path, scan: &RawScan) -> V6Result<Option<S
         registo_integro: &registo_integro,
         footer_declara: &footer_declara,
     };
-    Ok(
-        match crate::rasgo::classificar(&resto, esperado, &formato) {
-            crate::rasgo::Rasgo::Cauda => None,
-            crate::rasgo::Rasgo::Corrupcao(motivo) => Some(motivo),
-        },
-    )
+    let motivo = match crate::rasgo::classificar(&resto, esperado, &formato) {
+        crate::rasgo::Rasgo::Cauda => None,
+        crate::rasgo::Rasgo::Corrupcao(motivo) => Some(motivo),
+    };
+    Ok(match confirmado {
+        Confirmado::Ate(n) if at >= n => None,
+        // O registo está inteiro agora: a varredura apanhou-o a ser escrito.
+        Confirmado::Ate(_) if registo_integro(&resto) == Some(esperado) => None,
+        Confirmado::Ate(n) => Some(format!(
+            "{}; everything before offset {n} was already confirmed on disk",
+            motivo.unwrap_or_else(|| "the record there is cut short".into())
+        )),
+        // Base de uma versão anterior: não se sabe o que estava confirmado, e na
+        // dúvida não se corta. `recover-tail` deixa a decisão ao operador.
+        Confirmado::Desconhecido => motivo,
+    })
+}
+
+/// O limite confirmado que se aplica a `path`: só há um para a cauda activa do
+/// directório `<raiz>/segments`.
+fn confirmado_de(path: &Path, id: heraclitus_core::SegmentId) -> V6Result<Confirmado> {
+    let activa = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with(".active.hrkl"));
+    match path.parent().and_then(Path::parent) {
+        Some(raiz) if activa => super::duravel::confirmado(raiz, id),
+        _ => Ok(Confirmado::Desconhecido),
+    }
 }
 
 /// `true` se os últimos 128 bytes de `path` parecem um footer (válido, ou com
@@ -1310,7 +1518,7 @@ mod tests {
             let off = w.offset_of(lsn).unwrap();
             let r = read_raw_record_at(&path, off, lsn)
                 .unwrap()
-                .expect("registo legível");
+                .expect("registro legível");
             assert_eq!(r.payload, b"retry deste registo");
             assert!(find_raw_record(&path, lsn).unwrap().record.is_some());
         };
@@ -1405,7 +1613,7 @@ mod tests {
             w.append(
                 1000 + i,
                 500 + i,
-                format!("registo {i}").as_bytes(),
+                format!("registro {i}").as_bytes(),
                 &h(i as u8 + 1),
             )
             .unwrap();
@@ -1464,7 +1672,7 @@ mod tests {
         assert_eq!(achado.record.as_ref().unwrap().payload, vec![b'p'; 512]);
         assert!(
             achado.percurso.bytes < tamanho / 4,
-            "percorreu {} de {tamanho} bytes para o 10.º registo",
+            "percorreu {} de {tamanho} bytes para o 10.º registro",
             achado.percurso.bytes
         );
 
@@ -1824,7 +2032,7 @@ mod tests {
             assert!(scan.footer.is_none() && scan.torn_at.is_none(), "{nome}");
             assert!(
                 read_sealing_footer(&path).unwrap().is_none(),
-                "{nome}: footer dentro de um registo nao sela a cauda"
+                "{nome}: footer dentro de um registro nao sela a cauda"
             );
             assert_eq!(
                 repair_active_tail(&path).unwrap(),

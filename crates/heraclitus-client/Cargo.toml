@@ -13,6 +13,15 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+heraclitus-proof = { workspace = true }
 heraclitus-server = { path = "../heraclitus-server" }
+heraclitus-log = { workspace = true }
+heraclitus-crypto = { workspace = true }
 heraclitus-core = { workspace = true }
 tempfile = { workspace = true }
+# Certificados de teste, gerados na hora: nenhum fica no repositório.
+p256 = { workspace = true, features = ["pkcs8", "pem"] }
+x509-cert = { version = "0.2", features = ["builder", "pem"] }
+rand = { workspace = true }
+blake3 = { workspace = true }
+base64 = "0.22"

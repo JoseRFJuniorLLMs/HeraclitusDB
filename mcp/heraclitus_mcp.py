@@ -285,7 +285,14 @@ def _rest_get(path: str) -> dict:
     """GET no admin REST do servidor (introspecção: /state, /verify/<id>)."""
     import urllib.request
 
-    with urllib.request.urlopen(f"http://{REST_ADDR}{path}", timeout=10) as resp:
+    token = os.environ.get("HERACLITUS_TOKEN")
+    if not token and os.environ.get("HERACLITUS_TOKEN_FILE"):
+        with open(os.environ["HERACLITUS_TOKEN_FILE"], encoding="utf-8") as f:
+            token = f.read().strip()
+    pedido = urllib.request.Request(f"http://{REST_ADDR}{path}")
+    if token:
+        pedido.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(pedido, timeout=10) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 

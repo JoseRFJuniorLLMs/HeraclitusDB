@@ -13,6 +13,11 @@ pub struct EventId(pub ulid::Ulid);
 
 impl EventId {
     pub fn new() -> Self {
+        let mut acaso = [0u8; 16];
+        if crate::mundo::acaso::encher(&mut acaso) {
+            let ms = crate::mundo::relogio::agora_ms();
+            return Self(ulid::Ulid::from_parts(ms, u128::from_le_bytes(acaso)));
+        }
         Self(ulid::Ulid::new())
     }
 }

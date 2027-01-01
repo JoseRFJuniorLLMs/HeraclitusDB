@@ -111,7 +111,7 @@ async fn flight_exports_large_content_metadata_without_json_expansion() {
 /// Sem credenciais configuradas: o mesmo comportamento aberto do gRPC
 /// (loopback-only).
 fn aberto() -> FlightGuard {
-    FlightGuard::from_config(&heraclitus_core::HeraclitusConfig::default()).unwrap()
+    FlightGuard::from_config(&heraclitus_server::modulos::configuracao_com_tudo()).unwrap()
 }
 
 fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuard {
@@ -120,8 +120,9 @@ fn com_credencial(token: &str, papel: heraclitus_core::AccessRole) -> FlightGuar
             principal: "leitora".into(),
             token_blake3: blake3::hash(token.as_bytes()).to_hex().to_string(),
             roles: vec![papel],
+            scopes: None,
         }],
-        ..heraclitus_core::HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     };
     FlightGuard::from_config(&cfg).unwrap()
 }
@@ -165,6 +166,7 @@ async fn flight_exige_o_bearer_do_grpc_quando_ha_credenciais() {
                 .lock()
                 .unwrap()
                 .push((principal.to_owned(), ticket.to_owned(), ok));
+            Ok(())
         },
     ));
     let (addr, handle) = serve_flight(log, "127.0.0.1:0", guard).await.unwrap();

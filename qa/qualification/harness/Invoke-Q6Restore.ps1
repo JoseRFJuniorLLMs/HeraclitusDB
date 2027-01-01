@@ -14,14 +14,14 @@ param(
     [Parameter(Mandatory)] [string]$RestoreDestination,
     [Parameter(Mandatory)] [string]$HeraclitusCli,
     [Parameter(Mandatory)] [string]$ServeProbeProgram,
+    # A cópia das chaves (`heraclitus backup keys`), se a base é cifrada.
+    [string]$KeysBackup,
     [string[]]$ServeProbeArguments = @('{restore}'),
     [Parameter(Mandatory)] [string]$EvidenceDirectory
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
-$backupScript = Join-Path $repo 'windows\heraclitus-backup.ps1'
 $source = (Resolve-Path -LiteralPath $SourceDataDirectory).Path
 $backupRootFull = [IO.Path]::GetFullPath($BackupRoot)
 $restore = [IO.Path]::GetFullPath($RestoreDestination)
@@ -36,14 +36,15 @@ New-Item -ItemType Directory -Path $backupRootFull -Force | Out-Null
 $before = @(Get-ChildItem -LiteralPath $backupRootFull -Directory | Select-Object -ExpandProperty FullName)
 
 $started = [DateTimeOffset]::UtcNow
-& $backupScript backup -Source $source -BackupRoot $backupRootFull -Offline -HeraclitusCli $HeraclitusCli
+& $HeraclitusCli backup create $source --to $backupRootFull
 if ($LASTEXITCODE -ne 0) { throw "backup falhou: exit=$LASTEXITCODE" }
 $after = @(Get-ChildItem -LiteralPath $backupRootFull -Directory | Select-Object -ExpandProperty FullName)
 $backup = @($after | Where-Object { $_ -notin $before })
 if ($backup.Count -ne 1) { throw "esperado exatamente um backup novo; encontrados=$($backup.Count)" }
-& $backupScript verify -BackupPath $backup[0] -Offline -HeraclitusCli $HeraclitusCli
+& $HeraclitusCli backup verify $backup[0]
 if ($LASTEXITCODE -ne 0) { throw "verify de backup falhou: exit=$LASTEXITCODE" }
-& $backupScript restore -BackupPath $backup[0] -Destination $restore -Offline -HeraclitusCli $HeraclitusCli
+$chaves = if ($KeysBackup) { @('--keys', $KeysBackup) } else { @() }
+& $HeraclitusCli backup restore $backup[0] --to $restore @chaves
 if ($LASTEXITCODE -ne 0) { throw "restore falhou: exit=$LASTEXITCODE" }
 & $HeraclitusCli verify (Join-Path $restore 'log')
 if ($LASTEXITCODE -ne 0) { throw "verify do restore falhou: exit=$LASTEXITCODE" }

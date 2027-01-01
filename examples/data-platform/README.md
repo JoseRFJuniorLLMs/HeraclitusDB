@@ -30,9 +30,6 @@ pip install ./sdk/python
 python examples/data-platform/tour.py --addr 127.0.0.1:7474
 ```
 
-Abra depois <http://localhost:8080> — a **Platform Console** mostra a fonte
-`data-platform-demo` com a contagem real de eventos e o intervalo de LSN.
-
 ## O que ele mostra
 
 | passo | capacidade |

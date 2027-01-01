@@ -1,5 +1,6 @@
 use crate::error::HeraclitusError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Operational mode for the Heraclitus Sentinel security plane.
@@ -38,7 +39,7 @@ pub enum IndexMemoryPolicy {
 /// Configuration for the deterministic L1 rule plane.  The path is explicit:
 /// no globbing or implicit rules are loaded by the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL1Config {
     pub enabled: bool,
     pub rules_path: Option<PathBuf>,
@@ -76,7 +77,7 @@ impl Default for SentinelL1Config {
 /// scoring remains owned by `heraclitus-sentinel`; core only carries the
 /// bounded, serializable controls needed by hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL2Config {
     pub enabled: bool,
     /// Number of trusted observations required before an active profile can
@@ -108,7 +109,7 @@ impl Default for SentinelL2Config {
 /// independently opt-in so existing Sentinel deployments do not start
 /// retaining graph/incident state merely because L0 or L1 is enabled.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelL3Config {
     pub enabled: bool,
     /// Maximum directed graph traversal depth used while correlating signals.
@@ -134,7 +135,7 @@ impl Default for SentinelL3Config {
 /// política da fonte vive aqui e não no ficheiro do feed: quem decide a
 /// confiança é o operador, não quem publica os indicadores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelThreatConfig {
     pub enabled: bool,
     /// Directório de onde os bundles STIX 2.1 (`*.json`) são carregados no
@@ -173,7 +174,7 @@ impl Default for SentinelThreatConfig {
 /// runtime.  The core owns only serializable host controls; detector and graph
 /// implementations remain in `heraclitus-sentinel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelConfig {
     /// Starts the subscriber and workers when true.  `false` means no
     /// subscriber is attached and no background thread is created.
@@ -274,7 +275,7 @@ pub enum CursorPolicy {
 
 /// SPEC-0072 §17 — `[sentinel.recovery]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SentinelRecoveryConfig {
     pub cursor_policy: CursorPolicy,
 }
@@ -305,14 +306,74 @@ impl AccessRole {
 /// Credencial sem segredo em claro. `token_blake3` é o BLAKE3 hexadecimal de
 /// um token aleatório de pelo menos 32 bytes. O token real só existe no cliente.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AccessCredential {
     pub principal: String,
     pub token_blake3: String,
     pub roles: Vec<AccessRole>,
+    /// Limita a credencial aos registos que caibam num destes alcances. Ausente
+    /// = sem limite além do papel. Só para `reader` e `writer`: quem audita ou
+    /// administra trabalha sobre a base inteira.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<AccessScope>>,
+}
+
+/// Um conjunto de atributos e os valores aceites em cada um. O registo cabe se
+/// tiver TODOS os atributos com um dos valores.
+///
+/// ```json
+/// {"orgao": "saude", "processo": ["2026-14", "2026-15"]}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AccessScope(BTreeMap<String, UmOuVarios>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum UmOuVarios {
+    Um(String),
+    Varios(Vec<String>),
+}
+
+impl UmOuVarios {
+    fn valores(&self) -> &[String] {
+        match self {
+            UmOuVarios::Um(v) => std::slice::from_ref(v),
+            UmOuVarios::Varios(v) => v,
+        }
+    }
+}
+
+impl AccessScope {
+    pub fn new<K: Into<String>, V: Into<String>>(
+        campos: impl IntoIterator<Item = (K, Vec<V>)>,
+    ) -> Self {
+        Self(
+            campos
+                .into_iter()
+                .map(|(k, v)| {
+                    let v = v.into_iter().map(Into::into).collect();
+                    (k.into(), UmOuVarios::Varios(v))
+                })
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, attrs: &BTreeMap<String, String>) -> bool {
+        !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|(k, v)| attrs.get(k).is_some_and(|a| v.valores().contains(a)))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.keys()
+    }
 }
 
 /// Durability policy for the append path (§3.2).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum FsyncPolicy {
     /// fsync on every append. Slowest, strongest.
@@ -321,11 +382,40 @@ pub enum FsyncPolicy {
     /// including idle tails. ACK provides visibility, not per-append durability;
     /// use Always or an explicit flush when a durable ACK is required.
     GroupCommit { interval_ms: u64 },
+    /// Every append is acknowledged only after its record is on disk, like
+    /// `Always`, but concurrent writers share one fsync. A record becomes
+    /// readable just before that fsync returns.
+    #[default]
+    Shared,
 }
 
-impl Default for FsyncPolicy {
+/// Os limites por cliente (`[client_limits]`). Um cliente é uma credencial, ou um
+/// endereço quando não apresenta nenhuma. `0` quer dizer sem limite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientLimits {
+    /// Ligações abertas ao mesmo tempo, gRPC e REST somados.
+    pub max_connections: u32,
+    /// Ligações abertas por endereço.
+    pub max_connections_per_ip: u32,
+    /// Pedidos em curso por cliente. Um `Subscribe` conta enquanto estiver aberto.
+    pub max_in_flight: u32,
+    /// Pedidos por segundo por cliente.
+    pub requests_per_second: u32,
+    /// Quantos se aceitam de seguida antes de o ritmo contar. `0`: o dobro do
+    /// ritmo.
+    pub burst: u32,
+}
+
+impl Default for ClientLimits {
     fn default() -> Self {
-        FsyncPolicy::GroupCommit { interval_ms: 5 }
+        Self {
+            max_connections: 4096,
+            max_connections_per_ip: 0,
+            max_in_flight: 1024,
+            requests_per_second: 0,
+            burst: 0,
+        }
     }
 }
 
@@ -367,7 +457,7 @@ impl StorageFormat {
 /// Single config struct for the whole system. Loadable from TOML with
 /// `HERACLITUS_*` environment overrides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HeraclitusConfig {
     pub data_dir: PathBuf,
     /// On-disk log format. Defaults to [`StorageFormat::V6`]; changing it
@@ -427,6 +517,22 @@ pub struct HeraclitusConfig {
     /// SPEC-0050 — intervalo do worker assíncrono que transforma RAWs v6
     /// selados em gerações PACKED. `0` desliga; ignorado no formato legado.
     pub v6_packing_interval_secs: u64,
+    /// Idade máxima, em segundos, do registo mais antigo por selar. `0` desliga
+    /// e deixa a selagem só pelo tamanho (`segment_max_bytes`).
+    ///
+    /// Um registo só tem prova de inclusão, e só entra num selo externo, depois
+    /// de o segmento dele fechar. Só por tamanho, uma base de pouco movimento
+    /// ficava sem prova por tempo indeterminado. Valores baixos dão prova mais
+    /// cedo e mais segmentos pequenos; um segmento sem registos nunca é
+    /// criado. Ignorado no formato legado.
+    pub v6_seal_interval_secs: u64,
+    /// De quanto em quanto tempo o vigia começa uma volta à base inteira, a
+    /// conferir cada registo com a árvore de histórico. `0` desliga.
+    pub scrub_interval_secs: u64,
+    /// O tecto de registos que o vigia relê por segundo.
+    pub scrub_records_per_sec: u64,
+    /// O que cada cliente pode ocupar.
+    pub client_limits: ClientLimits,
     /// SPEC-0050 §90–§97 — intervalo do GC de gerações físicas. `0` desliga.
     ///
     /// **Ligado por omissão (300 s), e a escolha merece justificação.** O
@@ -501,6 +607,10 @@ pub struct HeraclitusConfig {
     /// combinação incoerente que existia antes: papéis declarados, gRPC a
     /// aplicá-los, e a outra superfície do mesmo processo a ignorá-los.
     pub access_credentials: Vec<AccessCredential>,
+    /// Ficheiro JSON com as [`Self::access_credentials`]
+    /// (`HERACLITUS_CREDENTIALS_FILE`). O servidor relê-o quando muda, e uma
+    /// credencial retirada dele deixa de valer em segundos, sem reinício.
+    pub credentials_file: Option<PathBuf>,
     /// Certificado/chain PEM e chave privada PEM do servidor gRPC.
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
@@ -546,6 +656,9 @@ pub struct HeraclitusConfig {
     /// Com `false`, o endpoint responde 403 e devolve o comando gRPC
     /// equivalente, que passa pelo RBAC. Ligue-se so onde isso for aceitavel.
     pub rest_allow_erasure: bool,
+    /// Serve o painel em `http://<rest_addr>/painel`: a situação da base, o
+    /// histórico de um documento e as provas, numa página. Só lê.
+    pub panel: bool,
     /// Periodic view-checkpoint interval in seconds (fast boot): bounds the
     /// tail a crash-boot has to replay. `0` = checkpoint only at boot and on
     /// graceful shutdown. Default 300.
@@ -656,9 +769,70 @@ pub struct HeraclitusConfig {
     /// cluster e as escritas passam pelo líder. Requer a feature `replication`
     /// no `heraclitus-server` (sem ela o campo é ignorado com um aviso).
     pub replication: Option<ReplicationConfig>,
+    /// Módulos opcionais ligados, por nome. Vazio (o default) = só o núcleo.
+    /// Mudar a lista exige reiniciar; ao ligar um módulo, os índices dele são
+    /// construídos a partir do log.
+    pub modules: Vec<Module>,
+    /// Onde fica a chave que assina o estado do log. `None` = `data_dir/signing`.
+    /// Quem consegue ler esta pasta consegue assinar como o servidor: num sistema
+    /// a sério, ponha-a noutro disco, com outras permissões.
+    pub signing_dir: Option<PathBuf>,
+    /// O fuso das datas escritas sem fuso, em consultas e em `valid_from`/
+    /// `valid_to`: `Z` (o default) ou um deslocamento como `-03:00`. Não segue o
+    /// horário de verão; onde ele existe, escreva o fuso em cada data.
+    pub default_utc_offset: String,
     /// SPEC-0045 Fase 0 — plano de segurança derivado, desligado por omissão.
     /// O host pode iniciar o Sentinel sem alterar o caminho de append.
     pub sentinel: SentinelConfig,
+}
+
+/// Um módulo opcional do servidor. O núcleo (gravar, consultar, provar, `WHY`,
+/// `AS OF`) não depende de nenhum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Module {
+    /// Busca por texto e por vetores: `RECALL`, `NEAREST`, `FUSE`.
+    Search,
+    /// Grafo temporal de relações e resolução de entidades.
+    Graph,
+    /// Operações de segurança: Sentinel, saúde de telemetria, casos.
+    Soc,
+    /// Registro de agentes de IA e o gateway que os observa.
+    Agent,
+}
+
+impl Module {
+    pub const ALL: [Module; 4] = [Module::Search, Module::Graph, Module::Soc, Module::Agent];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Module::Search => "search",
+            Module::Graph => "graph",
+            Module::Soc => "soc",
+            Module::Agent => "agent",
+        }
+    }
+}
+
+impl std::fmt::Display for Module {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Module {
+    type Err = HeraclitusError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Module::ALL
+            .into_iter()
+            .find(|m| m.as_str() == s.trim().to_ascii_lowercase())
+            .ok_or_else(|| {
+                HeraclitusError::Config(format!(
+                    "módulo desconhecido `{}`; os que existem são search, graph, soc e agent",
+                    s.trim()
+                ))
+            })
+    }
 }
 
 /// Transporte de rede do consenso raft (SPEC-015/021). Ambos correm os mesmos
@@ -676,7 +850,7 @@ pub enum RaftTransport {
 
 /// Configuração de um nó no cluster de consenso (SPEC-015/021).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReplicationConfig {
     /// Id deste nó (único no cluster).
     pub node_id: u64,
@@ -687,6 +861,7 @@ pub struct ReplicationConfig {
     /// `validate_security` recusa a combinação insegura.
     pub raft_addr: String,
     /// Todos os membros do cluster (incluindo este): `node_id -> raft_addr`.
+    #[serde(deserialize_with = "membros")]
     pub peers: std::collections::BTreeMap<u64, String>,
     /// Se `true`, este nó inicializa o cluster (semente). Exatamente UM nó deve
     /// ter `bootstrap = true` num arranque de raiz; os outros esperam para serem
@@ -708,6 +883,19 @@ pub struct ReplicationConfig {
     /// Nome DNS/SAN esperado nos certificados dos pares. Vazio usa o host do
     /// endereço anunciado pelo membro.
     pub tls_server_name: String,
+}
+
+/// Em TOML a chave de uma tabela é sempre texto, e um id numérico não se lia: a
+/// secção `[replication]` só se conseguia escrever por variáveis de ambiente.
+fn membros<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, String>, D::Error> {
+    BTreeMap::<String, String>::deserialize(d)?
+        .into_iter()
+        .map(|(id, addr)| {
+            id.parse()
+                .map(|id| (id, addr))
+                .map_err(|_| serde::de::Error::custom(format!("{id:?} não é o id de um nó")))
+        })
+        .collect()
 }
 
 impl Default for ReplicationConfig {
@@ -752,6 +940,10 @@ impl Default for HeraclitusConfig {
             // O valor da SPEC-0073 §16.
             v6_lakehouse_export_batch_rows: 8_192,
             v6_packing_interval_secs: 30,
+            v6_seal_interval_secs: 3_600,
+            scrub_interval_secs: 86_400,
+            scrub_records_per_sec: 20_000,
+            client_limits: ClientLimits::default(),
             v6_gc_interval_secs: 300,
             v6_gc_keep_manifests: 3,
             v6_hrki_interval_secs: 45,
@@ -761,6 +953,7 @@ impl Default for HeraclitusConfig {
             distill_interval_secs: 0,
             auth_token: None,
             access_credentials: Vec::new(),
+            credentials_file: None,
             tls_cert_path: None,
             tls_key_path: None,
             tls_client_ca_path: None,
@@ -768,6 +961,7 @@ impl Default for HeraclitusConfig {
             rest_basic_auth: None,
             rest_cors_origins: Vec::new(),
             rest_allow_erasure: false,
+            panel: false,
             checkpoint_interval_secs: 300,
             audit_queries: false,
             audit_admin: true,
@@ -787,6 +981,9 @@ impl Default for HeraclitusConfig {
             flight_addr: None,
             telemetry_interval_secs: 0,
             replication: None,
+            modules: Vec::new(),
+            signing_dir: None,
+            default_utc_offset: "Z".into(),
             sentinel: SentinelConfig::default(),
         }
     }
@@ -804,14 +1001,119 @@ fn read_single_line_secret(path: &str, label: &str) -> Result<String, Heraclitus
     Ok(secret.to_owned())
 }
 
-fn parse_strict_bool(name: &str, value: &str) -> Result<bool, HeraclitusError> {
-    match value {
+/// Interruptor vindo do ambiente: ou se percebe, ou é erro de arranque.
+pub fn parse_strict_bool(name: &str, value: &str) -> Result<bool, HeraclitusError> {
+    match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Ok(true),
         "0" | "false" | "off" | "no" => Ok(false),
         _ => Err(HeraclitusError::Config(format!(
             "{name} deve ser true/false (ou 1/0; on/off; yes/no), veio `{value}`"
         ))),
     }
+}
+
+/// Lê `nome` do ambiente para `destino`.
+///
+/// Um valor que não se percebe é um erro de arranque, nunca um aviso: a
+/// alternativa era `HERACLITUS_ENCRYPTION=sim` deixar a base em claro sem dizer
+/// nada. Vazio conta como ausente, que é o que `VAR=` significa num compose.
+fn env_num<T>(nome: &str, destino: &mut T) -> Result<(), HeraclitusError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    if let Some(v) = env_valor(nome) {
+        *destino = v
+            .parse()
+            .map_err(|e| HeraclitusError::Config(format!("{nome} inválido ({v:?}): {e}")))?;
+    }
+    Ok(())
+}
+
+/// Como [`env_num`], para um interruptor.
+fn env_bool(nome: &str, destino: &mut bool) -> Result<(), HeraclitusError> {
+    if let Some(v) = env_valor(nome) {
+        *destino = parse_strict_bool(nome, &v)?;
+    }
+    Ok(())
+}
+
+fn env_valor(nome: &str) -> Option<String> {
+    std::env::var(nome)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Lê e valida um ficheiro de credenciais. É o mesmo caminho no arranque e na
+/// recarga em marcha, para os dois recusarem exactamente o mesmo.
+pub fn ler_credenciais(path: &std::path::Path) -> Result<Vec<AccessCredential>, HeraclitusError> {
+    let falha =
+        |e: String| HeraclitusError::Config(format!("credentials file {}: {e}", path.display()));
+    let raw = std::fs::read_to_string(path).map_err(|e| falha(e.to_string()))?;
+    let lidas: Vec<AccessCredential> =
+        serde_json::from_str(&raw).map_err(|e| falha(e.to_string()))?;
+    validar_credenciais(&lidas)?;
+    Ok(lidas)
+}
+
+fn validar_credenciais(credenciais: &[AccessCredential]) -> Result<(), HeraclitusError> {
+    let invalid = |message: String| HeraclitusError::Config(message);
+    let mut principals = std::collections::BTreeSet::new();
+    let mut token_hashes = std::collections::BTreeSet::new();
+    for cred in credenciais {
+        if cred.principal.trim().is_empty() || !principals.insert(&cred.principal) {
+            return Err(invalid(format!(
+                "principal RBAC vazio ou duplicado: {:?}",
+                cred.principal
+            )));
+        }
+        if cred.roles.is_empty()
+            || cred.token_blake3.len() != 64
+            || !cred.token_blake3.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(invalid(format!(
+                "credencial RBAC inválida para {} (roles e token_blake3)",
+                cred.principal
+            )));
+        }
+        if let Some(scopes) = &cred.scopes {
+            let quem = &cred.principal;
+            if cred
+                .roles
+                .iter()
+                .any(|r| matches!(r, AccessRole::Auditor | AccessRole::Admin))
+            {
+                return Err(invalid(format!(
+                    "a credencial {quem} tem scopes e papel de auditor ou admin; esses papéis \
+                     abrangem a base inteira"
+                )));
+            }
+            // Um alcance vazio não limitaria nada, ou limitaria tudo, conforme
+            // quem o lesse. Tem de se escrever o que se quer.
+            let vazio = |s: &AccessScope| {
+                s.0.is_empty()
+                    || s.0.iter().any(|(k, v)| {
+                        k.trim().is_empty()
+                            || k.starts_with("__heraclitus_")
+                            || v.valores().is_empty()
+                            || v.valores().iter().any(|v| v.trim().is_empty())
+                    })
+            };
+            if scopes.is_empty() || scopes.iter().any(vazio) {
+                return Err(invalid(format!(
+                    "a credencial {quem} tem scopes vazio ou incompleto; indique atributos e \
+                     valores, ou apague o campo para não limitar"
+                )));
+            }
+        }
+        if !token_hashes.insert(cred.token_blake3.to_ascii_lowercase()) {
+            return Err(invalid(
+                "duas credenciais RBAC não podem compartilhar o mesmo token".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Validação sintática barata de um OID decimal pontuado.
@@ -842,12 +1144,60 @@ fn oid_decimal_valido(value: &str) -> bool {
 }
 
 impl HeraclitusConfig {
+    /// Lê [`Self::default_utc_offset`](HeraclitusConfig#structfield.default_utc_offset).
+    pub fn fuso(&self) -> Result<crate::data::Fuso, HeraclitusError> {
+        crate::data::Fuso::ler(self.default_utc_offset.trim()).ok_or_else(|| {
+            HeraclitusError::Config(format!(
+                "default_utc_offset = {:?} não é um fuso: use Z ou um deslocamento como -03:00",
+                self.default_utc_offset
+            ))
+        })
+    }
+
+    /// Ver [`Self::signing_dir`](HeraclitusConfig#structfield.signing_dir).
+    pub fn signing_dir(&self) -> PathBuf {
+        self.signing_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("signing"))
+    }
+
+    /// Uma chave que não existe é recusada: `encryption_at_rst = true` passava em
+    /// silêncio e a base ficava em claro.
+    fn ler_toml(raw: &str) -> Result<Self, String> {
+        // Lidas pelo módulo de agentes, com os tipos dele, do mesmo ficheiro.
+        #[derive(Deserialize)]
+        struct DoModuloDeAgentes {
+            agent_black_box: Option<toml::Value>,
+            agent_gateway: Option<toml::Value>,
+        }
+        let erro = |e: toml::de::Error| {
+            // A lista das chaves todas não ajuda ninguém numa mensagem.
+            let t = e.to_string();
+            let corte = t.find(", expected one of").unwrap_or(t.len());
+            let mut t = t[..corte].to_string();
+            if t.contains("unknown field") {
+                t.push_str("; as chaves que existem estão em config.toml.example");
+            }
+            t
+        };
+        let outras: DoModuloDeAgentes = toml::from_str(raw).map_err(erro)?;
+        if outras.agent_black_box.is_none() && outras.agent_gateway.is_none() {
+            // Do texto, para o erro dizer a linha.
+            return toml::from_str(raw).map_err(erro);
+        }
+        let mut tabela: toml::Table = toml::from_str(raw).map_err(erro)?;
+        tabela.remove("agent_black_box");
+        tabela.remove("agent_gateway");
+        tabela.try_into().map_err(erro)
+    }
+
     /// Load from a TOML file, then apply environment overrides.
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, HeraclitusError> {
         let mut cfg = match path {
             Some(p) => {
                 let raw = std::fs::read_to_string(p)?;
-                toml::from_str(&raw).map_err(|e| HeraclitusError::Config(e.to_string()))?
+                Self::ler_toml(&raw)
+                    .map_err(|e| HeraclitusError::Config(format!("{}: {e}", p.display())))?
             }
             None => Self::default(),
         };
@@ -963,24 +1313,32 @@ impl HeraclitusConfig {
             self.rest_addr = v;
         }
         if let Ok(v) = std::env::var("HERACLITUS_FSYNC") {
-            if v == "always" {
-                self.fsync = FsyncPolicy::Always;
-            } else if let Some(ms) = v.strip_prefix("group_commit:") {
-                if let Ok(ms) = ms.parse() {
-                    self.fsync = FsyncPolicy::GroupCommit { interval_ms: ms };
+            let v = v.trim();
+            let ms = v
+                .strip_prefix("group_commit:")
+                .and_then(|ms| ms.parse().ok());
+            self.fsync = match (v, ms) {
+                ("", _) => self.fsync.clone(),
+                ("always", _) => FsyncPolicy::Always,
+                ("shared", _) => FsyncPolicy::Shared,
+                (_, Some(interval_ms)) => FsyncPolicy::GroupCommit { interval_ms },
+                _ => {
+                    return Err(HeraclitusError::Config(format!(
+                    "HERACLITUS_FSYNC deve ser shared, always ou group_commit:<ms>; recebido {v:?}"
+                )))
                 }
-            }
+            };
         }
         if let Ok(v) = std::env::var("HERACLITUS_AUTH_TOKEN") {
             self.auth_token = if v.is_empty() { None } else { Some(v) };
         }
         if let Ok(v) = std::env::var("HERACLITUS_CREDENTIALS_FILE") {
             if !v.is_empty() {
-                let raw = std::fs::read_to_string(&v)
-                    .map_err(|e| HeraclitusError::Config(format!("credentials file {v}: {e}")))?;
-                self.access_credentials = serde_json::from_str(&raw)
-                    .map_err(|e| HeraclitusError::Config(format!("credentials file {v}: {e}")))?;
+                self.credentials_file = Some(v.into());
             }
+        }
+        if let Some(path) = &self.credentials_file {
+            self.access_credentials = ler_credenciais(path)?;
         }
         if let Ok(v) = std::env::var("HERACLITUS_TLS_CERT") {
             self.tls_cert_path = (!v.is_empty()).then(|| PathBuf::from(v));
@@ -991,10 +1349,7 @@ impl HeraclitusConfig {
         if let Ok(v) = std::env::var("HERACLITUS_TLS_CLIENT_CA") {
             self.tls_client_ca_path = (!v.is_empty()).then(|| PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("HERACLITUS_PRODUCTION") {
-            self.production_mode =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
+        env_bool("HERACLITUS_PRODUCTION", &mut self.production_mode)?;
         let inline_rest_auth = std::env::var("HERACLITUS_REST_AUTH")
             .ok()
             .filter(|value| !value.is_empty());
@@ -1025,49 +1380,35 @@ impl HeraclitusConfig {
                 .filter(|s| !s.is_empty())
                 .collect();
         }
-        if let Ok(v) = std::env::var("HERACLITUS_REST_ALLOW_ERASURE") {
-            self.rest_allow_erasure =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_CHECKPOINT_INTERVAL") {
-            if let Ok(s) = v.parse() {
-                self.checkpoint_interval_secs = s;
-            }
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_AUDIT_QUERIES") {
-            self.audit_queries =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_AUDIT_ADMIN") {
-            self.audit_admin =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_ENCRYPTION") {
-            self.encryption_at_rest =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE") {
-            self.compliance_enabled =
-                matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_INTERVAL") {
-            if let Ok(s) = v.parse() {
-                self.compliance_interval_secs = s;
-            }
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_STEP") {
-            if let Ok(s) = v.parse() {
-                self.compliance_min_lsn_step = s;
-            }
-        }
+        env_bool(
+            "HERACLITUS_REST_ALLOW_ERASURE",
+            &mut self.rest_allow_erasure,
+        )?;
+        env_bool("HERACLITUS_PANEL", &mut self.panel)?;
+        env_num("HERACLITUS_SEGMENT_MAX_BYTES", &mut self.segment_max_bytes)?;
+        env_num(
+            "HERACLITUS_CHECKPOINT_INTERVAL",
+            &mut self.checkpoint_interval_secs,
+        )?;
+        env_bool("HERACLITUS_AUDIT_QUERIES", &mut self.audit_queries)?;
+        env_bool("HERACLITUS_AUDIT_ADMIN", &mut self.audit_admin)?;
+        env_bool("HERACLITUS_ENCRYPTION", &mut self.encryption_at_rest)?;
+        env_bool("HERACLITUS_COMPLIANCE", &mut self.compliance_enabled)?;
+        env_num(
+            "HERACLITUS_COMPLIANCE_INTERVAL",
+            &mut self.compliance_interval_secs,
+        )?;
+        env_num(
+            "HERACLITUS_COMPLIANCE_STEP",
+            &mut self.compliance_min_lsn_step,
+        )?;
         if let Ok(v) = std::env::var("HERACLITUS_FLIGHT_ADDR") {
             self.flight_addr = if v.is_empty() { None } else { Some(v) };
         }
-        if let Ok(v) = std::env::var("HERACLITUS_TELEMETRY_INTERVAL") {
-            if let Ok(s) = v.parse() {
-                self.telemetry_interval_secs = s;
-            }
-        }
+        env_num(
+            "HERACLITUS_TELEMETRY_INTERVAL",
+            &mut self.telemetry_interval_secs,
+        )?;
         if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_ENABLED") {
             self.sentinel.enabled = parse_strict_bool("HERACLITUS_SENTINEL_ENABLED", &v)?;
             if !self.sentinel.enabled {
@@ -1091,120 +1432,106 @@ impl HeraclitusConfig {
             };
             self.sentinel.enabled = self.sentinel.mode != SentinelMode::Disabled;
         }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_QUEUE_CAPACITY") {
-            self.sentinel.queue_capacity = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_QUEUE_CAPACITY deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_WORKERS") {
-            self.sentinel.worker_threads = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_WORKERS deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_PIPELINE_VERSION") {
-            self.sentinel.pipeline_version = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_PIPELINE_VERSION deve ser inteiro: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_CATCH_UP_BATCH") {
-            self.sentinel.catch_up_batch = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_CATCH_UP_BATCH deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L1_ENABLED") {
-            self.sentinel.l1.enabled = parse_strict_bool("HERACLITUS_SENTINEL_L1_ENABLED", &v)?;
-        }
+        env_num(
+            "HERACLITUS_SENTINEL_QUEUE_CAPACITY",
+            &mut self.sentinel.queue_capacity,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_WORKERS",
+            &mut self.sentinel.worker_threads,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_PIPELINE_VERSION",
+            &mut self.sentinel.pipeline_version,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_CATCH_UP_BATCH",
+            &mut self.sentinel.catch_up_batch,
+        )?;
+        env_bool(
+            "HERACLITUS_SENTINEL_L1_ENABLED",
+            &mut self.sentinel.l1.enabled,
+        )?;
         if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L1_RULES_PATH") {
             if !v.trim().is_empty() {
                 self.sentinel.l1.rules_path = Some(PathBuf::from(v));
             }
         }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L2_ENABLED") {
-            self.sentinel.l2.enabled = parse_strict_bool("HERACLITUS_SENTINEL_L2_ENABLED", &v)?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L2_MINIMUM_SUPPORT") {
-            self.sentinel.l2.minimum_support = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_L2_MINIMUM_SUPPORT deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L2_LEARNING_DELAY_EVENTS") {
-            self.sentinel.l2.learning_delay_events = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_L2_LEARNING_DELAY_EVENTS deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L2_SHADOW_ONLY") {
-            self.sentinel.l2.shadow_only =
-                parse_strict_bool("HERACLITUS_SENTINEL_L2_SHADOW_ONLY", &v)?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L2_SUSPICIOUS_SEVERITY") {
-            self.sentinel.l2.suspicious_severity = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_L2_SUSPICIOUS_SEVERITY deve ser inteiro entre 0 e 10: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L3_ENABLED") {
-            self.sentinel.l3.enabled = parse_strict_bool("HERACLITUS_SENTINEL_L3_ENABLED", &v)?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_SENTINEL_L3_MAX_GRAPH_HOPS") {
-            self.sentinel.l3.max_graph_hops = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_SENTINEL_L3_MAX_GRAPH_HOPS deve ser inteiro positivo: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_TIER_COMPACTION_INTERVAL") {
-            if let Ok(s) = v.parse() {
-                self.tier_compaction_interval_secs = s;
-            }
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_PACKING_INTERVAL") {
-            self.v6_packing_interval_secs = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_PACKING_INTERVAL deve ser inteiro em segundos: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_GC_INTERVAL") {
-            self.v6_gc_interval_secs = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_GC_INTERVAL deve ser inteiro em segundos: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_GC_KEEP_MANIFESTS") {
-            self.v6_gc_keep_manifests = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_GC_KEEP_MANIFESTS deve ser inteiro: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_HRKI_INTERVAL") {
-            self.v6_hrki_interval_secs = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_HRKI_INTERVAL deve ser inteiro em segundos: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_LAKEHOUSE_INTERVAL") {
-            self.v6_lakehouse_interval_secs = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_LAKEHOUSE_INTERVAL deve ser inteiro em segundos: {e}"
-                ))
-            })?;
-        }
+        env_bool(
+            "HERACLITUS_SENTINEL_L2_ENABLED",
+            &mut self.sentinel.l2.enabled,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_L2_MINIMUM_SUPPORT",
+            &mut self.sentinel.l2.minimum_support,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_L2_LEARNING_DELAY_EVENTS",
+            &mut self.sentinel.l2.learning_delay_events,
+        )?;
+        env_bool(
+            "HERACLITUS_SENTINEL_L2_SHADOW_ONLY",
+            &mut self.sentinel.l2.shadow_only,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_L2_SUSPICIOUS_SEVERITY",
+            &mut self.sentinel.l2.suspicious_severity,
+        )?;
+        env_bool(
+            "HERACLITUS_SENTINEL_L3_ENABLED",
+            &mut self.sentinel.l3.enabled,
+        )?;
+        env_num(
+            "HERACLITUS_SENTINEL_L3_MAX_GRAPH_HOPS",
+            &mut self.sentinel.l3.max_graph_hops,
+        )?;
+        env_num(
+            "HERACLITUS_TIER_COMPACTION_INTERVAL",
+            &mut self.tier_compaction_interval_secs,
+        )?;
+        env_num(
+            "HERACLITUS_V6_PACKING_INTERVAL",
+            &mut self.v6_packing_interval_secs,
+        )?;
+        env_num(
+            "HERACLITUS_V6_SEAL_INTERVAL",
+            &mut self.v6_seal_interval_secs,
+        )?;
+        env_num("HERACLITUS_SCRUB_INTERVAL", &mut self.scrub_interval_secs)?;
+        env_num(
+            "HERACLITUS_SCRUB_RECORDS_PER_SEC",
+            &mut self.scrub_records_per_sec,
+        )?;
+        env_num(
+            "HERACLITUS_MAX_CONNECTIONS",
+            &mut self.client_limits.max_connections,
+        )?;
+        env_num(
+            "HERACLITUS_MAX_CONNECTIONS_PER_IP",
+            &mut self.client_limits.max_connections_per_ip,
+        )?;
+        env_num(
+            "HERACLITUS_MAX_IN_FLIGHT",
+            &mut self.client_limits.max_in_flight,
+        )?;
+        env_num(
+            "HERACLITUS_REQUESTS_PER_SECOND",
+            &mut self.client_limits.requests_per_second,
+        )?;
+        env_num("HERACLITUS_REQUEST_BURST", &mut self.client_limits.burst)?;
+        env_num("HERACLITUS_V6_GC_INTERVAL", &mut self.v6_gc_interval_secs)?;
+        env_num(
+            "HERACLITUS_V6_GC_KEEP_MANIFESTS",
+            &mut self.v6_gc_keep_manifests,
+        )?;
+        env_num(
+            "HERACLITUS_V6_HRKI_INTERVAL",
+            &mut self.v6_hrki_interval_secs,
+        )?;
+        env_num(
+            "HERACLITUS_V6_LAKEHOUSE_INTERVAL",
+            &mut self.v6_lakehouse_interval_secs,
+        )?;
         if let Ok(v) = std::env::var("HERACLITUS_V6_LAKEHOUSE_PATH") {
             if !v.is_empty() {
                 self.v6_lakehouse_path = v;
@@ -1215,32 +1542,41 @@ impl HeraclitusConfig {
                 self.v6_lakehouse_table = v;
             }
         }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_HRKI_BLOOM_FPR") {
-            self.v6_hrki_bloom_fpr = v.parse().map_err(|e| {
-                HeraclitusError::Config(format!(
-                    "HERACLITUS_V6_HRKI_BLOOM_FPR deve ser número: {e}"
-                ))
-            })?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_HRKI_INDEX_AGENT_ID") {
-            self.v6_hrki_index_agent_id =
-                parse_strict_bool("HERACLITUS_V6_HRKI_INDEX_AGENT_ID", &v)?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_V6_HRKI_INDEX_SESSION_ID") {
-            self.v6_hrki_index_session_id =
-                parse_strict_bool("HERACLITUS_V6_HRKI_INDEX_SESSION_ID", &v)?;
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_DISTILL_INTERVAL") {
-            if let Ok(s) = v.parse() {
-                self.distill_interval_secs = s;
-            }
-        }
+        env_num("HERACLITUS_V6_HRKI_BLOOM_FPR", &mut self.v6_hrki_bloom_fpr)?;
+        env_bool(
+            "HERACLITUS_V6_HRKI_INDEX_AGENT_ID",
+            &mut self.v6_hrki_index_agent_id,
+        )?;
+        env_bool(
+            "HERACLITUS_V6_HRKI_INDEX_SESSION_ID",
+            &mut self.v6_hrki_index_session_id,
+        )?;
+        env_num(
+            "HERACLITUS_DISTILL_INTERVAL",
+            &mut self.distill_interval_secs,
+        )?;
         if let Ok(v) = std::env::var("HERACLITUS_COLD_TIER_PATH") {
             if !v.is_empty() {
                 self.cold_tier_path = PathBuf::from(v);
             }
         }
         self.apply_replication_env()?;
+        if let Some(fuso) = env_valor("HERACLITUS_DEFAULT_UTC_OFFSET") {
+            self.default_utc_offset = fuso;
+        }
+        if let Some(dir) = env_valor("HERACLITUS_SIGNING_DIR") {
+            self.signing_dir = Some(dir.into());
+        }
+        if let Some(lista) = env_valor("HERACLITUS_MODULES") {
+            self.modules = match lista.trim() {
+                "none" => Vec::new(),
+                lista => lista
+                    .split(',')
+                    .filter(|m| !m.trim().is_empty())
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()?,
+            };
+        }
         if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_TSA_URL") {
             if !v.is_empty() {
                 // O modo vem do ESQUEMA, não é fixo em "http". Antes, pôr um
@@ -1271,15 +1607,16 @@ impl HeraclitusConfig {
                 self.compliance_crl_dir = Some(PathBuf::from(v));
             }
         }
-        if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_CRL_MAX_STALENESS") {
-            if let Ok(n) = v.parse::<u64>() {
-                self.compliance_crl_max_staleness_secs = n;
-            }
-        }
-        if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_CRL_ALLOW_NO_NEXT_UPDATE") {
-            self.compliance_crl_exigir_next_update =
-                !matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
-        }
+        env_num(
+            "HERACLITUS_COMPLIANCE_CRL_MAX_STALENESS",
+            &mut self.compliance_crl_max_staleness_secs,
+        )?;
+        let mut sem_next_update = !self.compliance_crl_exigir_next_update;
+        env_bool(
+            "HERACLITUS_COMPLIANCE_CRL_ALLOW_NO_NEXT_UPDATE",
+            &mut sem_next_update,
+        )?;
+        self.compliance_crl_exigir_next_update = !sem_next_update;
         if let Ok(v) = std::env::var("HERACLITUS_COMPLIANCE_TSA_POLICY") {
             if !v.is_empty() {
                 self.compliance_tsa_policy = v;
@@ -1293,6 +1630,11 @@ impl HeraclitusConfig {
 
     pub fn validate_security(&self) -> Result<(), HeraclitusError> {
         let invalid = |message: String| HeraclitusError::Config(message);
+        if self.sentinel.enabled && !self.modules.contains(&Module::Soc) {
+            return Err(invalid(
+                "sentinel.enabled=true exige o módulo soc: acrescente \"soc\" a `modules`".into(),
+            ));
+        }
         if self.sentinel.enabled && self.sentinel.mode == SentinelMode::Disabled {
             return Err(invalid(
                 "sentinel.enabled=true exige sentinel.mode diferente de disabled".into(),
@@ -1417,30 +1759,7 @@ impl HeraclitusConfig {
                 "auth_token legado deve conter ao menos 32 bytes aleatórios".into(),
             ));
         }
-        let mut principals = std::collections::BTreeSet::new();
-        let mut token_hashes = std::collections::BTreeSet::new();
-        for cred in &self.access_credentials {
-            if cred.principal.trim().is_empty() || !principals.insert(&cred.principal) {
-                return Err(invalid(format!(
-                    "principal RBAC vazio ou duplicado: {:?}",
-                    cred.principal
-                )));
-            }
-            if cred.roles.is_empty()
-                || cred.token_blake3.len() != 64
-                || !cred.token_blake3.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(invalid(format!(
-                    "credencial RBAC inválida para {} (roles e token_blake3)",
-                    cred.principal
-                )));
-            }
-            if !token_hashes.insert(cred.token_blake3.to_ascii_lowercase()) {
-                return Err(invalid(
-                    "duas credenciais RBAC não podem compartilhar o mesmo token".into(),
-                ));
-            }
-        }
+        validar_credenciais(&self.access_credentials)?;
 
         let grpc: std::net::SocketAddr = self
             .grpc_addr
@@ -1466,15 +1785,26 @@ impl HeraclitusConfig {
             // falta_fazer.md:197-202, conferido em 2026-10-02: a máquina de
             // estados do raft grava o `sm_meta` (com fsync) logo a seguir a
             // aplicar os episódios, ASSUMINDO que estes já estão em disco
-            // (heraclitus-raft consensus.rs, `apply`). Sob GroupCommit — o
-            // default — um crash na janela deixa o meta à frente do log e o nó
+            // (heraclitus-raft consensus.rs, `apply`). Sob GroupCommit um
+            // crash na janela deixa o meta à frente do log e o nó
             // recusa arrancar ("state-machine à frente do log"). Era uma
             // configuração aceite que só falhava no pior momento.
-            if !matches!(self.fsync, FsyncPolicy::Always) {
+            if matches!(self.fsync, FsyncPolicy::GroupCommit { .. }) {
                 return Err(invalid(
-                    "replicação (raft) exige fsync = always: a máquina de estados grava o \
+                    "replicação (raft) exige fsync = shared ou always: a máquina de estados grava o \
                      meta assumindo os episódios já em disco; com group_commit um crash \
                      deixa o nó sem arrancar"
+                        .into(),
+                ));
+            }
+            // O diário e os snapshots do consenso guardam os registos em claro, e
+            // destruir a chave de um titular só tem efeito no nó que recebe o
+            // pedido. Aceitar as duas coisas juntas prometia o que não se cumpre.
+            if self.encryption_at_rest {
+                return Err(invalid(
+                    "replicação e cifra em repouso ainda não funcionam juntas: o diário do \
+                     consenso guarda os registros em claro. Desligue uma das duas, ou cifre o \
+                     disco por fora do banco e mantenha encryption_at_rest = false"
                         .into(),
                 ));
             }
@@ -1503,8 +1833,8 @@ impl HeraclitusConfig {
         }
 
         if self.production_mode {
-            if !matches!(self.fsync, FsyncPolicy::Always) {
-                return Err(invalid("produção exige fsync = always".into()));
+            if matches!(self.fsync, FsyncPolicy::GroupCommit { .. }) {
+                return Err(invalid("produção exige fsync = shared ou always".into()));
             }
             if !self.encryption_at_rest || !self.audit_queries || !self.audit_admin {
                 return Err(invalid(
@@ -1730,6 +2060,7 @@ max_graph_hops = 6
         cfg.sentinel.l3.enabled = true;
         assert!(cfg.validate_security().is_err());
 
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.l3.max_graph_hops = 0;
@@ -1746,6 +2077,7 @@ max_graph_hops = 6
         cfg.sentinel.l2.enabled = true;
         assert!(cfg.validate_security().is_err());
 
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.l2.minimum_support = 0;
@@ -1770,6 +2102,7 @@ max_graph_hops = 6
         // oposto do que a §12 promete. O tecto aqui é a outra metade: transforma
         // o erro de configuração numa recusa que diz qual é o campo.
         let mut cfg = HeraclitusConfig::default();
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Observe;
         cfg.sentinel.threat.enabled = true;
@@ -1789,6 +2122,7 @@ max_graph_hops = 6
     #[test]
     fn autonomous_mode_is_not_a_configuration_bypass() {
         let mut cfg = HeraclitusConfig::default();
+        cfg.modules.push(Module::Soc);
         cfg.sentinel.enabled = true;
         cfg.sentinel.mode = SentinelMode::Autonomous;
         let error = cfg.validate_security().unwrap_err().to_string();
@@ -1910,7 +2244,7 @@ max_graph_hops = 6
             ..Default::default()
         };
         let erro = cfg.validate_security().unwrap_err().to_string();
-        assert!(erro.contains("fsync = always"), "{erro}");
+        assert!(erro.contains("fsync = shared ou always"), "{erro}");
 
         cfg.fsync = FsyncPolicy::Always;
         cfg.validate_security().unwrap();
@@ -1936,11 +2270,13 @@ max_graph_hops = 6
             principal: "operator".into(),
             token_blake3: "a".repeat(64),
             roles: vec![AccessRole::Admin],
+            scopes: None,
         });
         cfg.access_credentials.push(AccessCredential {
             principal: "forge".into(),
             token_blake3: "b".repeat(64),
             roles: vec![AccessRole::Writer],
+            scopes: None,
         });
         // O MODO manda, não o esquema do URL: `mode=http` com um URL `https://`
         // continua a ser o cliente em claro, e é recusado.
@@ -2021,31 +2357,111 @@ max_graph_hops = 6
 
 #[cfg(test)]
 mod testes_config_de_referencia {
-    /// A configuracao de referencia que o repositorio DISTRIBUI tem de parsear.
-    ///
-    /// Descoberto pelo gate operacional de Linux (SPEC-0072 §31), que arrancou
-    /// um servidor a serio com uma config escrita a partir do exemplo e recebeu:
-    ///
-    ///   invalid type: string "always", expected internally tagged enum FsyncPolicy
-    ///
-    /// O `packaging/heraclitus.toml` tinha `fsync = "always"`. O `FsyncPolicy` e
-    /// `#[serde(tag = "mode")]`, portanto a forma correcta e uma tabela. O
-    /// ficheiro estava errado desde que foi escrito, e nada o lia: nenhum teste
-    /// carregava o exemplo, e a unit do systemd nem sequer passa um ficheiro de
-    /// configuracao ao servidor. Um exemplo que nao parseia e pior do que
-    /// nenhum — quem o copia perde tempo a descobrir que a culpa nao e dele.
-    #[test]
-    fn o_exemplo_distribuido_parseia() {
-        let caminho = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packaging/heraclitus.toml");
-        let texto = std::fs::read_to_string(&caminho)
-            .unwrap_or_else(|e| panic!("{}: {e}", caminho.display()));
-        match toml::from_str::<crate::config::HeraclitusConfig>(&texto) {
-            Ok(_) => {}
-            Err(erro) => panic!(
-                "packaging/heraclitus.toml nao parseia: {erro}\n\
-                 Um exemplo que nao carrega e pior do que nenhum."
-            ),
+    use super::HeraclitusConfig;
+
+    fn do_repositorio(f: &str) -> String {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(f);
+        std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+    }
+
+    fn chaves(t: &toml::Table, antes: &str, todas: &mut std::collections::BTreeSet<String>) {
+        for (k, v) in t {
+            todas.insert(format!("{antes}{k}"));
+            if let toml::Value::Table(t) = v {
+                chaves(t, &format!("{antes}{k}."), todas);
+            }
         }
+    }
+
+    /// O `packaging/heraclitus.toml` chegou a ter um valor que não se lia, e
+    /// ninguém dava por isso.
+    #[test]
+    fn as_configuracoes_distribuidas_leem_se() {
+        let c = HeraclitusConfig::ler_toml(&do_repositorio("packaging/heraclitus.toml")).unwrap();
+        assert!(c.encryption_at_rest && !c.panel && c.credentials_file.is_some());
+        HeraclitusConfig::ler_toml(&do_repositorio("heraclitus.test.toml")).unwrap();
+        HeraclitusConfig::ler_toml(&do_repositorio(
+            "qa/qualification/configs/reference-loopback.toml",
+        ))
+        .unwrap();
+    }
+
+    /// O exemplo diz que traz todas as chaves com o valor por omissão: tem de ser
+    /// verdade, e as que não têm valor por omissão têm de ser válidas também.
+    #[test]
+    fn o_exemplo_tem_todas_as_chaves_e_os_valores_por_omissao() {
+        let texto = do_repositorio("config.toml.example");
+        let como_esta = HeraclitusConfig::ler_toml(&texto).unwrap();
+        let omissao = toml::Table::try_from(HeraclitusConfig::default()).unwrap();
+        let lida: toml::Table = toml::from_str(&texto).unwrap();
+        assert_eq!(toml::Table::try_from(como_esta).unwrap(), omissao);
+        let (mut na_base, mut no_exemplo) = Default::default();
+        chaves(&omissao, "", &mut na_base);
+        chaves(&lida, "", &mut no_exemplo);
+        assert_eq!(no_exemplo, na_base);
+
+        // `# chave = valor` é uma chave sem valor por omissão; o resto é texto.
+        let descomentado: String = texto
+            .lines()
+            .map(|l| match l.strip_prefix("# ") {
+                Some(r)
+                    if r.starts_with('[')
+                        || r.split_once(" = ").is_some_and(|(k, _)| {
+                            !k.is_empty()
+                                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        }) =>
+                {
+                    format!("{r}\n")
+                }
+                _ => format!("{l}\n"),
+            })
+            .collect();
+        let tudo = HeraclitusConfig::ler_toml(&descomentado).unwrap();
+        let com_tudo = format!("{tudo:?}");
+        assert!(
+            !com_tudo.contains(": None"),
+            "falta uma chave opcional: {com_tudo}"
+        );
+    }
+
+    #[test]
+    fn uma_chave_que_nao_existe_impede_o_arranque() {
+        for (mau, diz) in [
+            ("encryption_at_rst = true", "encryption_at_rst"),
+            ("[client_limits]\nmax = 1", "max"),
+            ("[replication]\nnode = 1", "node"),
+            ("[sentinel.l1]\nregras = 1", "regras"),
+            ("[agent_gateway]\nenabled = false\n[outra]\nx = 1", "outra"),
+            (
+                "[[access_credentials]]\nprincipal = \"a\"\ntoken_blake3 = \"x\"\nroles = []\nscope = []",
+                "scope",
+            ),
+        ] {
+            let e = HeraclitusConfig::ler_toml(mau).unwrap_err();
+            assert!(e.contains(diz) && !e.contains("expected one of"), "{e}");
+        }
+        HeraclitusConfig::ler_toml("panel = true\n[agent_gateway]\nenabled = false").unwrap();
+    }
+
+    /// `HERACLITUS_ENCRYPTION=sim` deixava a cifra desligada sem dizer nada.
+    #[test]
+    fn um_valor_de_ambiente_que_nao_se_percebe_impede_o_arranque() {
+        use super::{env_bool, env_num};
+        let n = "HERACLITUS_TESTE_VALOR_ESTRITO";
+        let (mut b, mut u) = (false, 7u64);
+        std::env::set_var(n, "sim");
+        assert!(env_bool(n, &mut b).is_err() && env_num(n, &mut u).is_err());
+        std::env::set_var(n, " ON ");
+        env_bool(n, &mut b).unwrap();
+        std::env::set_var(n, "300 ");
+        env_num(n, &mut u).unwrap();
+        // `VAR=` num compose é ausência, não `false`.
+        std::env::set_var(n, "");
+        env_bool(n, &mut b).unwrap();
+        env_num(n, &mut u).unwrap();
+        assert_eq!((b, u), (true, 300));
+        std::env::remove_var(n);
     }
 }

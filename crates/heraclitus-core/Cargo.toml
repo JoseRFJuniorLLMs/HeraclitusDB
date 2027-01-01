@@ -14,5 +14,11 @@ thiserror = { workspace = true }
 ulid = { workspace = true }
 toml = { workspace = true }
 
+[features]
+# Troca o disco, o relógio e o acaso por uma máquina inventada que obedece a uma
+# semente (ver `mundo`). Só o `heraclitus-sim` a liga; nunca entra num binário
+# que se entrega.
+simulacao = []
+
 [dev-dependencies]
 tempfile = { workspace = true }

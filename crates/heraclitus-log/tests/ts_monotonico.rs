@@ -56,7 +56,7 @@ fn ts_monotonico_por_lsn_sob_concorrencia() {
             prev = e.ts_hlc;
         }
         eprintln!(
-            "tentativa {tentativa}: {} registos, {inversoes} inversoes de ts por LSN",
+            "tentativa {tentativa}: {} registros, {inversoes} inversoes de ts por LSN",
             all.len()
         );
         assert_eq!(

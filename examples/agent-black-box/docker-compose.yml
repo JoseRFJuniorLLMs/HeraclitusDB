@@ -12,16 +12,17 @@
 
 services:
   heraclitus:
-    # Para usar uma imagem publicada em vez de construir:
-    #   image: ghcr.io/joserfjuniorllms/heraclitus:3.0.0
     build:
       context: ../..
       dockerfile: Dockerfile
+      args:
+        CARGO_FEATURES: full
     image: heraclitus-agent-black-box:local
     container_name: heraclitus-agent-black-box
     restart: unless-stopped
     environment:
       # ── O produto ───────────────────────────────────────────────────────
+      HERACLITUS_MODULES: "agent"
       HERACLITUS_AGENT_ENABLED: "1"
       HERACLITUS_AGENT_TENANT: "default"
       # METADATA_ONLY é o default e fica explícito aqui para que ninguém
@@ -31,12 +32,15 @@ services:
       # gRPC fica desligado por omissão: o exporter OTel apontado à :4318 usa
       # `http/protobuf`. Ligue-o se tiver o exporter fixado em gRPC.
       # HERACLITUS_AGENT_OTLP_GRPC_ADDR: "0.0.0.0:4317"
+      # Dentro do contentor a consola escuta em todas as interfaces, sem senha;
+      # em `ports` só esta máquina lhe chega. Para a abrir à rede, apague
+      # ALLOW_ANONYMOUS e defina HERACLITUS_AGENT_CONSOLE_BASIC_AUTH.
       HERACLITUS_AGENT_CONSOLE_ADDR: "0.0.0.0:8080"
+      HERACLITUS_AGENT_CONSOLE_ALLOW_ANONYMOUS: "1"
 
       # ── O motor ─────────────────────────────────────────────────────────
       HERACLITUS_DATA_DIR: "/var/lib/heraclitus"
       HERACLITUS_GRPC_ADDR: "127.0.0.1:7474"
-      HERACLITUS_REST_ADDR: "127.0.0.1:7475"
       # Segmentos pequenos: selam depressa, e é a selagem que torna a
       # evidência PROVÁVEL. Num quickstart, esperar meia hora pela primeira
       # prova de Merkle seria o mesmo que não ter prova nenhuma.
@@ -47,12 +51,13 @@ services:
       # agente faz. Controlar vem a seguir — ver o README.
       HERACLITUS_AGENT_GATEWAY_ENABLED: "0"
     ports:
-      - "8080:8080"   # Consola + API de evidência
-      - "4318:4318"   # OTLP/HTTP
-      # - "4317:4317" # OTLP/gRPC, quando ligado acima
-      # - "8787:8787" # proxy MCP, quando o gateway estiver ligado
+      - "127.0.0.1:8080:8080" # Consola + API de evidência
+      - "127.0.0.1:4318:4318" # OTLP/HTTP
+      # - "127.0.0.1:4317:4317" # OTLP/gRPC, quando ligado acima
+      # - "127.0.0.1:8787:8787" # proxy MCP, quando o gateway estiver ligado
     volumes:
       - heraclitus-data:/var/lib/heraclitus
+      - heraclitus-secrets:/var/lib/heraclitus-secrets
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/api/v1/agent/status"]
       interval: 10s
@@ -66,3 +71,4 @@ services:
 
 volumes:
   heraclitus-data:
+  heraclitus-secrets:

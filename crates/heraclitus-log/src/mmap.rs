@@ -50,9 +50,9 @@
 //! mapping itself.
 
 use crate::format::{self, Decoded, SegmentHeader, HEADER_LEN};
+use heraclitus_core::mundo::fs::File;
 use heraclitus_core::{HeraclitusError, Lsn};
 use memmap2::Mmap;
-use std::fs::File;
 use std::path::Path;
 
 /// A read-only memory-mapped sealed segment (CPM-600).
@@ -65,18 +65,23 @@ pub struct MappedSegment {
 impl MappedSegment {
     /// Map a sealed segment read-only and validate its header.
     ///
-    /// # Safety contract
-    /// The caller must map only **sealed** (immutable) segments. `mmap` is
-    /// unsafe because another process truncating the file underneath a live map
-    /// is UB; sealed `.hrkl` files are never mutated in place by this engine, so
-    /// the invariant holds.
-    pub fn open(path: &Path) -> Result<Self, HeraclitusError> {
+    /// # Safety
+    /// The caller must guarantee the file is **sealed** (immutable) and will
+    /// not be truncated or mutated by any process while the map lives.
+    /// Truncating a file under a live map is UB (SIGBUS / invalid reads);
+    /// a doc-comment contract on a safe fn cannot enforce that (auditoria
+    /// 2027-01-01), so this is `unsafe fn` — the obligation is the caller's.
+    pub unsafe fn open(path: &Path) -> Result<Self, HeraclitusError> {
         let file = File::open(path).map_err(|e| HeraclitusError::Corruption {
             context: format!("mmap open {}", path.display()),
             detail: e.to_string(),
         })?;
         // SAFETY: sealed segment, opened read-only, never mutated in place.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| HeraclitusError::Corruption {
+        let mmap = match heraclitus_core::mundo::fs::de_verdade(&file) {
+            Some(file) => unsafe { Mmap::map(file) },
+            None => Err(std::io::ErrorKind::Unsupported.into()),
+        }
+        .map_err(|e| HeraclitusError::Corruption {
             context: format!("mmap map {}", path.display()),
             detail: e.to_string(),
         })?;
@@ -139,7 +144,7 @@ impl<'a> Iterator for RecordIter<'a> {
                 self.buf = &[];
                 Some(Err(HeraclitusError::Corruption {
                     context: "mmap segment record scan".into(),
-                    detail: "registo corrompido, CRC inválido ou escrita incompleta".into(),
+                    detail: "registro corrompido, CRC inválido ou escrita incompleta".into(),
                 }))
             }
         }
@@ -186,13 +191,13 @@ mod tests {
             f.sync_all().unwrap();
         }
 
-        let seg = MappedSegment::open(&path).unwrap();
+        let seg = unsafe { MappedSegment::open(&path) }.unwrap();
         assert_eq!(seg.version, format::FORMAT_VERSION);
 
         let got: Vec<(Lsn, u64, Vec<u8>)> = seg
             .records()
             .map(|r| {
-                let (l, h, p) = r.expect("registo integro");
+                let (l, h, p) = r.expect("registro integro");
                 (l, h, p.to_vec())
             })
             .collect();
@@ -230,7 +235,7 @@ mod tests {
             f.write_all(&rec1).unwrap();
             f.sync_all().unwrap();
         }
-        let seg = MappedSegment::open(&path).unwrap();
+        let seg = unsafe { MappedSegment::open(&path) }.unwrap();
         let got: Vec<Result<Lsn, _>> = seg.records().map(|r| r.map(|(l, _, _)| l)).collect();
         assert_eq!(
             got.len(),

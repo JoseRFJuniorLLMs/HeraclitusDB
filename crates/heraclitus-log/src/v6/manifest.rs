@@ -31,7 +31,8 @@
 //! permanece válido durante toda a operação**: se o processo morrer a meio,
 //! `CURRENT` ainda aponta para uma geração completa.
 
-use std::fs::OpenOptions;
+use heraclitus_core::mundo::fs::Caminho as _;
+use heraclitus_core::mundo::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -466,6 +467,11 @@ pub struct LoadedManifest {
     pub recovered_by_scan: bool,
 }
 
+/// Gerações do manifesto que ficam em disco: a corrente e as anteriores que
+/// servem de recuperação se a corrente se perder.
+pub const MANIFESTOS_MANTIDOS: usize = 32;
+const PODA_A_CADA: u64 = 16;
+
 /// O directório de manifestos, com o protocolo de commit de §75.
 pub struct ManifestStore {
     dir: PathBuf,
@@ -481,7 +487,7 @@ pub struct ManifestStore {
 impl ManifestStore {
     pub fn open(dir: impl AsRef<Path>) -> V6Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        heraclitus_core::ficheiros::criar_pastas(&dir)?;
         Ok(Self {
             dir,
             proxima: std::sync::Mutex::new(None),
@@ -492,7 +498,7 @@ impl ManifestStore {
     /// construtor usado por ferramentas forenses como `storage doctor`.
     pub fn open_read_only(dir: impl AsRef<Path>) -> V6Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        if !dir.is_dir() {
+        if !dir.e_pasta() {
             return Err(corrupt(
                 "hrkm read-only open",
                 format!("manifest directory does not exist: {}", dir.display()),
@@ -519,7 +525,7 @@ impl ManifestStore {
     /// Gerações presentes no directório, por ordem crescente.
     pub fn generations(&self) -> V6Result<Vec<u64>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
+        for entry in heraclitus_core::mundo::fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if let Some(g) = generation_of(&path) {
                 out.push(g);
@@ -555,7 +561,7 @@ impl ManifestStore {
             if rejeitado.as_deref() == Some(path.as_path()) {
                 continue;
             }
-            if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(bytes) = heraclitus_core::mundo::fs::read(&path) {
                 if let Ok(manifest) = decode_manifest(&bytes) {
                     return Ok(Some(LoadedManifest {
                         generation: manifest.manifest_generation,
@@ -574,7 +580,8 @@ impl ManifestStore {
     /// digest, o caminho recusado — para o varrimento de recuperacao o poder
     /// saltar em vez de o aceitar logo a seguir.
     fn load_from_current(&self) -> V6Result<(Option<LoadedManifest>, Option<PathBuf>)> {
-        let raw = match std::fs::read_to_string(self.current_path()) {
+        let ler = || heraclitus_core::mundo::fs::read_to_string(self.current_path());
+        let raw = match heraclitus_core::ficheiros::insistir(ler) {
             Ok(s) => s,
             Err(_) => return Ok((None, None)),
         };
@@ -586,7 +593,7 @@ impl ManifestStore {
             return Ok((None, None));
         }
         let path = self.dir.join(name);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = heraclitus_core::mundo::fs::read(&path) else {
             return Ok((None, None));
         };
         let digest = manifest_digest(&bytes);
@@ -641,6 +648,22 @@ impl ManifestStore {
     /// anterior, que continua completa.
     pub fn commit(&self, manifest: &mut DatabaseManifest) -> V6Result<LoadedManifest> {
         let resultado = self.commit_na_proxima_geracao(manifest);
+        let primeiro_do_processo = self
+            .proxima
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none();
+        if let Ok(novo) = &resultado {
+            // Cada geração lista todos os segmentos: guardá-las todas faz o disco
+            // crescer com o quadrado do número de segmentos (com um selo por
+            // hora, vários GB por ano). O varrimento é espaçado para não listar o
+            // directório a cada selo. Falhar aqui não desfaz um commit feito.
+            if primeiro_do_processo || novo.generation % PODA_A_CADA == 0 {
+                if let Err(erro) = self.prune_old_manifests(MANIFESTOS_MANTIDOS) {
+                    tracing::warn!(%erro, "não foi possível apagar manifestos substituídos");
+                }
+            }
+        }
         *self.proxima.lock().unwrap_or_else(|e| e.into_inner()) = match &resultado {
             Ok(carregado) => Some(carregado.generation + 1),
             Err(_) => None,
@@ -657,13 +680,13 @@ impl ManifestStore {
         let generation = match em_memoria {
             // Um ficheiro que este processo não escreveu ocupa o número: a
             // listagem, como antes, escolhe acima do mais alto em disco.
-            Some(g) if !self.path_for(g).exists() => g,
+            Some(g) if !self.path_for(g).existe() => g,
             _ => self.next_generation()?,
         };
         manifest.manifest_generation = generation;
         manifest.format_identifier = HRKM_MAGIC;
         let final_path = self.path_for(generation);
-        if final_path.exists() {
+        if final_path.existe() {
             return Err(corrupt(
                 CTX,
                 "manifest generation already exists; generations are immutable",
@@ -674,14 +697,14 @@ impl ManifestStore {
 
         let tmp = with_suffix(&final_path, ".tmp");
         write_and_sync(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &final_path)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &final_path)?;
         sync_dir(&self.dir)?;
 
         let current = self.current_path();
         let current_tmp = with_suffix(&current, ".tmp");
         let payload = format!("{}\n{}\n", file_name_of(&final_path), hex32(&digest));
         write_and_sync(&current_tmp, payload.as_bytes())?;
-        std::fs::rename(&current_tmp, &current)?;
+        heraclitus_core::ficheiros::substituir(&current_tmp, &current)?;
         sync_dir(&self.dir)?;
 
         Ok(LoadedManifest {
@@ -697,10 +720,10 @@ impl ManifestStore {
     /// `.tmp` nunca é referenciado por `CURRENT`.
     pub fn sweep_orphan_temps(&self) -> V6Result<Vec<PathBuf>> {
         let mut removed = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
+        for entry in heraclitus_core::mundo::fs::read_dir(&self.dir)? {
             let path = entry?.path();
             if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
-                std::fs::remove_file(&path)?;
+                heraclitus_core::mundo::fs::remove_file(&path)?;
                 removed.push(path);
             }
         }
@@ -722,8 +745,15 @@ impl ManifestStore {
                 continue;
             }
             let path = self.path_for(*g);
-            std::fs::remove_file(&path)?;
-            removed.push(path);
+            // Corre fora da tranca do writer: outra passagem, ou um commit, pode
+            // tê-lo apagado entretanto.
+            match heraclitus_core::mundo::fs::remove_file(&path) {
+                Ok(()) => removed.push(path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                // Em Windows, quem o está a ler segura-o. Fica para a próxima.
+                Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         Ok(removed)
     }
@@ -766,7 +796,7 @@ fn sync_dir(dir: &Path) -> V6Result<()> {
     // e codigo morto e o import ficaria por usar — com `-D warnings` isso
     // trocava um vermelho por outro noutra plataforma.
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    heraclitus_core::mundo::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -1455,6 +1485,28 @@ mod tests {
         assert_eq!(l.generation, 1, "cai para a geração anterior, íntegra");
         assert!(l.recovered_by_scan);
         assert_eq!(l.manifest.cumulative_watermark, 3_000);
+    }
+
+    #[test]
+    fn os_commits_nao_acumulam_manifestos_sem_limite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ManifestStore::open(dir.path()).unwrap();
+        let mut m = manifesto();
+        for _ in 0..200 {
+            store.commit(&mut m).unwrap();
+        }
+        let n = store.generations().unwrap().len();
+        assert!(n <= MANIFESTOS_MANTIDOS + PODA_A_CADA as usize, "{n}");
+        assert_eq!(store.load().unwrap().unwrap().generation, 200);
+        // Uma base antiga com centenas deles fica limpa no primeiro commit.
+        drop(store);
+        for g in 1..100 {
+            std::fs::write(dir.path().join(format!("manifest-{g:010}.hrkm")), b"x").unwrap();
+        }
+        let store = ManifestStore::open(dir.path()).unwrap();
+        store.commit(&mut m).unwrap();
+        assert_eq!(store.generations().unwrap().len(), MANIFESTOS_MANTIDOS);
+        assert_eq!(store.load().unwrap().unwrap().generation, 201);
     }
 
     #[test]

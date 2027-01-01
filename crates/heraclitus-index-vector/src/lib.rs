@@ -167,6 +167,9 @@ pub struct VectorIndex {
     by_event: HashMap<EventId, u32>,
     ids: Vec<EventId>,
     lsns: Vec<Lsn>,
+    /// As normas hiperbólicas de `nodes`, seguidas na memória: um top-k olha
+    /// para todas e só vai ao ponto dos poucos que elas não afastam.
+    normas: Vec<f64>,
     watermark: Lsn,
     rng: StdRng,
     /// Tombstones semânticos (padrão Qdrant): ids internos "retirados" ficam
@@ -230,6 +233,7 @@ impl VectorIndex {
             by_event: HashMap::new(),
             ids: Vec::new(),
             lsns: Vec::new(),
+            normas: Vec::new(),
             watermark: 0,
             // Determinism requirement (§3.5): RNG seeded from a constant; the
             // level sequence is then a pure function of insertion order.
@@ -513,6 +517,7 @@ impl VectorIndex {
         self.by_event.insert(event_id, id);
         self.ids.push(event_id);
         self.lsns.push(lsn);
+        self.normas.push(prepared.hyp_norm());
         let old_entry = self.entry;
         if let Some(mut ep) = old_entry {
             let top = self.nodes[ep as usize].level;
@@ -735,6 +740,7 @@ impl VectorIndex {
             + de_hashmap::<EventId, u32>(self.by_event.capacity())
             + de_vec::<EventId>(self.ids.capacity())
             + de_vec::<Lsn>(self.lsns.capacity())
+            + de_vec::<f64>(self.normas.capacity())
             + self.tombstones.serialized_size() as u64
             + de_btree::<u32, Lsn>(self.retired_at.len());
         for no in &self.nodes {
@@ -752,12 +758,26 @@ impl VectorIndex {
     /// Visita o ponto residente de cada vetor com LSN em `[from, to)`, pela
     /// ordem interna. Os retirados entram: a retirada esconde o vetor das
     /// pesquisas, mas o episódio continua no log e um varrimento devolve-o.
-    pub fn for_each_point_in(&self, from: Lsn, to: Lsn, mut visit: impl FnMut(Lsn, &ProductPoint)) {
-        for (node, &lsn) in self.nodes.iter().zip(&self.lsns) {
+    /// Com o ponto vai a norma da parte hiperbólica, que já está calculada.
+    ///
+    /// Vê `quantos` vetores a partir do posto `de`, e devolve se ainda há mais:
+    /// quem tem o índice trancado larga-o entre um bloco e o seguinte.
+    pub fn for_each_point_in(
+        &self,
+        de: usize,
+        quantos: usize,
+        from: Lsn,
+        to: Lsn,
+        mut visit: impl FnMut(Lsn, &ProductPoint, f64),
+    ) -> bool {
+        let ate = de.saturating_add(quantos).min(self.nodes.len());
+        for i in de..ate {
+            let lsn = self.lsns[i];
             if from <= lsn && lsn < to {
-                visit(lsn, &node.point);
+                visit(lsn, &self.nodes[i].point, self.normas[i]);
             }
         }
+        ate < self.nodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -884,6 +904,7 @@ impl VectorIndex {
         self.entry = snap.entry;
         self.ids = snap.ids;
         self.lsns = snap.lsns;
+        self.normas = self.nodes.iter().map(|n| n.prepared.hyp_norm()).collect();
         self.watermark = snap.watermark;
         self.metric = metric;
         self.tombstones = snap.tombstones.into_iter().collect();

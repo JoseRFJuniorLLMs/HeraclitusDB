@@ -34,7 +34,7 @@
 //! Nenhum dos três está. Ficam atrás do benchmark adicional que a §8 exige.
 
 use crate::io_backend::LogIoBackend;
-use std::fs::File;
+use heraclitus_core::mundo::fs::File;
 use std::io;
 
 /// Profundidade da submission queue.
@@ -193,7 +193,7 @@ mod tests {
 
     fn ficheiro() -> (tempfile::TempDir, File) {
         let dir = tempfile::tempdir().unwrap();
-        let f = std::fs::OpenOptions::new()
+        let f = heraclitus_core::mundo::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
@@ -296,7 +296,7 @@ mod tests {
         assert_eq!(bytes.len(), 50);
         assert!(
             bytes[..40].iter().all(|&b| b == 3),
-            "escreveu por cima de registos selados"
+            "escreveu por cima de registros selados"
         );
         assert!(bytes[40..].iter().all(|&b| b == 4));
     }

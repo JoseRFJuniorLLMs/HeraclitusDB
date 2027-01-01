@@ -51,6 +51,16 @@ class HeraclitusStub(object):
                 request_serializer=heraclitus__pb2.QueryRequest.SerializeToString,
                 response_deserializer=heraclitus__pb2.QueryResponse.FromString,
                 _registered_method=True)
+        self.Prove = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/Prove',
+                request_serializer=heraclitus__pb2.ProveRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.ProveResponse.FromString,
+                _registered_method=True)
+        self.SignedState = channel.unary_unary(
+                '/heraclitus.v1.Heraclitus/SignedState',
+                request_serializer=heraclitus__pb2.SignedStateRequest.SerializeToString,
+                response_deserializer=heraclitus__pb2.SignedStateResponse.FromString,
+                _registered_method=True)
         self.Recall = channel.unary_unary(
                 '/heraclitus.v1.Heraclitus/Recall',
                 request_serializer=heraclitus__pb2.RecallRequest.SerializeToString,
@@ -100,6 +110,22 @@ class HeraclitusServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def Prove(self, request, context):
+        """Signed evidence for records already in the log, as the JSON package that the
+        standalone `heraclitus-verify` reads.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SignedState(self, request, context):
+        """The signed state of the log now, with the proof that it continues the state
+        the caller already holds.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def Recall(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -141,6 +167,16 @@ def add_HeraclitusServicer_to_server(servicer, server):
                     servicer.Query,
                     request_deserializer=heraclitus__pb2.QueryRequest.FromString,
                     response_serializer=heraclitus__pb2.QueryResponse.SerializeToString,
+            ),
+            'Prove': grpc.unary_unary_rpc_method_handler(
+                    servicer.Prove,
+                    request_deserializer=heraclitus__pb2.ProveRequest.FromString,
+                    response_serializer=heraclitus__pb2.ProveResponse.SerializeToString,
+            ),
+            'SignedState': grpc.unary_unary_rpc_method_handler(
+                    servicer.SignedState,
+                    request_deserializer=heraclitus__pb2.SignedStateRequest.FromString,
+                    response_serializer=heraclitus__pb2.SignedStateResponse.SerializeToString,
             ),
             'Recall': grpc.unary_unary_rpc_method_handler(
                     servicer.Recall,
@@ -246,6 +282,60 @@ class Heraclitus(object):
             '/heraclitus.v1.Heraclitus/Query',
             heraclitus__pb2.QueryRequest.SerializeToString,
             heraclitus__pb2.QueryResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def Prove(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/Prove',
+            heraclitus__pb2.ProveRequest.SerializeToString,
+            heraclitus__pb2.ProveResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SignedState(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/heraclitus.v1.Heraclitus/SignedState',
+            heraclitus__pb2.SignedStateRequest.SerializeToString,
+            heraclitus__pb2.SignedStateResponse.FromString,
             options,
             channel_credentials,
             insecure,

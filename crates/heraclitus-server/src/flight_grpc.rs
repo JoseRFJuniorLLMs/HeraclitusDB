@@ -21,6 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 use heraclitus_analytics::vectorized::{episodes_to_batches_sized, BATCH_ROWS};
 use heraclitus_core::{AccessRole, HeraclitusConfig, HeraclitusError};
 use heraclitus_log::EpisodeLog;
+use heraclitus_query::alcance::Alcance;
 use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -28,7 +29,7 @@ use tonic::{Request, Response, Status, Streaming};
 ///
 /// O servidor liga-o a `Engine::audit_query`; fica como closure para o
 /// serviço não depender do `Engine` (o Flight só precisa do log).
-pub type FlightAudit = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
+pub type FlightAudit = Arc<dyn Fn(&str, &str, bool) -> Result<(), String> + Send + Sync>;
 
 /// Política de acesso do Flight: a MESMA autenticação Bearer do gRPC
 /// principal e, opcionalmente, a meta-auditoria.
@@ -40,7 +41,7 @@ pub type FlightAudit = Arc<dyn Fn(&str, &str, bool) + Send + Sync>;
 /// aos dados. O loopback limita QUEM chega à porta, não QUEM pode ler.
 #[derive(Clone)]
 pub struct FlightGuard {
-    auth: crate::auth::Authenticator,
+    auth: Arc<crate::auth::Authenticator>,
     audit: Option<FlightAudit>,
 }
 
@@ -48,10 +49,15 @@ impl FlightGuard {
     /// Credenciais tiradas da configuração, exactamente como o gRPC: sem
     /// credenciais configuradas o acesso continua aberto (loopback-only).
     pub fn from_config(config: &HeraclitusConfig) -> Result<Self, HeraclitusError> {
-        Ok(Self {
-            auth: crate::auth::Authenticator::from_config(config)?,
-            audit: None,
-        })
+        Ok(Self::new(Arc::new(
+            crate::auth::Authenticator::from_config(config)?,
+        )))
+    }
+
+    /// Com o autenticador do servidor: uma credencial revogada no ficheiro
+    /// deixa de valer aqui ao mesmo tempo que no gRPC e no REST.
+    pub fn new(auth: Arc<crate::auth::Authenticator>) -> Self {
+        Self { auth, audit: None }
     }
 
     pub fn with_audit(mut self, audit: FlightAudit) -> Self {
@@ -78,11 +84,16 @@ impl HeraclitusFlight {
     /// A auditoria é um append ao log (com fsync em `Always`): bloqueante,
     /// portanto vai para a pool bloqueante em vez de parar um worker do
     /// reactor. É aguardada para o registo preceder a resposta.
-    async fn audit(&self, principal: &str, ticket: &str, ok: bool) {
+    /// Uma leitura que não ficou registada não se entrega.
+    async fn audit(&self, principal: &str, ticket: &str, ok: bool) -> Result<(), Status> {
         if let Some(audit) = self.audit.clone() {
             let (principal, ticket) = (principal.to_owned(), ticket.to_owned());
-            let _ = tokio::task::spawn_blocking(move || audit(&principal, &ticket, ok)).await;
+            tokio::task::spawn_blocking(move || audit(&principal, &ticket, ok))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(Status::unavailable)?;
         }
+        Ok(())
     }
 
     fn parse_ticket(t: &Ticket) -> Result<Option<u64>, Status> {
@@ -123,7 +134,7 @@ impl FlightService for HeraclitusFlight {
             Ok(as_of) => as_of,
             Err(status) => {
                 self.audit(&principal.name, &format!("FLIGHT DoGet {ticket}"), false)
-                    .await;
+                    .await?;
                 return Err(status);
             }
         };
@@ -140,7 +151,7 @@ impl FlightService for HeraclitusFlight {
         // bem-sucedida do log inteiro, e cada recusa custava um append com
         // fsync que o tecto de admissão não limitava.
         self.audit(&principal.name, &format!("FLIGHT DoGet {ticket}"), true)
-            .await;
+            .await?;
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::task::spawn_blocking(move || {
             let produce = || -> Result<(), arrow_flight::error::FlightError> {
@@ -157,6 +168,9 @@ impl FlightService for HeraclitusFlight {
                     }
                     for row in rows {
                         cursor = row.0.saturating_add(1);
+                        if !principal.ve(&row.1) {
+                            continue;
+                        }
                         // `size` mede a RAM retida em `pending` (o Episode
                         // inteiro, com conteúdo), não a linha Arrow: o schema
                         // só exporta lsn/agent_id/kind/ts/content_len. Um

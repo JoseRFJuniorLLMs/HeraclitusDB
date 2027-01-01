@@ -14,9 +14,10 @@
 //! do tokio sob escrita concorrente (ver `grpc::Service::append`).
 
 use crate::engine::{Engine, ReplRouter};
+use heraclitus_core::condicao::Condicao;
 use heraclitus_core::{Episode, HeraclitusError, Lsn, RaftTransport, ReplicationConfig};
 use heraclitus_raft::consensus::{
-    self, episode_bytes, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
+    self, ApplyGate, ApplyHook, EpisodeStateMachine, HeraclitusRaft, NodeId, SubmitOutcome,
 };
 use heraclitus_raft::durable::FileRaftLog;
 use heraclitus_raft::grpc::{spawn_node_grpc_on_tls, GrpcTlsConfig};
@@ -35,8 +36,8 @@ const SUBMIT_TIMEOUT_SECS: u64 = 30;
 /// Escrita a submeter: episódio + canal (std) de resposta, para o `append`
 /// síncrono do `Engine` bloquear até o consenso confirmar ou rejeitar.
 type Submit = (
-    Episode,
-    std::sync::mpsc::Sender<Result<Lsn, HeraclitusError>>,
+    Vec<u8>,
+    std::sync::mpsc::Sender<Result<Option<Lsn>, HeraclitusError>>,
 );
 
 /// Handle de replicação instalado no `Engine` via `set_replication`.
@@ -44,10 +45,60 @@ pub struct ReplicationHandle {
     submit: tokio::sync::mpsc::Sender<Submit>,
     raft: HeraclitusRaft,
     node_id: NodeId,
+    /// Para resolver o LSN original quando o dedupe recusa um retry.
+    engine: Weak<Engine>,
 }
 
 impl ReplRouter for ReplicationHandle {
     fn append(&self, episode: Episode) -> Result<Lsn, HeraclitusError> {
+        // Auditoria recursiva 2027-01-01 (#8): escrita ambígua. O submit
+        // expira aos 30s sem saber se comitou; repetir o mesmo episódio
+        // gravava-o outra vez no log imutável. Vai como lote com condição
+        // de dedupe por id, decidida no apply em todos os nós: a
+        // repetição é recusada e devolve-se o LSN original. (Retry com
+        // episódio novo continua a precisar da chave de idempotência do
+        // cliente — sem ela, dois pedidos são dois eventos.)
+        let id = episode.id;
+        let condicoes = vec![crate::engine::episodio_por_gravar(&id)];
+        match self.submeter(consensus::lote_bytes(&[episode], &condicoes)?)? {
+            Some(lsn) => Ok(lsn),
+            None => self
+                .engine
+                .upgrade()
+                .and_then(|e| e.lsn_do_episodio(&id))
+                .ok_or_else(|| HeraclitusError::StorageEngine("consenso: entrada recusada".into())),
+        }
+    }
+
+    fn append_lote(
+        &self,
+        episodios: Vec<Episode>,
+        mut condicoes: Vec<Condicao>,
+    ) -> Result<Option<Lsn>, HeraclitusError> {
+        // O mesmo dedupe por id, episódio a episódio: repetir o lote
+        // tal e qual (timeout ambíguo) recusa em vez de duplicar.
+        condicoes.extend(
+            episodios
+                .iter()
+                .map(|e| crate::engine::episodio_por_gravar(&e.id)),
+        );
+        self.submeter(consensus::lote_bytes(&episodios, &condicoes)?)
+    }
+
+    fn status(&self) -> serde_json::Value {
+        let (leader, role) = consensus::node_status(&self.raft);
+        serde_json::json!({
+            "replication": true,
+            "node_id": self.node_id,
+            "role": role,
+            "leader": leader,
+        })
+    }
+}
+
+impl ReplicationHandle {
+    /// `None` se a entrada foi comitada mas a condição dela não se verificava.
+    fn submeter(&self, entrada: Vec<u8>) -> Result<Option<Lsn>, HeraclitusError> {
         let (tx, rx) = std::sync::mpsc::channel();
         // `try_send` e não `send`: o canal passou a ser limitado, e quando
         // enche a resposta certa é recusar depressa em vez de acumular. Um
@@ -55,7 +106,7 @@ impl ReplRouter for ReplicationHandle {
         // memória acabar, e o cliente nunca é informado de que o sistema não
         // está a acompanhar.
         self.submit
-            .try_send((episode, tx))
+            .try_send((entrada, tx))
             .map_err(|erro| match erro {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => HeraclitusError::StorageEngine(
                     "replicação sobrecarregada: fila de submissão cheia; tente novamente".into(),
@@ -75,25 +126,18 @@ impl ReplRouter for ReplicationHandle {
         rx.recv_timeout(std::time::Duration::from_secs(SUBMIT_TIMEOUT_SECS))
             .map_err(|erro| match erro {
                 std::sync::mpsc::RecvTimeoutError::Timeout => HeraclitusError::StorageEngine(
-                    format!("replicação sem resposta em {SUBMIT_TIMEOUT_SECS}s"),
+                    format!(
+                        "replicação sem resposta em {SUBMIT_TIMEOUT_SECS}s; a escrita pode                          ter comitado — repetir o mesmo episódio ou a mesma chave de                          idempotência é seguro e não duplica"
+                    ),
                 ),
                 std::sync::mpsc::RecvTimeoutError::Disconnected => {
                     HeraclitusError::StorageEngine("replicação sem resposta".into())
                 }
             })?
     }
-
-    fn status(&self) -> serde_json::Value {
-        let (leader, role) = consensus::node_status(&self.raft);
-        serde_json::json!({
-            "replication": true,
-            "node_id": self.node_id,
-            "role": role,
-            "leader": leader,
-        })
-    }
 }
 
+#[cfg(feature = "soc")]
 impl heraclitus_sentinel::LeaderOwnership for ReplicationHandle {
     fn current_epoch(&self) -> Option<heraclitus_sentinel::SentinelEpoch> {
         let metrics = self.raft.metrics().borrow().clone();
@@ -130,6 +174,15 @@ pub async fn spawn(
     cfg: &ReplicationConfig,
     data_dir: &std::path::Path,
 ) -> Result<(Arc<ReplicationHandle>, ClusterTasks), HeraclitusError> {
+    // Cada nó decide, ao aplicar, se uma chave ou uma versão já existe. Um nó sem
+    // o índice de atributos inteiro decidiria outra coisa do que os outros.
+    if engine.attr_incompleto() {
+        return Err(HeraclitusError::Config(
+            "a replicação precisa dos índices: tire HERACLITUS_SKIP_VIEW_REPLAY e \
+             HERACLITUS_LOG_ONLY deste nó"
+                .into(),
+        ));
+    }
     let raft_dir = default_dir(&cfg.raft_dir, data_dir, "raft");
     let sm_dir = default_dir(&cfg.sm_dir, data_dir, "raft-sm");
     // O consenso é agnóstico ao formato físico: só usa `append_replicated`,
@@ -146,11 +199,34 @@ pub async fn spawn(
         }
     });
 
-    let store = FileRaftLog::open(&raft_dir)
-        .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?;
+    let weak: Weak<Engine> = Arc::downgrade(engine);
+    let condicao: consensus::ConditionHook = Arc::new(move |c| match weak.upgrade() {
+        Some(e) => Ok(e.ultima_versao(c)? == c.ultimo),
+        None => Err(HeraclitusError::StorageEngine("servidor a encerrar".into())),
+    });
+
+    // Barreira de indexação à volta de (condições + append no log + hook):
+    // a mesma janela que o append local segura com `begin_indexing`. Sem
+    // ela, um rebuild/shred/checkpoint entre o episódio entrar no log e
+    // ser indexado aplicava-o duas vezes ou perdia-o do attr (auditoria
+    // recursiva 2027-01-01, #8).
+    let weak: Weak<Engine> = Arc::downgrade(engine);
+    let gate: ApplyGate = Arc::new(move |trabalho| match weak.upgrade() {
+        Some(e) => {
+            let _voo = e.begin_indexing();
+            trabalho();
+        }
+        None => trabalho(),
+    });
+
     let sm = EpisodeStateMachine::open_durable(log.clone(), &sm_dir)
         .map_err(|e| HeraclitusError::StorageEngine(format!("raft sm durável: {e}")))?
-        .with_apply_hook(hook);
+        .with_apply_hook(hook)
+        .with_condition_hook(condicao)
+        .with_apply_gate(gate);
+    let store = FileRaftLog::open(&raft_dir)
+        .map_err(|e| HeraclitusError::StorageEngine(format!("raft-log durável: {e}")))?
+        .seguindo(&sm);
 
     // Transporte: TCP (referência) ou gRPC/tonic (superfície unificada do
     // servidor). Ambos correm os mesmos RPCs de raft sobre os mesmos tipos serde.
@@ -239,7 +315,7 @@ pub async fn spawn(
     // na fila — onde o `try_send` o pode recusar com uma mensagem honesta.
     let vagas = Arc::new(tokio::sync::Semaphore::new(SUBMIT_INFLIGHT));
     let submit = tokio::spawn(async move {
-        while let Some((ep, reply)) = rx.recv().await {
+        while let Some((entrada, reply)) = rx.recv().await {
             let raft = raft_for_loop.clone();
             let Ok(vaga) = vagas.clone().acquire_owned().await else {
                 let _ = reply.send(Err(HeraclitusError::StorageEngine(
@@ -248,11 +324,15 @@ pub async fn spawn(
                 break;
             };
             tokio::spawn(async move {
-                let res = match consensus::submit_episode(&raft, episode_bytes(&ep)).await {
-                    Ok(SubmitOutcome::Applied(lsn)) => Ok(lsn),
-                    Ok(SubmitOutcome::NotLeader(leader)) => Err(HeraclitusError::StorageEngine(
-                        format!("não sou o líder; encaminhar a escrita para o nó {leader:?}"),
-                    )),
+                let res = match consensus::submit_episode(&raft, entrada).await {
+                    Ok(SubmitOutcome::Applied(lsn)) => Ok(Some(lsn)),
+                    Ok(SubmitOutcome::Refused) => Ok(None),
+                    Ok(SubmitOutcome::NotLeader(leader)) => {
+                        Err(HeraclitusError::NotReady(match leader {
+                            Some(id) => format!("não sou o líder; grave no nó {id}"),
+                            None => "não sou o líder, e ainda não há um eleito".into(),
+                        }))
+                    }
                     Err(e) => Err(HeraclitusError::StorageEngine(format!("consenso: {e}"))),
                 };
                 let _ = reply.send(res);
@@ -265,6 +345,7 @@ pub async fn spawn(
         submit: tx,
         raft: node.raft.clone(),
         node_id: cfg.node_id,
+        engine: Arc::downgrade(engine),
     });
     Ok((
         handle,
@@ -379,7 +460,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -482,7 +563,7 @@ mod tests {
                 // Sem `storage_format`: o default TEM de ser v6. Se alguém o
                 // reverter, este teste passa a exercitar o legado sem avisar —
                 // por isso o assert explícito logo a seguir.
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             assert_eq!(
                 cfg.storage_format,
@@ -598,7 +679,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -685,6 +766,224 @@ mod tests {
         }
     }
 
+    /// Lotes e condições com três nós: todos decidem o mesmo, e um nó que volta
+    /// depois de cair a meio não grava duas vezes nem salta nada.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lotes_e_condicoes_decidem_se_igual_em_todos_os_nos() {
+        // Numa máquina cheia o líder pode mudar a meio de uma gravação. A resposta é
+        // então "pode ter entrado ou não", e nada do que se segue se pode afirmar:
+        // recomeça-se com três nós novos.
+        for _ in 0..5 {
+            match tokio::spawn(lotes_e_condicoes_com_tres_nos()).await {
+                Ok(()) => return,
+                Err(e) => match e.into_panic() {
+                    p if p.is::<MudouOLider>() => {}
+                    p => std::panic::resume_unwind(p),
+                },
+            }
+        }
+        panic!("o líder mudou a meio em todas as tentativas");
+    }
+
+    struct MudouOLider;
+
+    async fn lotes_e_condicoes_com_tres_nos() {
+        use crate::engine::Pedido;
+        use heraclitus_core::condicao::{Condicao, DOC_ATTR};
+
+        let addrs: Vec<String> = (0..3).map(|_| free_addr()).collect();
+        let peers: BTreeMap<u64, String> = (0..3).map(|i| (i as u64, addrs[i].clone())).collect();
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let cfg = |id: u64| HeraclitusConfig {
+            data_dir: dirs[id as usize].path().to_path_buf(),
+            replication: Some(ReplicationConfig {
+                node_id: id,
+                raft_addr: addrs[id as usize].clone(),
+                peers: peers.clone(),
+                bootstrap: id == 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        async fn abrir(cfg: &HeraclitusConfig) -> (Arc<Engine>, ClusterTasks) {
+            let engine = Arc::new(Engine::open(cfg).unwrap());
+            let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+                .await
+                .unwrap();
+            engine.set_replication(handle);
+            (engine, t)
+        }
+        let mut nos = Vec::new();
+        for id in 0..3 {
+            nos.push(abrir(&cfg(id)).await);
+        }
+        let pedido = |d: &str, corpo: &str, ultimo: Option<Option<Lsn>>| {
+            let mut e = obs("a", corpo);
+            e.attrs.insert(DOC_ATTR.into(), d.into());
+            Pedido {
+                episodio: e,
+                chave: String::new(),
+                condicao: ultimo.map(|ultimo| Condicao {
+                    atributo: DOC_ATTR.into(),
+                    valor: d.into(),
+                    ultimo,
+                    alcance: Vec::new(),
+                }),
+            }
+        };
+        let quem = crate::auth::Authenticator::from_config(&HeraclitusConfig::default())
+            .unwrap()
+            .resolver(None)
+            .unwrap();
+        // Só o líder aceita: experimenta-se cada um até haver resposta que não
+        // seja "não sou o líder".
+        async fn gravar(
+            nos: &[(Arc<Engine>, ClusterTasks)],
+            quem: &crate::auth::Principal,
+            p: impl Fn() -> Vec<Pedido>,
+        ) -> Result<Vec<Lsn>, HeraclitusError> {
+            for _ in 0..100 {
+                for (e, _) in nos {
+                    let (e, quem, p) = (e.clone(), quem.clone(), p());
+                    let r = tokio::task::spawn_blocking(move || e.gravar_junto(&quem, p))
+                        .await
+                        .unwrap();
+                    match r {
+                        Err(HeraclitusError::NotReady(_)) => {}
+                        Err(e) if e.to_string().contains("perdeu a liderança") => {
+                            std::panic::panic_any(MudouOLider)
+                        }
+                        r => return r.map(|v| v.iter().map(|g| g.lsn).collect()),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("sem líder");
+        }
+        let lote = |d: &'static str, u| {
+            move || {
+                (0..3)
+                    .map(|i| pedido(&format!("{d}{i}"), "v1", Some(u)))
+                    .collect()
+            }
+        };
+        assert_eq!(
+            gravar(&nos, &quem, lote("d", None)).await.unwrap(),
+            [0, 1, 2]
+        );
+        let r = gravar(&nos, &quem, lote("d", None)).await;
+        assert!(
+            matches!(
+                &r,
+                Err(HeraclitusError::ConditionFailed {
+                    ultimo: Some(0),
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+        assert_eq!(
+            gravar(&nos, &quem, || vec![pedido("d0", "v2", Some(Some(0)))])
+                .await
+                .unwrap(),
+            [3]
+        );
+        // Doze ao mesmo tempo contra a mesma versão.
+        let mut ganharam = 0;
+        for r in futures::future::join_all((0..12).map(|_| {
+            gravar(&nos, &quem, || {
+                vec![
+                    pedido("d0", "v3", Some(Some(3))),
+                    pedido("solto", "x", None),
+                ]
+            })
+        }))
+        .await
+        {
+            match r {
+                Ok(_) => ganharam += 1,
+                Err(HeraclitusError::ConditionFailed { .. }) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(ganharam, 1);
+
+        // Uma condição que o índice não sabe avaliar é recusada a quem a pede. Se
+        // só falhasse ao aplicar, parava os três nós.
+        let r = gravar(&nos, &quem, || vec![pedido("true", "x", Some(None))]).await;
+        assert!(matches!(&r, Err(HeraclitusError::Query(_))), "{r:?}");
+
+        // O nó 2 cai depois de gravar mas antes de registar que gravou: repõe-se o
+        // registo dele de há um lote e duas recusas atrás.
+        let convergir = |nos: Vec<Arc<Engine>>, n: Lsn| async move {
+            for _ in 0..100 {
+                if nos.iter().all(|e| e.log.head() == n) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!(
+                "não convergiu: {:?}",
+                nos.iter().map(|e| e.log.head()).collect::<Vec<_>>()
+            );
+        };
+        convergir(nos.iter().map(|n| n.0.clone()).collect(), 6).await;
+        let meta = dirs[2].path().join("raft-sm/sm_meta.bin");
+        let antigo = std::fs::read(&meta).unwrap();
+        gravar(&nos, &quem, lote("e", None)).await.unwrap();
+        gravar(&nos, &quem, lote("e", None)).await.unwrap_err();
+        gravar(&nos, &quem, lote("f", None)).await.unwrap();
+        gravar(&nos, &quem, lote("d", None)).await.unwrap_err();
+        convergir(nos.iter().map(|n| n.0.clone()).collect(), 12).await;
+        // As recusas não mudam o head: espera-se que o nó as tenha visto.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let (engine, tarefas) = nos.pop().unwrap();
+        tarefas.abort();
+        drop(engine);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(&meta, antigo).unwrap();
+        let outra = {
+            let mut tentativa = 0;
+            loop {
+                match Engine::open(&cfg(2)) {
+                    Ok(e) => break Arc::new(e),
+                    // A trava da pasta só cai quando a última tarefa largar o log.
+                    Err(e) if tentativa < 50 => {
+                        tentativa += 1;
+                        let _ = e;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let (handle, t) = spawn(
+            &outra,
+            cfg(2).replication.as_ref().unwrap(),
+            &cfg(2).data_dir,
+        )
+        .await
+        .unwrap();
+        outra.set_replication(handle);
+        nos.push((outra, t));
+        gravar(&nos, &quem, lote("g", None)).await.unwrap();
+        convergir(nos.iter().map(|n| n.0.clone()).collect(), 15).await;
+        let raiz = |e: &Engine| {
+            let log = e.log.so_v6().unwrap();
+            log.flush().unwrap();
+            log.estado_duravel().unwrap()
+        };
+        // A mesma árvore: os mesmos registos, na mesma ordem, com os mesmos bytes.
+        let primeira = raiz(&nos[0].0);
+        assert_eq!(primeira.tamanho, 15);
+        for (e, _) in &nos {
+            assert_eq!(raiz(e), primeira);
+        }
+        for (_, t) in nos {
+            t.abort();
+        }
+    }
+
     /// GATE B3 (auditoria 2026-10-16): `AS OF TIMESTAMP` num cluster de 3
     /// servidores responde como num nó autónomo.
     ///
@@ -729,7 +1028,7 @@ mod tests {
                     transport: RaftTransport::Tcp,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -745,7 +1044,7 @@ mod tests {
             Engine::open(&HeraclitusConfig {
                 data_dir: dir_autonomo.path().to_path_buf(),
                 fsync: FsyncPolicy::Always,
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             })
             .unwrap(),
         );
@@ -853,7 +1152,7 @@ mod tests {
                     transport: RaftTransport::Grpc,
                     ..Default::default()
                 }),
-                ..Default::default()
+                ..crate::modulos::configuracao_com_tudo()
             };
             let engine = Arc::new(Engine::open(&cfg).unwrap());
             let (handle, t) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
@@ -884,5 +1183,41 @@ mod tests {
         for t in tasks {
             t.abort();
         }
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): escrita ambígua — o submit
+    /// expira aos 30s sem saber se comitou, o cliente repete o MESMO
+    /// episódio e ele entrava duas vezes no log imutável. Com dedupe por
+    /// id no apply, a repetição devolve o LSN original.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn repetir_o_mesmo_episodio_no_cluster_nao_duplica() {
+        let addr = free_addr();
+        let peers: BTreeMap<u64, String> = [(0, addr.clone())].into();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HeraclitusConfig {
+            data_dir: dir.path().to_path_buf(),
+            fsync: FsyncPolicy::Always,
+            replication: Some(ReplicationConfig {
+                node_id: 0,
+                raft_addr: addr,
+                peers,
+                bootstrap: true,
+                raft_dir: dir.path().join("raft"),
+                sm_dir: dir.path().join("raft-sm"),
+                transport: RaftTransport::Tcp,
+                ..Default::default()
+            }),
+            ..crate::modulos::configuracao_com_tudo()
+        };
+        let engine = Arc::new(Engine::open(&cfg).unwrap());
+        let (handle, tasks) = spawn(&engine, cfg.replication.as_ref().unwrap(), &cfg.data_dir)
+            .await
+            .unwrap();
+        engine.set_replication(handle);
+        let ep = obs("alice", "ambiguo");
+        let primeiro = write_via_cluster(std::slice::from_ref(&engine), ep.clone()).await;
+        let repetido = write_via_cluster(std::slice::from_ref(&engine), ep).await;
+        assert_eq!(repetido, primeiro, "retry do mesmo episódio deu outro LSN");
+        assert_eq!(engine.log.head(), 1, "episódio duplicado no log");
+        tasks.abort();
     }
 }

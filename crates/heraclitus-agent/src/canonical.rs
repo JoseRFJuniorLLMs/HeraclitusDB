@@ -39,6 +39,8 @@ pub const DOMAIN_POLICY_DOC: &[u8] = b"heraclitus.agent.policy.doc.v1";
 pub const DOMAIN_AUTHZ_SUBJECT: &[u8] = b"heraclitus.agent.authz.subject.v1";
 pub const DOMAIN_BUNDLE_FILE: &[u8] = b"heraclitus.agent.bundle.file.v1";
 
+pub const DOMAIN_COMMITMENT: &[u8] = b"heraclitus.agent.commitment.v1";
+
 /// Escritor canónico. Um `Vec<u8>` não chega porque queremos que *todos* os
 /// escreventes passem pelas mesmas primitivas — um `write_str` que esqueça o
 /// prefixo de comprimento abre a porta a colisões triviais (`"ab" + "c"` vs
@@ -380,6 +382,14 @@ pub fn canonical_evidence_hash(e: &AgentEvidenceV1) -> [u8; 32] {
 /// Idem, já em hex — o que a API e os ficheiros do bundle mostram.
 pub fn canonical_evidence_hash_hex(e: &AgentEvidenceV1) -> String {
     hex32(&canonical_evidence_hash(e))
+}
+
+/// Compromisso com a evidência que não a revela a quem não tiver o sal.
+pub fn evidence_commitment(sal: &[u8; 32], evidence_hash: &[u8; 32]) -> [u8; 32] {
+    let mut corpo = [0u8; 64];
+    corpo[..32].copy_from_slice(sal);
+    corpo[32..].copy_from_slice(evidence_hash);
+    domain_hash(DOMAIN_COMMITMENT, &corpo)
 }
 
 #[cfg(test)]

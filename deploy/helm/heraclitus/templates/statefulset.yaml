@@ -43,8 +43,6 @@ spec:
           ports:
             - name: grpc
               containerPort: {{ .Values.service.grpcPort }}
-            - name: rest
-              containerPort: {{ .Values.service.restPort }}
           env:
             - name: HERACLITUS_DATA_DIR
               value: /var/lib/heraclitus
@@ -53,7 +51,21 @@ spec:
             - name: HERACLITUS_GRPC_ADDR
               value: "0.0.0.0:{{ .Values.service.grpcPort }}"
             - name: HERACLITUS_REST_ADDR
-              value: "0.0.0.0:{{ .Values.service.restPort }}"
+              # Sem TLS, e por isso só dentro do pod.
+              value: "127.0.0.1:7475"
+            {{- if .Values.tls.existingSecret }}
+            - name: HERACLITUS_TLS_CERT
+              value: /etc/heraclitus/tls/tls.crt
+            - name: HERACLITUS_TLS_KEY
+              value: /etc/heraclitus/tls/tls.key
+            {{- else }}
+            - name: HERACLITUS_TLS_NAMES
+              value: {{ include "heraclitus.tlsNames" . | quote }}
+            {{- end }}
+            {{- if .Values.credentials.existingSecret }}
+            - name: HERACLITUS_CREDENTIALS_FILE
+              value: /etc/heraclitus/credentials/credentials.json
+            {{- end }}
             - name: HERACLITUS_FSYNC
               value: {{ .Values.config.fsync | quote }}
             - name: HERACLITUS_ENCRYPTION
@@ -69,15 +81,14 @@ spec:
           # depressa, e sem ela a liveness matava o pod a meio do replay — um
           # ciclo de reinícios que parece um crash e é só impaciência.
           startupProbe:
-            httpGet:
-              path: /healthz
-              port: rest
+            exec:
+              command: ["curl", "-fsS", "-m", "4", "http://127.0.0.1:7475/healthz"]
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: 5
             failureThreshold: {{ .Values.probes.startup.failureThreshold }}
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: rest
+            exec:
+              command: ["curl", "-fsS", "-m", "4", "http://127.0.0.1:7475/healthz"]
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
@@ -85,9 +96,8 @@ spec:
           # nos índices. Uma sonda que faz trabalho pesado transforma carga em
           # reinícios.
           readinessProbe:
-            httpGet:
-              path: /healthz
-              port: rest
+            exec:
+              command: ["curl", "-fsS", "-m", "4", "http://127.0.0.1:7475/healthz"]
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
@@ -96,6 +106,20 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/heraclitus
+              subPath: data
+            - name: data
+              mountPath: /var/lib/heraclitus-secrets
+              subPath: secrets
+            {{- if .Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/heraclitus/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.credentials.existingSecret }}
+            - name: credentials
+              mountPath: /etc/heraclitus/credentials
+              readOnly: true
+            {{- end }}
             # `readOnlyRootFilesystem: true` obriga a dar destino explícito a
             # tudo o que se escreve fora do volume de dados.
             - name: logs
@@ -107,6 +131,18 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        {{- if .Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.credentials.existingSecret }}
+        - name: credentials
+          secret:
+            secretName: {{ .Values.credentials.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
         {{- if not .Values.persistence.enabled }}
         # Sem persistência o log vive no ciclo de vida do pod. Só para ensaios:
         # um reagendamento apaga o banco inteiro.

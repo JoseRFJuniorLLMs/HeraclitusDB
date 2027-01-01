@@ -1,3 +1,4 @@
+#![cfg(feature = "soc")]
 //! Runtime wiring for the SPEC-0071 TelemetryHealthGraph.
 
 use heraclitus_core::{FsyncPolicy, HeraclitusConfig};
@@ -11,7 +12,7 @@ fn config(dir: &std::path::Path) -> HeraclitusConfig {
     HeraclitusConfig {
         data_dir: dir.to_path_buf(),
         fsync: FsyncPolicy::Always,
-        ..HeraclitusConfig::default()
+        ..heraclitus_server::modulos::configuracao_com_tudo()
     }
 }
 

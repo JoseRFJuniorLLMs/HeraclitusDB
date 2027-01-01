@@ -2,7 +2,11 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "heraclitus", about = "HeraclitusDB admin & inspection CLI")]
+#[command(
+    name = "heraclitus",
+    version,
+    about = "HeraclitusDB admin & inspection CLI"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -14,7 +18,8 @@ enum Cmd {
     LogInspect { dir: PathBuf },
     /// Inspect one HRKL v6 segment without opening a database directory.
     Inspect { segment: PathBuf },
-    /// Verify a legacy log directory or an HRKL v6 segment.
+    /// Verify a data directory, a log directory (HRKL v6 or legacy) or one
+    /// HRKL v6 segment. Read-only for v6; exits 1 when there is nothing to verify.
     Verify {
         target: PathBuf,
         /// Recompute the canonical root for one HRKL v6 segment.
@@ -60,6 +65,30 @@ enum Cmd {
         #[arg(long)]
         collect_quarantined: bool,
     },
+    /// Show what the end of a damaged log would lose, and continue without it.
+    ///
+    /// For when the server refuses to start because the open segment is damaged
+    /// or shorter than what was confirmed on disk, and there is no backup or
+    /// replica to restore it from. Without `--accept-loss` it only reports.
+    RecoverTail {
+        /// Data directory or HRKL v6 log directory. The server must be stopped.
+        target: PathBuf,
+        /// Move the damaged bytes to `quarentena/` and cut the log there. Every
+        /// record from the reported LSN on is lost and its LSNs are reused.
+        #[arg(long)]
+        accept_loss: bool,
+    },
+    /// Copy, check and restore a data directory, with the server running or not.
+    /// Encryption and signing keys never go in the copy: see `backup keys`.
+    Backup {
+        #[command(subcommand)]
+        command: BackupCmd,
+    },
+    /// The key that signs the state of the database.
+    Signing {
+        #[command(subcommand)]
+        command: SigningCmd,
+    },
     /// Storage diagnostics that never repair or mutate the inspected database.
     Storage {
         #[command(subcommand)]
@@ -99,6 +128,7 @@ enum Cmd {
     /// HRKM generation. Running it twice is a no-op — the queue lives in the
     /// manifest, so idempotency does not depend on this process remembering
     /// anything.
+    #[cfg(feature = "lakehouse")]
     Export {
         /// HRKL v6 storage root (the directory containing manifests/segments).
         target: PathBuf,
@@ -123,6 +153,7 @@ enum Cmd {
         output: PathBuf,
     },
     /// QPS x recall@10 harness on a synthetic hierarchical dataset (M7).
+    #[cfg(feature = "bench")]
     Bench {
         #[arg(long, default_value_t = 20_000)]
         n: usize,
@@ -133,9 +164,9 @@ enum Cmd {
     },
     /// Anchor the sealed state as development evidence (not ICP-Brasil validated).
     Anchor {
-        /// Log directory.
+        /// Data directory or log directory.
         dir: PathBuf,
-        /// Where to write the receipt (default: <dir>/../receipts).
+        /// Where to write the receipt (default: next to the log directory).
         #[arg(long)]
         receipts: Option<PathBuf>,
         /// Endpoint RFC 3161 externo. Um URL `https://` usa o cliente que
@@ -195,9 +226,9 @@ enum Cmd {
         /// revogação NÃO é consultada e o relatório di-lo (SPEC-0046 §9).
         #[arg(long)]
         crl_dir: Option<PathBuf>,
-        /// Log directory.
+        /// Data directory or log directory.
         dir: PathBuf,
-        /// Receipts directory (default: <dir>/../receipts).
+        /// Receipts directory (default: next to the log directory).
         #[arg(long)]
         receipts: Option<PathBuf>,
         /// OID da política que todos os tokens externos têm de declarar.
@@ -209,6 +240,7 @@ enum Cmd {
     ///
     /// `heraclitus agent verify` é o comando que uma perícia corre sobre um
     /// Evidence Bundle: sem rede, sem base de dados, sem servidor.
+    #[cfg(feature = "agent")]
     Agent {
         #[command(subcommand)]
         command: AgentCmd,
@@ -221,9 +253,10 @@ enum Cmd {
         /// Username for Basic Auth.
         #[arg(long, default_value = "admin")]
         user: String,
-        /// Password for Basic Auth.
-        #[arg(long, default_value = "debian23")]
-        pass: String,
+        /// Password for Basic Auth. Prefer --pass-file: the command line is
+        /// visible to the other users of the machine.
+        #[arg(long)]
+        pass: Option<String>,
         /// Read the Basic Auth password from this file instead of --pass
         /// (keeps it out of the process list).
         #[arg(long, conflicts_with = "pass")]
@@ -238,6 +271,7 @@ enum Cmd {
     },
 }
 
+#[cfg(feature = "agent")]
 #[derive(Subcommand)]
 enum AgentCmd {
     /// Verifica um Evidence Bundle offline (SPEC-0074 §18).
@@ -251,14 +285,19 @@ enum AgentCmd {
         /// Saída para automação.
         #[arg(long)]
         json: bool,
+        /// Raiz lógica (hex) obtida fora do pacote, por exemplo de `admin
+        /// seal` ou de `heraclitus verify` sobre a base. Repetível. Se alguma
+        /// raiz do pacote não estiver na lista, o resultado é PROOF_FAILURE.
+        #[arg(long = "expected-root")]
+        expected_roots: Vec<String>,
     },
     /// Mostra o conteúdo de um bundle sem o verificar.
     Inspect { bundle: PathBuf },
     /// Exporta um Evidence Bundle a partir de um directório de dados.
     ///
-    /// ATENÇÃO: abre o log directamente. Não aponte para o directório de um
-    /// servidor A CORRER — o HRKL não tem trinco entre processos, e dois
-    /// escritores no mesmo directório partem-no. Com o servidor de pé, use
+    /// Abre o log directamente, e por isso é recusado enquanto um servidor o
+    /// tiver aberto. Numa base cifrada precisa da pasta `keys`, ao lado da do
+    /// log. Com o servidor de pé, use
     /// `POST /api/v1/agent/evidence/export`, que exporta pelo processo que já
     /// tem o log aberto.
     Export {
@@ -309,11 +348,12 @@ enum AgentCmd {
     },
 }
 
+#[cfg(feature = "agent")]
 #[derive(Subcommand)]
 enum PolicyCmd {
     /// Lê e valida um documento `agent-policy-v1`, sem activar nada.
     Validate { file: PathBuf },
-    /// Reavalia o histórico já registado com uma policy candidata.
+    /// Reavalia o histórico já registrado com uma policy candidata.
     Simulate {
         file: PathBuf,
         #[arg(long, default_value = "./data")]
@@ -330,6 +370,68 @@ enum PolicyCmd {
 }
 
 #[derive(Subcommand)]
+enum BackupCmd {
+    /// Copy the data directory to a new folder under `--to`.
+    Create {
+        data_dir: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        /// Share unchanged files with the newest copy in `--to` through hard
+        /// links. Each copy is still complete: deleting the older one is safe.
+        #[arg(long)]
+        incremental: bool,
+    },
+    /// Copy the encryption and signing keys to a folder of their own. Whoever
+    /// has it reads the encrypted content and signs as the database.
+    Keys {
+        data_dir: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Check every file against the manifest and verify the copied log.
+    Verify { backup: PathBuf },
+    /// Restore into a directory that does not exist yet.
+    Restore {
+        backup: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+        /// Also restore the keys from this `backup keys` folder.
+        #[arg(long)]
+        keys: Option<PathBuf>,
+        /// A newer `keys` folder: subjects erased there stay erased here.
+        #[arg(long, requires = "keys")]
+        erasures_from: Vec<PathBuf>,
+        /// Accept that subjects erased after the copy become readable again.
+        #[arg(long, requires = "keys")]
+        accept_older_keys: bool,
+        /// A signed state someone kept: refuse a copy that does not contain it.
+        #[arg(long, requires = "key")]
+        state: Option<PathBuf>,
+        /// The database public key, or @file.
+        #[arg(long)]
+        key: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SigningCmd {
+    /// Print the public key, to hand to auditors and clients by another channel.
+    Show {
+        data_dir: PathBuf,
+        /// Where the key is, when `signing_dir` is configured.
+        #[arg(long)]
+        signing_dir: Option<PathBuf>,
+    },
+    /// Replace the key, with the server stopped. The change is signed by both
+    /// keys, so whoever trusts the old one follows it to the new one.
+    Rotate {
+        data_dir: PathBuf,
+        #[arg(long)]
+        signing_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum StorageCmd {
     /// Compare HRKM, physical generations and HRKI sidecars read-only.
     Doctor { dir: PathBuf },
@@ -342,10 +444,15 @@ enum ManifestCmd {
 }
 
 /// Encaminha `heraclitus agent ...` e devolve `(saída, código de saída)`.
+#[cfg(feature = "agent")]
 fn run_agent(command: AgentCmd) -> Result<(String, i32), String> {
     use heraclitus_cli::agent;
     Ok(match command {
-        AgentCmd::Verify { bundle, json } => agent::verify(&bundle, json),
+        AgentCmd::Verify {
+            bundle,
+            json,
+            expected_roots,
+        } => agent::verify(&bundle, json, expected_roots),
         AgentCmd::Inspect { bundle } => (agent::inspect(&bundle)?, 0),
         AgentCmd::Export {
             data_dir,
@@ -379,7 +486,13 @@ fn run_agent(command: AgentCmd) -> Result<(String, i32), String> {
 
 fn receipts_dir_for(dir: &std::path::Path, receipts: Option<PathBuf>) -> PathBuf {
     receipts.unwrap_or_else(|| {
-        dir.parent()
+        // Ao lado da raiz do LOG, que é onde o servidor os escreve, também
+        // quando o operador indica o directório de dados. Um `dir` sem log é
+        // recusado pelo comando logo a seguir, com a mensagem própria.
+        let raiz = heraclitus_cli::raiz_do_log(dir)
+            .map(|r| r.caminho().to_path_buf())
+            .unwrap_or_else(|_| dir.to_path_buf());
+        raiz.parent()
             .map(|p| p.join("receipts"))
             .unwrap_or_else(|| PathBuf::from("receipts"))
     })
@@ -391,6 +504,7 @@ fn main() {
     // §18 são contrato para scripts periciais — e por isso sai antes do mapa
     // geral, que colapsa tudo em 1.
     let cmd = match cli.cmd {
+        #[cfg(feature = "agent")]
         Cmd::Agent { command } => {
             let (saida, codigo) = run_agent(command).unwrap_or_else(|e| (e, 1));
             if codigo == 0 {
@@ -433,6 +547,7 @@ fn main() {
         } => {
             heraclitus_cli::migrate_v6(&source, &destination, !no_verify).map_err(|e| e.to_string())
         }
+        #[cfg(feature = "lakehouse")]
         Cmd::Export { target, to, table } => {
             heraclitus_cli::export_lakehouse_v6(&target, &to, &table).map_err(|e| e.to_string())
         }
@@ -453,8 +568,9 @@ fn main() {
         Cmd::InitCredentials { output } => {
             heraclitus_cli::init_credentials(&output).map_err(|e| e.to_string())
         }
+        #[cfg(feature = "bench")]
         Cmd::Bench { n, dim, queries } => {
-            Ok(heraclitus_cli::bench_recall(n, dim, queries).to_markdown())
+            Ok(heraclitus_cli::bench::bench_recall(n, dim, queries).to_markdown())
         }
         Cmd::Anchor {
             dir,
@@ -506,6 +622,47 @@ fn main() {
                 policy_oid.as_deref(),
             )
         }
+        Cmd::RecoverTail {
+            target,
+            accept_loss,
+        } => heraclitus_cli::recuperar_cauda(&target, accept_loss).map_err(|e| e.to_string()),
+        Cmd::Signing { command } => match command {
+            SigningCmd::Show {
+                data_dir,
+                signing_dir,
+            } => heraclitus_cli::chave_de_estado(&data_dir, signing_dir.as_deref()),
+            SigningCmd::Rotate {
+                data_dir,
+                signing_dir,
+            } => heraclitus_cli::trocar_chave_de_estado(&data_dir, signing_dir.as_deref()),
+        },
+        Cmd::Backup { command } => match command {
+            BackupCmd::Create {
+                data_dir,
+                to,
+                incremental,
+            } => heraclitus_cli::backup::criar(&data_dir, &to, incremental),
+            BackupCmd::Keys { data_dir, to } => heraclitus_cli::backup::chaves(&data_dir, &to),
+            BackupCmd::Verify { backup } => heraclitus_cli::backup::conferir(&backup),
+            BackupCmd::Restore {
+                backup,
+                to,
+                keys,
+                erasures_from,
+                accept_older_keys,
+                state,
+                key,
+            } => heraclitus_cli::backup::restaurar(
+                &backup,
+                &to,
+                &heraclitus_cli::backup::Chaves {
+                    copia: keys,
+                    apagamentos: erasures_from,
+                    aceitar_antigas: accept_older_keys,
+                },
+                state.as_deref().zip(key.as_deref()),
+            ),
+        },
         Cmd::Top {
             url,
             user,
@@ -516,13 +673,14 @@ fn main() {
         } => {
             let pass = match pass_file {
                 Some(path) => heraclitus_cli::top::read_pass_file(&path),
-                None => Ok(pass),
+                None => Ok(pass.unwrap_or_default()),
             };
             pass.and_then(|pass| {
                 heraclitus_cli::top::run_top(&url, &user, &pass, interval, proof_status.as_deref())
             })
         }
         // Tratado acima, com códigos de saída próprios (§18).
+        #[cfg(feature = "agent")]
         Cmd::Agent { .. } => unreachable!("`agent` sai antes deste mapa"),
     };
     match result {

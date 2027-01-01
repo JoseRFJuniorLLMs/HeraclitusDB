@@ -12,7 +12,13 @@ Bem-vindo ao portal documental versionado do HeraclitusDB.
 - **Operações:** [`wiki/OPERATIONS.md`](wiki/OPERATIONS.md)
 - **Roadmap:** [`wiki/ROADMAP.md`](wiki/ROADMAP.md)
 - **FAQ:** [`wiki/FAQ.md`](wiki/FAQ.md)
-- **Glossário:** [`wiki/GLOSSARY.md`](wiki/GLOSSARY.md)
+- **Glossário:** [`wiki/GLOSSARY.md`](wiki/GLOSSARY.md), e o [glossário para leigos](md/GLOSSARIO.md)
+
+## Versão 4
+
+- [Guia de migração](md/MIGRACAO_v4.md)
+- [Notas da versão](md/RELEASE_NOTES_v4.0.0.md)
+- [Formato das provas](md/FORMATO_DAS_PROVAS.md)
 
 ## Documentação técnica existente
 

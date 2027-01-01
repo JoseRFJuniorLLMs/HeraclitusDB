@@ -65,7 +65,15 @@ pub struct GatewayState {
 /// O router do proxy. Um único `fallback`: tudo o que chega é reencaminhado,
 /// porque o MCP HTTP não tem um caminho fixo que possamos assumir.
 pub fn router(state: Arc<GatewayState>) -> Router {
-    Router::new().fallback(proxy).with_state(state)
+    let host_local = crate::auth::addr_e_loopback(&state.runtime.gateway.listen_addr);
+    crate::auth::camada_host_origin(Router::new().fallback(proxy).with_state(state), host_local)
+}
+
+/// O ambiente que a policy ve: declarado pelo operador na configuracao,
+/// nunca pelo header do agente (auditoria 2027-01-01 #9).
+fn environment_da_policy(config: &heraclitus_agent::config::AgentGatewayConfig) -> Option<String> {
+    let e = config.environment.trim();
+    (!e.is_empty()).then(|| e.to_string())
 }
 
 fn mcp_method_is_canonical(method: &str) -> bool {
@@ -176,6 +184,9 @@ async fn proxy(
     // security/protocol authority, preventing header-vs-body parser differential.
     upstream_header_map.remove("mcp-method");
     upstream_header_map.remove("mcp-name");
+    // O ambiente e da configuracao do operador; o header do agente nao
+    // viaja para o upstream como se fosse um facto.
+    upstream_header_map.remove("x-heraclitus-environment");
 
     let mut exchange = McpExchange {
         tenant_id: runtime.config.tenant_id.clone(),
@@ -326,7 +337,7 @@ async fn proxy(
         server_id: server_id.clone(),
         tool_name: facts.tool_name.clone().unwrap_or_default(),
         agent_subject: agent_id.clone(),
-        environment: header_map.get("x-heraclitus-environment").cloned(),
+        environment: environment_da_policy(&runtime.gateway),
         protocol: Some("mcp".to_string()),
         fields: args
             .iter()
@@ -561,7 +572,7 @@ async fn proxy(
                                 agent: agent_id.clone(),
                                 tool: facts.tool_name.clone().unwrap_or_default(),
                                 server: server_id.clone(),
-                                environment: header_map.get("x-heraclitus-environment").cloned(),
+                                environment: environment_da_policy(&runtime.gateway),
                                 run_id: exchange.run_id.clone(),
                                 fields: preview_fields(runtime, &args),
                                 argument_digest: digest.clone(),
@@ -1079,7 +1090,18 @@ fn approval_pending(id: &Option<String>, pedido: &ApprovalRequestV1) -> Response
 
 #[cfg(test)]
 mod method_canonical_tests {
-    use super::mcp_method_is_canonical;
+    use super::{environment_da_policy, mcp_method_is_canonical};
+
+    #[test]
+    fn environment_vem_da_config_nao_do_header() {
+        let mut config = heraclitus_agent::config::AgentGatewayConfig::default();
+        assert_eq!(environment_da_policy(&config), None);
+        config.environment = "production".into();
+        assert_eq!(
+            environment_da_policy(&config).as_deref(),
+            Some("production")
+        );
+    }
 
     #[test]
     fn standard_mcp_methods_use_canonical_alphabet() {

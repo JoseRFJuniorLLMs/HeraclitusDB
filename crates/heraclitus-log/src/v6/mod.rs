@@ -91,11 +91,15 @@
 //! 8. Uma geração publicada — de segmento ou de manifesto — nunca é
 //!    sobrescrita; muda-se de geração, não de bytes.
 
+pub mod arvore;
+pub mod auditoria;
 pub mod block;
 pub mod block_directory;
 pub mod canonical;
 pub mod compress;
+pub mod copia;
 pub mod doctor;
+pub mod duravel;
 pub mod engine;
 pub mod error;
 pub mod footer;
@@ -112,15 +116,18 @@ pub mod receipts;
 pub mod varint;
 pub mod verify;
 
+pub use arvore::Estado as EstadoDaArvore;
+pub use auditoria::{auditar_raiz, AuditoriaDaRaiz};
 pub use canonical::{
     canonical_record_bytes, canonical_record_hash, CanonicalRecordHasherV1, CanonicalRecordV1,
-    CANONICAL_CODEC_V1,
+    CANONICAL_CODEC_V1, DOMAIN_CANONICAL_RECORD,
 };
 pub use compress::{CompressionCodec, PackingProfile};
 pub use doctor::{doctor_storage, DoctorFinding, DoctorSeverity, StorageDoctorReport};
+pub(crate) use engine::bytes_canonicos;
 pub use engine::{
-    persisted_record_hash, GcRunOptions, HrkiBuildOutcome, LakehousePending,
-    PackedGenerationSource, V6Log, V6MetricsSnapshot,
+    persisted_record_hash, Abertura, GcRunOptions, HrkiBuildOutcome, LakehousePending,
+    PackedGenerationSource, Passagem, Provado, RegistoPersistido, V6Log, V6MetricsSnapshot,
 };
 pub use error::V6Result;
 pub use footer::FooterV6;
@@ -157,7 +164,7 @@ pub use receipts::{
 };
 pub use verify::{
     inspect, prove_lsn, verify_packed_reader, verify_segment, IntegrityLevel, LsnProof,
-    VerifyReport,
+    SegmentoProvavel, VerifyReport,
 };
 
 /// CRC-32C partilhado com o resto do crate — a mesma via acelerada por

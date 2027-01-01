@@ -1,8 +1,9 @@
+import datetime
 from types import SimpleNamespace
 
 import pytest
 
-from heraclitusdb import Client, HeraclitusError
+from heraclitusdb import NEW, Client, HeraclitusError, pseudonym
 from heraclitusdb import client as client_module
 
 
@@ -22,7 +23,7 @@ class FakeStub:
 
     def Append(self, request, *, metadata, timeout):
         self.append_calls.append((request, metadata, timeout))
-        return SimpleNamespace(lsn=41, deduplicated=True, event_id="01TEST")
+        return SimpleNamespace(lsn=41, deduplicated=True, event_id="01TEST", receipt="")
 
     def Query(self, request, *, metadata, timeout):
         self.query_calls.append((request, metadata, timeout))
@@ -114,3 +115,54 @@ def test_admin_wraps_grpc_failures_in_sdk_error(fake_transport):
 
     with pytest.raises(HeraclitusError, match="principal sem papel Auditor"):
         client.verify()
+
+
+def test_dates_conditions_and_receipt_reach_the_request(fake_transport):
+    _, stub = fake_transport
+    stub.Append = lambda r, **kw: (
+        stub.append_calls.append((r, None, None))
+        or SimpleNamespace(lsn=9, deduplicated=False, event_id="01A", receipt="{}")
+    )
+    db = Client()
+    r = db.append(
+        "Oficio",
+        "x",
+        valid_from=datetime.date(2026, 3, 10),
+        valid_to="2026-04-01",
+        expect=("of-12", 41),
+        receipt=True,
+    )
+    assert r == {"lsn": 9, "deduplicated": False, "event_id": "01A", "receipt": "{}"}
+    pedido = stub.append_calls[0][0]
+    assert (pedido.valid_from, pedido.valid_to) == ("2026-03-10", "2026-04-01")
+    assert (pedido.expect.value, pedido.expect.last_lsn) == ("of-12", 41)
+    assert pedido.receipt
+
+    db.append("Oficio", "x", expect={"attr": "num", "value": "1", "last_lsn": NEW})
+    pedido = stub.append_calls[1][0]
+    assert pedido.expect.attr == "num"
+    assert not pedido.expect.HasField("last_lsn")
+    db.append("Oficio", "x")
+    assert not stub.append_calls[2][0].HasField("expect")
+
+
+def test_history_and_why_build_the_query(fake_transport):
+    _, stub = fake_transport
+    db = Client()
+    db.history("of-12", attr="num", valid_at="2026-03-10", as_of=7, proof=True)
+    db.why("01A", as_of=datetime.date(2026, 3, 1))
+    db.query("MATCH (n) RETURN n", as_of="2026-03-01")
+    assert [q[0].gql for q in stub.query_calls] == [
+        'HISTORY("of-12", "num") VALID AT "2026-03-10" AS OF LSN 7 WITH PROOF',
+        'WHY("01A") AS OF TIMESTAMP "2026-03-01"',
+        'MATCH (n)  AS OF TIMESTAMP "2026-03-01" RETURN n',
+    ]
+    with pytest.raises(ValueError, match="aspas"):
+        db.history('of" WITH PROOF')
+
+
+def test_pseudonym_is_the_one_the_intake_makes():
+    assert pseudonym("k" * 32 + "\n", "12345678901") == "t-7fa4e912e60765169c9bf9e30e66ffe6"
+    assert pseudonym("j" * 32, "12345678901") != pseudonym("k" * 32, "12345678901")
+    with pytest.raises(ValueError):
+        pseudonym("curto", "12345678901")

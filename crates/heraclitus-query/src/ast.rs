@@ -1,6 +1,7 @@
 //! AST + pest-tree lowering. Pure functions; never panic on parser output.
 
 use crate::Rule;
+use heraclitus_core::data::{Data, Fuso};
 use heraclitus_core::HeraclitusError;
 use pest::iterators::Pair;
 
@@ -66,7 +67,16 @@ pub enum Stmt {
         /// SPEC-014: `UNTIL "cause"` — return the minimal causal chain to `cause`
         /// instead of the ancestor trace.
         until: Option<String>,
+        /// Só as causas válidas nesta altura. O próprio registo aparece sempre.
+        valid_at: Option<Tempo>,
         as_of: Option<AsOf>,
+    },
+    History {
+        valor: String,
+        atributo: String,
+        valid_at: Option<Tempo>,
+        as_of: Option<AsOf>,
+        proof: bool,
     },
     Community {
         node: String,
@@ -110,7 +120,7 @@ pub struct MatchStmt {
     /// (attrs `valid_from`/`valid_to`, numéricos; ausente = aberto) — ortogonal
     /// ao `AS OF` (transaction time). Eventos sem valid time são atemporais e
     /// passam sempre.
-    pub valid_at: Option<u64>,
+    pub valid_at: Option<Tempo>,
     pub as_of: Option<AsOf>,
     pub returns: Vec<RetItem>,
     pub order_by: Option<(OrderKey, bool)>, // (chave, ascending)
@@ -188,7 +198,52 @@ pub enum Cmp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AsOf {
     Lsn(u64),
-    Timestamp(u64),
+    Timestamp(Tempo),
+}
+
+/// Um instante como foi escrito. O fuso de uma data que não o traz só se sabe no
+/// servidor que a executa.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tempo {
+    Numero(u64),
+    Data(Data),
+}
+
+impl Tempo {
+    fn ler(p: Pair<Rule>) -> Result<Self, HeraclitusError> {
+        if p.as_rule() == Rule::int {
+            return p
+                .as_str()
+                .parse()
+                .map(Self::Numero)
+                .map_err(|_| perr("number too large"));
+        }
+        let texto = unquote(p.as_str());
+        heraclitus_core::data::ler_iso(&texto)
+            .map(Self::Data)
+            .ok_or_else(|| {
+                perr(format!(
+                    "'{texto}' is not a date; use \"2026-03-10\", \"2026-03-10T14:30:00-03:00\" \
+                     or milliseconds since 1970"
+                ))
+            })
+    }
+
+    /// O instante em que o tempo escrito começa. Antes de 1970 vale 1970.
+    pub fn inicio(&self, sem_fuso: Fuso) -> u64 {
+        match self {
+            Self::Numero(n) => *n,
+            Self::Data(d) => u64::try_from(d.inicio(sem_fuso)).unwrap_or(0),
+        }
+    }
+
+    /// O último milissegundo do tempo escrito.
+    pub fn fim(&self, sem_fuso: Fuso) -> u64 {
+        match self {
+            Self::Numero(n) => *n,
+            Self::Data(d) => u64::try_from(d.fim(sem_fuso)).unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -203,6 +258,17 @@ pub enum Value {
     Num(f64),
     Int(serde_json::Number),
     Str(String),
+}
+
+impl Value {
+    /// O texto com que o valor fica num atributo.
+    pub fn as_text(&self) -> String {
+        match self {
+            Value::Num(n) => n.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::Str(s) => s.clone(),
+        }
+    }
 }
 
 fn perr(msg: impl Into<String>) -> HeraclitusError {
@@ -470,9 +536,11 @@ fn build_base_stmt(inner: Pair<Rule>) -> Result<Stmt, HeraclitusError> {
             // captured as pairs, so ordering distinguishes them.
             let mut strings: Vec<String> = Vec::new();
             let mut max_depth = None;
+            let mut valid_at = None;
             let mut as_of = None;
             for p in inner.into_inner() {
                 match p.as_rule() {
+                    Rule::valid_at => valid_at = Some(build_valid_at(p)?),
                     Rule::string => strings.push(unquote(p.as_str())),
                     Rule::int => {
                         max_depth = Some(p.as_str().parse().map_err(|_| perr("bad depth"))?)
@@ -490,7 +558,36 @@ fn build_base_stmt(inner: Pair<Rule>) -> Result<Stmt, HeraclitusError> {
                 target,
                 max_depth,
                 until,
+                valid_at,
                 as_of,
+            })
+        }
+        Rule::history_stmt => {
+            let mut textos = Vec::new();
+            let (mut valid_at, mut as_of, mut proof) = (None, None, false);
+            for p in inner.into_inner() {
+                match p.as_rule() {
+                    Rule::string => textos.push(unquote(p.as_str())),
+                    Rule::valid_at => valid_at = Some(build_valid_at(p)?),
+                    Rule::as_of => as_of = Some(build_as_of(p)?),
+                    Rule::with_proof => proof = true,
+                    _ => {}
+                }
+            }
+            let mut textos = textos.into_iter();
+            let valor = textos.next().unwrap_or_default();
+            let atributo = textos
+                .next()
+                .unwrap_or_else(|| heraclitus_core::condicao::DOC_ATTR.into());
+            if valor.is_empty() || atributo.is_empty() {
+                return Err(perr("HISTORY needs a document id"));
+            }
+            Ok(Stmt::History {
+                valor,
+                atributo,
+                valid_at,
+                as_of,
+                proof,
             })
         }
         Rule::community_stmt => {
@@ -632,16 +729,7 @@ fn build_match(pair: Pair<Rule>) -> Result<MatchStmt, HeraclitusError> {
                     }
                 }
             }
-            Rule::valid_at => {
-                let n = p
-                    .into_inner()
-                    .find(|x| x.as_rule() == Rule::int)
-                    .ok_or_else(|| perr("VALID AT needs a number"))?
-                    .as_str()
-                    .parse()
-                    .map_err(|_| perr("bad VALID AT number"))?;
-                m.valid_at = Some(n);
-            }
+            Rule::valid_at => m.valid_at = Some(build_valid_at(p)?),
             Rule::as_of => m.as_of = Some(build_as_of(p)?),
             Rule::return_clause => {
                 for r in p.into_inner() {
@@ -815,22 +903,26 @@ fn build_dist_fn(pair: Pair<Rule>) -> Result<(DistKind, Vec<f32>), HeraclitusErr
     Ok((kind, vector))
 }
 
+fn build_valid_at(pair: Pair<Rule>) -> Result<Tempo, HeraclitusError> {
+    let t = pair.into_inner().next();
+    Tempo::ler(t.ok_or_else(|| perr("empty VALID AT"))?)
+}
+
 fn build_as_of(pair: Pair<Rule>) -> Result<AsOf, HeraclitusError> {
     let inner = pair
         .into_inner()
         .next()
         .ok_or_else(|| perr("empty AS OF"))?;
-    let n: u64 = inner
-        .clone()
-        .into_inner()
-        .next()
-        .ok_or_else(|| perr("AS OF needs a number"))?
-        .as_str()
-        .parse()
-        .map_err(|_| perr("bad AS OF number"))?;
-    Ok(match inner.as_rule() {
-        Rule::as_of_lsn => AsOf::Lsn(n),
-        _ => AsOf::Timestamp(n),
+    let regra = inner.as_rule();
+    let t = Tempo::ler(
+        inner
+            .into_inner()
+            .next()
+            .ok_or_else(|| perr("AS OF needs a number"))?,
+    )?;
+    Ok(match (regra, t) {
+        (Rule::as_of_lsn, Tempo::Numero(n)) => AsOf::Lsn(n),
+        _ => AsOf::Timestamp(t),
     })
 }
 

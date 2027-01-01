@@ -24,11 +24,12 @@
 //! (`result_large_err` é inerente ao `StorageError` do openraft — silenciado.)
 #![allow(clippy::result_large_err)]
 
-use crate::consensus::{NodeId, TypeConfig};
+use crate::consensus::{Aplicado, EpisodeStateMachine, NodeId, TypeConfig};
+use heraclitus_core::mundo::fs::{File, OpenOptions};
+use heraclitus_log::v6::duravel::{self, Confirmado, Marcador};
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{Entry, LogId, StorageError, StorageIOError, Vote};
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
@@ -64,8 +65,20 @@ struct Inner {
     meta: Meta,
     /// O `committed` que está no `meta.bin` e quando foi escrito (O7).
     committed_persistido: Option<LogId<NodeId>>,
-    committed_persistido_em: std::time::Instant,
+    committed_persistido_em: heraclitus_core::mundo::relogio::Instant,
+    /// Até onde o WAL já passou por um `fsync` (ver [`FileRaftLog::replay`]).
+    marcador: Marcador,
+    /// Uma escrita ou um `fsync` falhou. O que está no ficheiro a partir daí não
+    /// se sabe, e o `fsync` seguinte pode dizer que sim sem ter escrito nada
+    /// (o Linux faz isso): nada mais se grava até reabrir.
+    estragado: bool,
+    /// O openraft manda esquecer as entradas que um snapshot cobre antes de o
+    /// snapshot estar instalado. Enquanto não está, ficam no disco.
+    purga_adiada: Option<LogId<NodeId>>,
 }
+
+/// O WAL do raft é um ficheiro só: o "segmento" do limite é sempre este.
+const LIMITE_DO_WAL: heraclitus_core::SegmentId = 1;
 
 /// Auditoria 2026-10-16, O7: `save_committed` fazia tmp+fsync+rename+fsync do
 /// directório a cada avanço do commit — dois fsyncs por lote replicado, só
@@ -146,17 +159,39 @@ impl Inner {
     /// Escreve sem sincronizar. O `fsync` fica a cargo de quem fecha o lote.
     fn write_record(&mut self, rec: &LogRecord) -> Result<(), StorageError<NodeId>> {
         let framed = Self::encode_record(rec)?;
-        self.wal
-            .write_all(&framed)
-            .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
-        Ok(())
+        self.em_estado()?;
+        self.wal.write_all(&framed).map_err(|e| {
+            self.estragado = true;
+            StorageError::from(StorageIOError::write_logs(io_err(e)))
+        })
     }
 
     /// Um `fsync` do WAL. Tem de correr ANTES do ack — é o que torna a
     /// durabilidade real e não uma promessa.
     fn sync_wal(&mut self) -> Result<(), StorageError<NodeId>> {
+        self.em_estado()?;
         self.wal
             .sync_all()
+            .and_then(|_| self.wal.stream_position())
+            .map(|ate| self.marcador.publicar(LIMITE_DO_WAL, ate))
+            .map_err(|e| {
+                self.estragado = true;
+                StorageError::from(StorageIOError::write_logs(io_err(e)))
+            })
+    }
+
+    fn em_estado(&self) -> Result<(), StorageError<NodeId>> {
+        if self.estragado {
+            return Err(StorageError::from(StorageIOError::write_logs(io_err(
+                "o WAL do raft falhou uma gravação; é preciso reabrir o nó",
+            ))));
+        }
+        Ok(())
+    }
+
+    fn publicar_limite(&mut self, bytes: u64) -> Result<(), StorageError<NodeId>> {
+        self.marcador
+            .publicar_segmento_novo(LIMITE_DO_WAL, bytes)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))
     }
 
@@ -172,6 +207,12 @@ impl Inner {
     /// bound num cluster de vida longa). Chamado no `purge` (pós-snapshot, os
     /// vivos são poucos) e no `open` quando o replay consumiu compactações.
     fn rewrite_wal(&mut self) -> Result<(), StorageError<NodeId>> {
+        let feito = self.reescrever();
+        self.estragado = feito.is_err();
+        feito
+    }
+
+    fn reescrever(&mut self) -> Result<(), StorageError<NodeId>> {
         let wal_path = self.dir.join(WAL_NAME);
         let tmp = self.dir.join("entries.v2.wal.tmp");
         {
@@ -188,7 +229,10 @@ impl Inner {
             f.sync_all()
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         }
-        std::fs::rename(&tmp, &wal_path)
+        // O limite é do ficheiro antigo. Entre a troca e o limite novo não se
+        // pode dizer nada sobre o ficheiro, e "zero" é sempre verdade.
+        self.publicar_limite(0)?;
+        heraclitus_core::ficheiros::substituir(&tmp, &wal_path)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         fsync_dir(&self.dir)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
@@ -197,10 +241,11 @@ impl Inner {
             .write(true)
             .open(&wal_path)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
-        wal.seek(SeekFrom::End(0))
+        let tamanho = wal
+            .seek(SeekFrom::End(0))
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         self.wal = wal;
-        Ok(())
+        self.publicar_limite(tamanho)
     }
 
     fn write_meta(&mut self) -> Result<(), StorageError<NodeId>> {
@@ -216,13 +261,13 @@ impl Inner {
                 .and_then(|_| f.sync_all())
                 .map_err(|e| StorageError::from(StorageIOError::write_vote(io_err(e))))?;
         }
-        std::fs::rename(&tmp, &final_path)
+        heraclitus_core::ficheiros::substituir(&tmp, &final_path)
             .map_err(|e| StorageError::from(StorageIOError::write_vote(io_err(e))))?;
         // Torna o rename durável — sem isto o voto podia reverter num crash.
         fsync_dir(&self.dir)
             .map_err(|e| StorageError::from(StorageIOError::write_vote(io_err(e))))?;
         self.committed_persistido = self.meta.committed;
-        self.committed_persistido_em = std::time::Instant::now();
+        self.committed_persistido_em = heraclitus_core::mundo::relogio::Instant::now();
         #[cfg(test)]
         ESCRITAS_META.with(|c| c.set(c.get() + 1));
         Ok(())
@@ -241,6 +286,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct FileRaftLog {
     inner: Arc<Mutex<Inner>>,
+    aplicado: Option<Aplicado>,
 }
 
 impl FileRaftLog {
@@ -249,14 +295,14 @@ impl FileRaftLog {
     /// carrega o `meta.bin` (voto + committed).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StorageError<NodeId>> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)
+        heraclitus_core::ficheiros::criar_pastas(&dir)
             .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?;
 
         let wal_path = dir.join(WAL_NAME);
         // A separate filename is the durable format discriminator. Never
         // interpret a damaged v2 magic as an empty legacy WAL. Migration
         // publishes v2 atomically and retains the legacy source for recovery.
-        let migrate = match std::fs::metadata(&wal_path) {
+        let migrate = match heraclitus_core::mundo::fs::metadata(&wal_path) {
             Ok(_) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => return Err(StorageError::from(StorageIOError::read_logs(io_err(e)))),
@@ -266,7 +312,14 @@ impl FileRaftLog {
         } else {
             wal_path.clone()
         };
-        let (entries, last_purged, valid_len, saw_compaction) = Self::replay(&source, migrate)?;
+        let limite = duravel::confirmado(&dir, LIMITE_DO_WAL)
+            .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?;
+        let confirmado = match limite {
+            Confirmado::Ate(n) if !migrate => Some(n),
+            _ => None,
+        };
+        let (entries, last_purged, valid_len, saw_compaction) =
+            Self::replay(&source, migrate, confirmado)?;
         // Auditoria recursiva, iteração 3: validar a fronteira comprometida
         // durável ANTES de alterar o WAL. Um prefixo corrompido pode parecer
         // uma escrita final interrompida; a recuperação não pode descartar
@@ -329,7 +382,7 @@ impl FileRaftLog {
             f.sync_all()
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             drop(f);
-            std::fs::rename(&tmp, &wal_path)
+            heraclitus_core::ficheiros::substituir(&tmp, &wal_path)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
             fsync_dir(&dir)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
@@ -342,14 +395,24 @@ impl FileRaftLog {
             .truncate(false) // preserva o conteúdo existente; truncamos a cauda torn à mão
             .open(&wal_path)
             .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?;
-        if !migrate {
+        let tamanho = wal
+            .metadata()
+            .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?
+            .len();
+        // O que está depois do limite lê-se, mas pode nunca ter chegado ao disco
+        // (um `fsync` que falhou): só vale depois de escrito outra vez.
+        let por_confirmar = confirmado.is_some_and(|c| c != tamanho);
+        if !migrate && !por_confirmar {
             wal.set_len(valid_len)
                 .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         }
         wal.sync_all()
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         let mut wal = wal;
-        wal.seek(SeekFrom::End(0))
+        let fim = wal
+            .seek(SeekFrom::End(0))
+            .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
+        let marcador = Marcador::abrir(&dir)
             .map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
         // A entrada de diretório do WAL recém-criado tem de ser durável também.
         fsync_dir(&dir).map_err(|e| StorageError::from(StorageIOError::write_logs(io_err(e))))?;
@@ -360,26 +423,85 @@ impl FileRaftLog {
             entries,
             last_purged,
             committed_persistido: meta.committed,
-            committed_persistido_em: std::time::Instant::now(),
+            committed_persistido_em: heraclitus_core::mundo::relogio::Instant::now(),
             meta,
+            marcador,
+            estragado: false,
+            purga_adiada: None,
         };
         // R23: se o replay consumiu Truncate/Purge, o ficheiro tem lixo morto —
         // compacta já, para que reaberturas sucessivas não acumulem para sempre.
-        if saw_compaction && !migrate {
+        if (saw_compaction && !migrate) || por_confirmar {
             inner.rewrite_wal()?;
+        } else {
+            inner.publicar_limite(fim)?;
         }
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            aplicado: None,
         })
+    }
+
+    /// Só se esquece no disco do que `sm` já lá tem.
+    ///
+    /// Sem isto, um nó que morresse a instalar um snapshot ficava sem as entradas
+    /// (já purgadas) e sem o snapshot (por instalar), e nunca mais arrancava
+    /// (achado pelo simulador).
+    pub fn seguindo(mut self, sm: &EpisodeStateMachine) -> Self {
+        self.aplicado = Some(sm.aplicado());
+        self
+    }
+
+    /// Faz a purga adiada, se houver e a máquina de estados já lá chegou.
+    ///
+    /// Auditoria recursiva 2027-01-01 (#8): isto ESPERAVA sem prazo pelo
+    /// snapshot. Se ele nunca viesse — ou se quem o instala precisasse do
+    /// core do openraft, bloqueado aqui dentro do append — o nó encravava
+    /// para sempre, sem erro. Esperar não é preciso para segurança: até ao
+    /// `rewrite_wal`, as entradas purgadas continuam no ficheiro, logo
+    /// gravar entradas novas a seguir é seguro (um restart relê tudo e a
+    /// máquina de estados reaplica o que lhe falta). O que não pode
+    /// acontecer antes de o snapshot estar instalado é o REWRITE que as
+    /// deita fora — e esse só corre aqui, quando o aplicado já chegou.
+    /// Enquanto não chega, a purga fica adiada e tenta-se outra vez na
+    /// escrita seguinte; o custo é só um WAL por compactar.
+    async fn purgar_o_adiado(&self) -> Result<(), StorageError<NodeId>> {
+        let adiada = self.inner.lock().unwrap().purga_adiada;
+        let (Some(ate), Some(aplicado)) = (adiada, self.aplicado.clone()) else {
+            return Ok(());
+        };
+        let estado = *aplicado.borrow();
+        match estado {
+            // A máquina de estados parou (erro no apply/install): gravar
+            // mais entradas por cima disso só escondia a paragem.
+            None => Err(StorageError::from(StorageIOError::write_logs(io_err(
+                "a máquina de estados parou antes de instalar o snapshot",
+            )))),
+            Some(a) if a >= Some(ate) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.purga_adiada = None;
+                inner.rewrite_wal()
+            }
+            // Ainda a caminho: não bloquear quem escreve.
+            Some(_) => Ok(()),
+        }
     }
 
     /// Replaya o WAL registo a registo. Devolve (entradas, last_purged, offset
     /// do último registo COMPLETO, viu-compactações) — o offset serve para
     /// truncar a cauda torn; a flag dispara o rewrite compactado (R23).
+    ///
+    /// `confirmado` é até onde um `fsync` já tinha voltado com êxito. Um corte de
+    /// energia pode deixar zeros ou sectores fora de ordem no que ainda não
+    /// estava: dali para a frente, um registo ilegível é o fim do WAL, porque
+    /// nenhuma dessas entradas foi reconhecida. Antes dali é corrupção, e o nó
+    /// recusa arrancar. Sem limite (`None`, um WAL de uma versão anterior) não
+    /// se sabe distinguir, e recusa-se sempre.
     #[allow(clippy::type_complexity)]
     fn replay(
         wal_path: &Path,
         legacy: bool,
+        confirmado: Option<u64>,
     ) -> Result<
         (
             BTreeMap<u64, Entry<TypeConfig>>,
@@ -419,8 +541,18 @@ impl FileRaftLog {
             .metadata()
             .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?
             .len();
+        if confirmado.is_some_and(|c| file_size < c) {
+            return Err(StorageError::from(StorageIOError::read_logs(io_err(
+                format!(
+                    "o WAL do raft tem {file_size} bytes e já teve {} confirmados no disco",
+                    confirmado.unwrap_or_default()
+                ),
+            ))));
+        }
         let mut reader = BufReader::new(file);
         let mut pos: u64 = 0;
+        // Um registo ilegível a partir de `pos` nunca foi reconhecido?
+        let por_reconhecer = |pos: u64| confirmado.is_some_and(|c| pos >= c);
         loop {
             // Cauda torn vs corrupção a meio: uma cauda torn é um SUFIXO curto
             // (o crash parou a meio do write_all) — o ficheiro acaba DENTRO do
@@ -443,6 +575,9 @@ impl FileRaftLog {
                     || crc32fast::hash(&header[..8])
                         != u32::from_le_bytes(header[8..12].try_into().unwrap())
                 {
+                    if por_reconhecer(pos) {
+                        break;
+                    }
                     return Err(StorageError::from(StorageIOError::read_logs(io_err(
                         format!("WAL raft header checksum mismatch at {pos}; refusing to truncate"),
                     ))));
@@ -470,6 +605,9 @@ impl FileRaftLog {
                     .read_exact(&mut crc)
                     .map_err(|e| StorageError::from(StorageIOError::read_logs(io_err(e))))?;
                 if crc32fast::hash(&payload) != u32::from_le_bytes(crc) {
+                    if por_reconhecer(pos) {
+                        break;
+                    }
                     return Err(StorageError::from(StorageIOError::read_logs(io_err(
                         format!(
                             "WAL raft payload checksum mismatch at {pos}; refusing to truncate"
@@ -490,7 +628,7 @@ impl FileRaftLog {
                     // re-replica dos pares) em vez de perder entradas em silêncio.
                     return Err(StorageError::from(StorageIOError::read_logs(io_err(
                         format!(
-                            "registo corrupto no WAL raft (offset {pos}, {len} bytes): {e}; \
+                            "registro corrupto no WAL raft (offset {pos}, {len} bytes): {e}; \
                              recuso truncar — apagar o diretório raft e re-replicar"
                         ),
                     ))));
@@ -525,6 +663,11 @@ impl FileRaftLog {
             pos += header_len as u64 + len as u64 + trailer_len;
             valid_len = pos;
         }
+        if let Some(c) = confirmado.filter(|c| valid_len < *c) {
+            return Err(StorageError::from(StorageIOError::read_logs(io_err(
+                format!("o WAL do raft lê-se até {valid_len} e estava confirmado até {c}"),
+            ))));
+        }
         Ok((entries, last_purged, valid_len, saw_compaction))
     }
 
@@ -548,7 +691,22 @@ impl FileRaftLog {
         // meio do lote deixa uma cauda meia-escrita, que é exactamente o que o
         // `replay` já trata — e nenhuma dessas entradas foi reconhecida.
         let mut escreveu = false;
+        let mut anterior = inner.last_log_id().map(|l| l.index);
         for e in entries {
+            // Um nó com outra versão pode ainda mandar um buraco (ver
+            // `try_get_log_entries`): antes parar do que ficar diferente dos outros.
+            let i = e.log_id.index;
+            if anterior.is_some_and(|a| i > a + 1) {
+                return Err(StorageIOError::write_log_entry(
+                    e.log_id,
+                    openraft::AnyError::error(format!(
+                        "a entrada {i} não vem a seguir à {}",
+                        anterior.unwrap_or(0)
+                    )),
+                )
+                .into());
+            }
+            anterior = Some(i);
             inner.write_record(&LogRecord::Insert(e.clone()))?;
             inner.entries.insert(e.log_id.index, e);
             escreveu = true;
@@ -606,7 +764,23 @@ impl RaftLogReader<TypeConfig> for FileRaftLog {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+        use std::ops::Bound;
         let inner = self.inner.lock().unwrap();
+        let de = match range.start_bound() {
+            Bound::Included(i) => *i,
+            Bound::Excluded(i) => i + 1,
+            Bound::Unbounded => 0,
+        };
+        // O princípio já se deitou fora: não se dá o resto como se fosse tudo.
+        //
+        // Quem foi líder pode ainda ter um envio à espera de vez quando, já seguidor,
+        // limpa o log. O openraft lia então o que sobrava e mandava-o como a
+        // continuação do que o outro nó tinha. Esse nó gravava-o com um buraco no
+        // meio e ficava diferente dos outros para sempre (achado pelo simulador).
+        // Vazio é um batimento, e a resposta diz-lhe que já não é líder.
+        if inner.last_purged.is_some_and(|p| de <= p.index) && de > 0 {
+            return Ok(Vec::new());
+        }
         Ok(inner.entries.range(range).map(|(_, e)| e.clone()).collect())
     }
 }
@@ -640,6 +814,8 @@ impl RaftLogStorage<TypeConfig> for FileRaftLog {
         &mut self,
         committed: Option<LogId<NodeId>>,
     ) -> Result<(), StorageError<NodeId>> {
+        // A fronteira não pode ficar no disco à frente do WAL.
+        self.purgar_o_adiado().await?;
         let mut inner = self.inner.lock().unwrap();
         inner.meta.committed = committed;
         let gravar = match (committed, inner.committed_persistido) {
@@ -668,13 +844,15 @@ impl RaftLogStorage<TypeConfig> for FileRaftLog {
     where
         I: IntoIterator<Item = Entry<TypeConfig>> + Send,
     {
-        self.append_sync(entries)?; // fsync por registo lá dentro
+        self.purgar_o_adiado().await?;
+        self.append_sync(entries)?; // um fsync por lote lá dentro
                                     // O fsync já aconteceu ⇒ o ack de quórum é respaldado por durabilidade.
         callback.log_io_completed(Ok(()));
         Ok(())
     }
 
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        self.purgar_o_adiado().await?;
         let mut inner = self.inner.lock().unwrap();
         inner.append_record(&LogRecord::Truncate(log_id.index))?;
         inner.entries.split_off(&log_id.index);
@@ -682,10 +860,18 @@ impl RaftLogStorage<TypeConfig> for FileRaftLog {
     }
 
     async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+        self.purgar_o_adiado().await?;
+        let ja_esta = self
+            .aplicado
+            .as_ref()
+            .is_none_or(|a| matches!(*a.borrow(), Some(a) if a >= Some(log_id)));
         let mut inner = self.inner.lock().unwrap();
-        inner.append_record(&LogRecord::Purge(log_id))?;
         inner.entries = inner.entries.split_off(&(log_id.index + 1));
         inner.last_purged = Some(log_id);
+        if !ja_esta {
+            inner.purga_adiada = Some(log_id);
+            return Ok(());
+        }
         // R23: o purge (pós-snapshot) deixa poucas entradas vivas — o momento
         // certo para compactar o ficheiro em vez de o deixar crescer para sempre.
         inner.rewrite_wal()?;
@@ -715,6 +901,36 @@ mod tests {
             assert!(FileRaftLog::open(dir.path()).is_err(), "offset {at}");
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
+    }
+
+    /// Um corte de energia deixa zeros no que ainda não estava sincronizado. O nó
+    /// tem de arrancar sem essas entradas; e recusar se os zeros estiverem no que
+    /// já tinha confirmado.
+    #[test]
+    fn lixo_na_cauda_por_confirmar_nao_impede_o_arranque() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = FileRaftLog::open(dir.path()).unwrap();
+        log.append_sync([entry(1, 1, "a"), entry(2, 1, "b")])
+            .unwrap();
+        drop(log);
+        let caminho = dir.path().join(WAL_NAME);
+        let certo = std::fs::read(&caminho).unwrap();
+        let mut com_zeros = certo.clone();
+        com_zeros.extend_from_slice(&[0; 4096]);
+        std::fs::write(&caminho, &com_zeros).unwrap();
+        let log = FileRaftLog::open(dir.path()).unwrap();
+        assert_eq!(log.inner.lock().unwrap().entries.len(), 2);
+        log.append_sync([entry(3, 1, "c")]).unwrap();
+        drop(log);
+        let mut mexido = std::fs::read(&caminho).unwrap();
+        assert!(mexido.len() > certo.len() && mexido.len() < com_zeros.len());
+        let meio = certo.len() - 8;
+        mexido[meio..].fill(0);
+        std::fs::write(&caminho, &mexido).unwrap();
+        assert!(FileRaftLog::open(dir.path()).is_err());
+        // E um ficheiro mais curto do que o confirmado também perdeu entradas.
+        std::fs::write(&caminho, &certo).unwrap();
+        assert!(FileRaftLog::open(dir.path()).is_err());
     }
 
     #[test]
@@ -807,6 +1023,21 @@ mod tests {
             FileRaftLog::open(dir.path()).is_err(),
             "meta corrompido tem de recusar arrancar, não repor o voto a None"
         );
+    }
+
+    /// Um envio de quando este nó era líder, que acorda depois de o log ser limpo.
+    #[tokio::test]
+    async fn o_que_ja_se_limpou_nao_se_le_a_meio() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = FileRaftLog::open(dir.path()).unwrap();
+        append(&mut log, (1..=6).map(|i| entry(i, 1, "x")).collect()).await;
+        log.purge(entry(4, 1, "x").log_id).await.unwrap();
+        assert!(log.try_get_log_entries(3..7).await.unwrap().is_empty());
+        let resto = log.try_get_log_entries(5..7).await.unwrap();
+        assert_eq!(resto.len(), 2);
+        // E o buraco não se grava, venha de onde vier.
+        assert!(log.append_sync([entry(9, 1, "x")]).is_err());
+        log.append_sync([entry(7, 1, "x")]).unwrap();
     }
 
     #[tokio::test]
@@ -1080,6 +1311,56 @@ mod tests {
         assert!(
             resultado.is_err(),
             "um meta.bin ilegível tem de recusar arrancar em vez de esquecer o voto"
+        );
+    }
+    /// Auditoria recursiva 2027-01-01 (#8): a purga adiada (snapshot ainda
+    /// por instalar) fazia o append/save_committed seguinte esperar SEM
+    /// prazo pela máquina de estados. Se o snapshot nunca chegasse — ou se
+    /// quem o instala precisasse do core que está bloqueado aqui — o nó
+    /// encravava para sempre, sem erro.
+    #[tokio::test]
+    async fn purga_adiada_nao_encrava_a_escrita_seguinte() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = std::sync::Arc::new(
+            heraclitus_log::AnyLog::open(
+                crate::formato_de_teste(),
+                dir.path().join("episodios"),
+                1 << 20,
+                heraclitus_core::FsyncPolicy::Always,
+            )
+            .unwrap(),
+        );
+        // SM vazia: aplicado = None, nunca chega ao ponto da purga.
+        let sm = EpisodeStateMachine::open_durable(log, dir.path().join("sm")).unwrap();
+        let mut raft = FileRaftLog::open(dir.path().join("raft"))
+            .unwrap()
+            .seguindo(&sm);
+        raft.append_sync([entry(1, 1, "um"), entry(2, 1, "dois")])
+            .unwrap();
+        raft.purge(LogId::new(CommittedLeaderId::new(1, 0), 2))
+            .await
+            .unwrap();
+        // A escrita seguinte tem de responder (ok ou erro), nunca pendurar.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            raft.save_committed(Some(LogId::new(CommittedLeaderId::new(1, 0), 2))),
+        )
+        .await;
+        assert!(
+            matches!(r, Ok(Ok(()))),
+            "save_committed ficou pendurado à espera do snapshot: {r:?}"
+        );
+        // E nada se perdeu: sem rewrite, o WAL continua com as entradas, e
+        // um restart volta a vê-las (a purga só se persiste depois de o
+        // snapshot estar instalado).
+        raft.append_sync([entry(3, 1, "tres")]).unwrap();
+        drop(raft);
+        let mut reaberto = FileRaftLog::open(dir.path().join("raft")).unwrap();
+        let entradas = reaberto.try_get_log_entries(0..=3).await.unwrap();
+        assert_eq!(
+            entradas.len(),
+            3,
+            "entradas perdidas com a purga adiada: {entradas:?}"
         );
     }
 }

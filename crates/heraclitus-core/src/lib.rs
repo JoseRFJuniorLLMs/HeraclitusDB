@@ -7,20 +7,24 @@
 pub mod artifact_registry;
 pub mod canonical;
 pub mod capability;
+pub mod condicao;
 pub mod config;
 pub mod consistency;
 pub mod contracts;
 pub mod cost;
+pub mod data;
 pub mod dispatcher;
 pub mod ebr;
 pub mod error;
 pub mod event;
+pub mod ficheiros;
 pub mod flight;
 pub mod format_version;
 pub mod hlc;
 pub mod id;
 pub mod ir;
 pub mod memoria;
+pub mod mundo;
 pub mod numa;
 pub mod runtime;
 pub mod sandbox;
@@ -31,9 +35,10 @@ pub mod vm;
 pub use canonical::CanonicalKeyCodec;
 pub use capability::CapabilityCatalog;
 pub use config::{
-    AccessCredential, AccessRole, CursorPolicy, FsyncPolicy, HeraclitusConfig, IndexMemoryPolicy,
-    RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config, SentinelL2Config,
-    SentinelL3Config, SentinelMode, SentinelRecoveryConfig, SentinelThreatConfig, StorageFormat,
+    AccessCredential, AccessRole, AccessScope, CursorPolicy, FsyncPolicy, HeraclitusConfig,
+    IndexMemoryPolicy, Module, RaftTransport, ReplicationConfig, SentinelConfig, SentinelL1Config,
+    SentinelL2Config, SentinelL3Config, SentinelMode, SentinelRecoveryConfig, SentinelThreatConfig,
+    StorageFormat,
 };
 pub use consistency::IsolationLevel;
 pub use error::HeraclitusError;

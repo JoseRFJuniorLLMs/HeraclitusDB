@@ -2,6 +2,7 @@
 
 use heraclitus_client::{AppendOptions, Client};
 use heraclitus_core::HeraclitusConfig;
+use heraclitus_server::modulos::Presenca;
 
 #[tokio::test]
 async fn grpc_roundtrip() {
@@ -15,30 +16,22 @@ async fn grpc_roundtrip() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
+    let com_busca = heraclitus_core::Module::Search.compilado();
     let config = HeraclitusConfig {
+        modules: com_busca
+            .then_some(heraclitus_core::Module::Search)
+            .into_iter()
+            .collect(),
         data_dir: dir.path().to_path_buf(),
         grpc_addr: format!("127.0.0.1:{grpc_port}"),
         rest_addr: format!("127.0.0.1:{rest_port}"),
-        ..Default::default()
-    };
-
-    // The console on an ephemeral port: the default `0.0.0.0:8080` is often
-    // taken on a developer machine, `serve` then fails, and the connect loop
-    // below used to wait forever.
-    let mut plane = heraclitus_server::agent_plane::AgentPlane::default();
-    plane.black_box.console.addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("127.0.0.1:{}", l.local_addr().unwrap().port())
+        ..HeraclitusConfig::default()
     };
 
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(heraclitus_server::serve_with_agent_plane(
-        config,
-        plane,
-        async {
-            let _ = stop_rx.await;
-        },
-    ));
+    let server = tokio::spawn(heraclitus_server::serve(config, async {
+        let _ = stop_rx.await;
+    }));
 
     // Connect with retry while the server boots — bounded, and failing with the
     // reason if the server already gave up.
@@ -88,12 +81,19 @@ async fn grpc_roundtrip() {
     assert!(plan.as_str().unwrap().contains("ScanFilter"));
 
     // Two-stage recall.
-    let hits = client.recall("river", 2).await.unwrap();
-    assert!(!hits.as_array().unwrap().is_empty());
-
+    let recall = client.recall("river", 2).await;
     // NEAREST hits the HNSW + memtable merge path.
-    let nn = client.query("NEAREST ([0.3, 0.1], 1)").await.unwrap();
-    assert_eq!(nn.as_array().unwrap().len(), 1);
+    let nearest = client.query("NEAREST ([0.3, 0.1], 1)").await;
+    if com_busca {
+        assert!(!recall.unwrap().as_array().unwrap().is_empty());
+        assert_eq!(nearest.unwrap().as_array().unwrap().len(), 1);
+    } else {
+        // Edição de núcleo: o erro diz que módulo falta, com um código próprio.
+        for erro in [recall.unwrap_err(), nearest.unwrap_err()] {
+            assert_eq!(erro.code(), tonic::Code::FailedPrecondition);
+            assert!(erro.message().contains("`search` module"), "{erro}");
+        }
+    }
 
     // Snapshot + admin stats/verify.
     assert_eq!(client.snapshot().await.unwrap(), 3);

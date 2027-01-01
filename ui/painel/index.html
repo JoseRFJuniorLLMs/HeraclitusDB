@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-fuso="0">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HeraclitusDB</title>
+<link rel="stylesheet" href="/painel/painel.css">
+<script src="/painel/painel.js" defer></script>
+</head>
+<body>
+<header>
+  <strong>HeraclitusDB</strong>
+  <span id="base" class="mono fraco"></span>
+  <button id="sair" class="ligacao" hidden>Sair</button>
+</header>
+
+<main>
+  <form id="entrar" class="cartao estreito" hidden>
+    <h1>Entrar</h1>
+    <label for="credencial">Credencial</label>
+    <input id="credencial" type="password" autocomplete="off" spellcheck="false">
+    <p class="fraco">O texto do arquivo <span class="mono">.token</span> criado na instalação. Fica só
+      nesta aba e se perde ao fechá-la.</p>
+    <button>Entrar</button>
+    <p id="entrar-erro" class="erro" role="alert"></p>
+  </form>
+
+  <div id="dentro" hidden>
+    <section id="resumo" class="quadro" aria-label="Situação da base"></section>
+    <p id="aviso" class="aviso" role="alert" hidden></p>
+
+    <section class="cartao">
+      <h2>Histórico de um documento</h2>
+      <form id="procurar" class="linha">
+        <div class="cresce"><label for="doc">Documento</label>
+          <input id="doc" required autocomplete="off" placeholder="of-12"></div>
+        <div><label for="valia">Que valia em</label><input id="valia" type="date"></div>
+        <div><label for="sabido">Que se sabia em</label><input id="sabido" type="date"></div>
+        <button>Procurar</button>
+      </form>
+      <div id="versoes" aria-live="polite"></div>
+    </section>
+
+    <section class="cartao">
+      <h2>Consulta</h2>
+      <form id="consultar">
+        <label for="gql">Texto da consulta</label>
+        <textarea id="gql" rows="3" spellcheck="false" class="mono">MATCH (n) RETURN n ORDER BY n.lsn DESC LIMIT 20</textarea>
+        <button>Consultar</button>
+      </form>
+      <div id="linhas" aria-live="polite"></div>
+    </section>
+  </div>
+</main>
+
+<footer class="fraco">O painel só lê. As provas que ele baixa se conferem fora daqui, em outra máquina, com
+  <span class="mono">heraclitus-verify</span>.</footer>
+</body>
+</html>

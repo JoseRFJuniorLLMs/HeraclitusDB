@@ -227,6 +227,7 @@ pub fn persist(
     line.push('\n');
     // append-only manifest, mirroring the log's own ethos
     use std::io::Write;
+    isolar_cauda_rasgada(dir)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -239,23 +240,77 @@ pub fn persist(
 }
 
 /// Read all receipts from the manifest, oldest first.
-/// Uma escrita interrompida antes do reconhecimento pode deixar a última linha
-/// incompleta. É erro para recuperação explícita; nunca se descarta evidência.
+///
+/// Uma queda a meio do append deixa a última linha incompleta. Esse recibo nunca
+/// foi confirmado a ninguém, e recusar o ficheiro inteiro por causa dele
+/// escondia todos os que foram: é ignorado, com aviso. Uma linha ilegível em
+/// qualquer outro sítio continua a ser erro.
 pub fn load_manifest(dir: impl AsRef<Path>) -> Result<Vec<LegalReceipt>, CompError> {
     let path = manifest_path(dir.as_ref());
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let text = std::fs::read_to_string(&path)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
     let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        out.push(serde_json::from_str(line)?);
+        match serde_json::from_slice(line) {
+            Ok(r) => out.push(r),
+            Err(e) if !line.ends_with(b"\n") => tracing::warn!(
+                path = %path.display(),
+                erro = %e,
+                "a última linha dos recibos ficou incompleta numa queda e foi ignorada"
+            ),
+            Err(e) => return Err(e.into()),
+        }
     }
     Ok(out)
+}
+
+/// A última linha, se uma queda a deixou incompleta. Quem apresenta os recibos
+/// a alguém tem de o dizer: o [`load_manifest`] só avisa no diário do processo.
+pub fn cauda_incompleta(dir: impl AsRef<Path>) -> Result<Option<Vec<u8>>, CompError> {
+    let bytes = match std::fs::read(manifest_path(dir.as_ref())) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let cauda = bytes.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+    let rasgada = !cauda.is_empty() && serde_json::from_slice::<LegalReceipt>(cauda).is_err();
+    Ok(rasgada.then(|| cauda.to_vec()))
+}
+
+/// Tira do manifesto uma última linha incompleta, antes de acrescentar: sem
+/// isto o recibo novo colava-se a ela e ficavam os dois ilegíveis. Os bytes são
+/// guardados ao lado, não apagados.
+fn isolar_cauda_rasgada(dir: &Path) -> Result<(), CompError> {
+    use std::io::Write;
+    let path = manifest_path(dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let inicio = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
+    if serde_json::from_slice::<LegalReceipt>(&bytes[inicio..]).is_ok() {
+        // Só faltou o fim de linha: o recibo está inteiro.
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        return Ok(());
+    }
+    let mut guardada = std::fs::File::create(dir.join(format!("manifest.incompleta-{inicio}")))?;
+    guardada.write_all(&bytes[inicio..])?;
+    guardada.sync_all()?;
+    f.set_len(inicio as u64)?;
+    f.sync_all()?;
+    sync_receipts_dir(dir)
 }
 
 /// Read the raw token bytes referenced by a receipt.
@@ -386,7 +441,10 @@ mod tests {
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"{\"lsn\":");
         std::fs::write(&path, &bytes).unwrap();
-        assert!(load_manifest(dir.path()).is_err());
+        // Os recibos confirmados continuam a ler-se, a cauda diz-se, e a
+        // leitura não toca no ficheiro.
+        assert_eq!(load_manifest(dir.path()).unwrap().len(), 1);
+        assert_eq!(cauda_incompleta(dir.path()).unwrap().unwrap(), b"{\"lsn\":");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(read_token(dir.path(), &receipt).unwrap(), b"token");
     }
@@ -409,5 +467,59 @@ mod tests {
         );
         assert_eq!(receipt.authority_gen_unix_ms, None);
         assert_eq!(receipt.tsa_policy_oid, None);
+    }
+
+    /// Uma queda a meio do append deixava a última linha incompleta e, com ela,
+    /// todos os recibos ilegíveis; o seguinte colava-se a ela.
+    #[test]
+    fn uma_ultima_linha_rasgada_nao_esconde_os_recibos_anteriores() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let gravar = |lsn| {
+            let c = Commitment {
+                lsn,
+                root: [3u8; 32],
+                segments: 2,
+                domain: crate::commit::CommitmentDomain::V6Logical,
+            };
+            let t = TimestampEvidence {
+                recorded_unix_ms: 1,
+                authority_gen_unix_ms: None,
+                validation_state: TimestampValidationState::DevelopmentOnly,
+                tsa_policy_oid: None,
+            };
+            persist(dir.path(), &c, &[4u8; 32], "p", t, b"tok").unwrap();
+        };
+        gravar(1);
+        gravar(2);
+        let caminho = manifest_path(dir.path());
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&caminho)
+            .unwrap();
+        f.write_all(b"{\"lsn\": 3, \"segm").unwrap();
+        drop(f);
+        assert_eq!(load_manifest(dir.path()).unwrap().len(), 2);
+
+        gravar(4);
+        let lsns: Vec<_> = load_manifest(dir.path())
+            .unwrap()
+            .iter()
+            .map(|r| r.lsn)
+            .collect();
+        assert_eq!(lsns, [1, 2, 4]);
+        let guardada = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains("incompleta"))
+            .expect("os bytes rasgados guardam-se");
+        assert!(std::fs::read(guardada.path())
+            .unwrap()
+            .starts_with(b"{\"lsn\": 3"));
+
+        // No meio do ficheiro já não é uma queda: é um ficheiro estragado.
+        let texto = std::fs::read_to_string(&caminho).unwrap();
+        std::fs::write(&caminho, texto.replacen('{', "", 1)).unwrap();
+        assert!(load_manifest(dir.path()).is_err());
     }
 }

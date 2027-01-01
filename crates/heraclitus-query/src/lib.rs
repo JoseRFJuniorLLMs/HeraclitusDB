@@ -5,6 +5,7 @@
 //! v0.1. `CREATE` lowers to a log append; reads carry an optional snapshot
 //! (`AS OF LSN n` / `AS OF TIMESTAMP t`).
 
+pub mod alcance;
 pub mod ast;
 pub mod backend;
 pub mod fusion;
@@ -610,6 +611,18 @@ mod tests {
         assert_eq!(v["lsn"].as_u64().unwrap(), 10);
         let back = execute("MATCH (n) WHERE n.note = \"fresh\" RETURN n", &be).unwrap();
         assert_eq!(back.as_array().unwrap().len(), 1);
+    }
+
+    /// Auditoria recursiva 2027-01-01 (extra): `CREATE (n:Action
+    /// {action_id: ...})` forjava uma ação do DECIDE e envenenava o
+    /// conjunto de idempotência dele para sempre.
+    #[test]
+    fn create_action_nao_forja_acao_do_decide() {
+        let (_d, be) = seeded_backend();
+        let r = execute("CREATE (n:Action {action_id: \"flag_anomaly:H\"})", &be);
+        assert!(r.is_err(), "CREATE :Action tinha de ser recusado: {r:?}");
+        let actions = execute("MATCH (n:Action) RETURN n", &be).unwrap();
+        assert_eq!(actions.as_array().unwrap().len(), 0);
     }
 
     /// Seeds a small provenance chain a←b←c plus a distilled fact f from {a,b},
@@ -2069,7 +2082,7 @@ mod tests {
 
         // EXPLAIN mostra a fase de valid time.
         let s = explain("MATCH (n) VALID AT 1700 RETURN n").unwrap();
-        assert!(s.contains("ValidAt(1700)"), "{s}");
+        assert!(s.contains("ValidAt(Numero(1700))"), "{s}");
     }
 
     #[test]

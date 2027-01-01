@@ -165,19 +165,19 @@ pub fn run(
                     checks.push(if partidas > 0 {
                         Check::fail(
                             "current integrity",
-                            format!("{partidas} registo(s) da amostra com prova que não fecha"),
+                            format!("{partidas} registro(s) da amostra com prova que não fecha"),
                             "não represente esta evidência como verificada; corra `heraclitus storage doctor`",
                         )
                     } else if provadas == 0 && por_selar > 0 {
                         Check::warn(
                             "current integrity",
-                            format!("{n} registos; nenhum segmento selado ainda ({por_selar} por selar)"),
-                            "a prova aparece quando o segmento sela; `v6_packing_interval_secs` controla a cadência",
+                            format!("{n} registros; nenhum segmento selado ainda ({por_selar} por selar)"),
+                            "a prova aparece quando o segmento sela; `v6_seal_interval_secs` controla a cadência",
                         )
                     } else {
                         Check::ok(
                             "current integrity",
-                            format!("{n} registos; {provadas} da amostra com prova válida"),
+                            format!("{n} registros; {provadas} da amostra com prova válida"),
                         )
                     });
                 }
@@ -201,7 +201,7 @@ pub fn run(
         Check::fail(
             "OTLP listener",
             "sem `otlp.http_addr`",
-            "defina `otlp.http_addr = \"0.0.0.0:4318\"`",
+            "defina `otlp.http_addr = \"127.0.0.1:4318\"`",
         )
     } else {
         Check::ok(
@@ -243,7 +243,7 @@ pub fn run(
                 "passe a `shadow` para ver o que seria bloqueado antes de bloquear",
             ),
             GatewayMode::Shadow => {
-                Check::ok("gateway mode", "shadow — avalia e regista, não bloqueia")
+                Check::ok("gateway mode", "shadow — avalia e registra, não bloqueia")
             }
             GatewayMode::Enforce => Check::ok("gateway mode", "enforce — bloqueia"),
         }
