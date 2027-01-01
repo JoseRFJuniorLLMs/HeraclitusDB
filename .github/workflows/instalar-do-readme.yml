@@ -16,12 +16,12 @@ jobs:
     steps:
       - name: O comando do README
         run: curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
-      - name: O serviço responde, é a 6.0.0, grava, prova e aguenta um reinício
+      - name: O serviço responde, é a 6.0.1, grava, prova e aguenta um reinício
         run: |
           set -euxo pipefail
           systemctl is-active heraclitusdb
-          heraclitus-server --version | grep -F "heraclitus-server 6.0.0 "
-          for p in heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private; do "$p" --version | grep -F 6.0.0; done
+          heraclitus-server --version | grep -F "heraclitus-server 6.0.1 "
+          for p in heraclitus heraclitus-verify heraclitus-auditor heraclitus-carontes heraclitus-witness heraclitus-author heraclitus-delivery heraclitus-private; do "$p" --version | grep -F 6.0.1; done
           curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
           sudo ls -l /etc/heraclitusdb/credentials
           set +x
@@ -37,3 +37,29 @@ jobs:
         run: |
           curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
           systemctl is-active heraclitusdb
+  atualizacao:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: A 6.0.0 instalada, com registros
+        run: |
+          curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh -s -- --versao v6.0.0
+          heraclitus-server --version | grep -F "heraclitus-server 6.0.0 "
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
+          T="$(sudo cat /etc/heraclitusdb/credentials/writer.token)"
+          echo "::add-mask::$T"
+          for n in $(seq 1 200); do
+            curl -fsS -o /dev/null -H "authorization: Bearer $T" -H 'content-type: application/json' -d "{\"agent_id\":\"teste\",\"kind\":\"Ato\",\"content\":\"registro $n\"}" http://127.0.0.1:7475/v1/events
+          done
+      - name: O mesmo comando leva à 6.0.1, com os registros todos
+        run: |
+          curl -fsSL https://github.com/JoseRFJuniorLLMs/HeraclitusDB/releases/latest/download/instalar.sh | sudo sh
+          heraclitus-server --version | grep -F "heraclitus-server 6.0.1 "
+          systemctl is-active heraclitusdb
+          curl -fsS --retry 20 --retry-connrefused --retry-delay 1 http://127.0.0.1:7475/healthz
+          T="$(sudo cat /etc/heraclitusdb/credentials/writer.token)"
+          echo "::add-mask::$T"
+          consulta() { curl -fsS -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"gql":"MATCH (n:Ato) RETURN n.content"}' http://127.0.0.1:7475/v1/query; }
+          test "$(consulta | grep -o 'registro [0-9]*' | sort -u | wc -l)" = 200
+          curl -fsS -H "authorization: Bearer $T" -H 'content-type: application/json' -d '{"agent_id":"teste","kind":"Ato","content":"registro 201"}' http://127.0.0.1:7475/v1/events
+          test "$(consulta | grep -o 'registro [0-9]*' | sort -u | wc -l)" = 201
