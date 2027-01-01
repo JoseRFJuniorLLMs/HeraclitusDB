@@ -55,6 +55,11 @@ Com cifra, use uma máquina de 8 GB até 5 milhões de registros e de 16 GB até
   até ser encerrado à força. Nenhum dado se perdia.
 - Uma troca da chave de assinatura interrompida no meio podia fazer o auditor acusar uma adulteração que não
   houve.
+- Em um cluster, uma gravação muito perto de 64 MB fazia o grupo parar de aceitar gravações. Agora ela é
+  recusada, com o motivo, e o grupo continua. Conteúdo desse tamanho vai pelos arquivos grandes em partes.
+- Duas mudanças de usuários ao mesmo tempo podiam desfazer uma a outra sem aviso.
+- Depois de restaurar uma cópia, as chaves podiam ficar legíveis para outros usuários da máquina.
+- Uma regra de agentes com um erro de escrita no alvo era ignorada sem aviso, e podia liberar o que devia barrar.
 
 ## O que muda ao atualizar
 
@@ -65,6 +70,8 @@ Com cifra, use uma máquina de 8 GB até 5 milhões de registros e de 16 GB até
   mTLS ou dentro da mesma máquina. Atualize todos os nós antes de contar com o reparo automático.
 - A entrega para um PostgreSQL em outra máquina exige TLS, como já faz a entrada. `sslmode=disable` no endereço
   de ligação desliga a exigência.
+- Um arquivo de regras de agentes com um campo desconhecido ou um alvo mal escrito deixa de carregar, e a
+  mensagem diz qual é. Confira o seu antes de atualizar.
 - Os clientes das versões anteriores continuam funcionando.
 
 Quem não ligar a assinatura de quem envia pode voltar à versão anterior sem converter a base. Quem a ligar

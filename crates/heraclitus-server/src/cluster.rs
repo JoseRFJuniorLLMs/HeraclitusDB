@@ -756,10 +756,10 @@ mod tests {
     }
 
     /// Um registo que não cabe no log do consenso recusa-se, e o grupo continua a andar.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn um_registo_grande_demais_nao_para_o_grupo() {
+    /// O maior que cabe chega a todos.
+    async fn um_registo_grande_demais(transporte: RaftTransport) {
         let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-        let todos = servidores(RaftTransport::Tcp, &dirs).await;
+        let todos = servidores(transporte, &dirs).await;
         let motores: Vec<_> = todos.iter().map(|s| s.bancos.principal().clone()).collect();
         write_via_cluster(&motores, obs("a", "antes")).await;
         // Cabe num pedido, e por isso chega aqui: o que o consenso lhe junta é que não.
@@ -774,11 +774,42 @@ mod tests {
             assert!(matches!(erro, HeraclitusError::Query(_)), "{erro}");
         }
         write_via_cluster(&motores, obs("a", "depois")).await;
+        // À justa: o que sobra é para o que não é conteúdo.
+        let justo = vec![b'y'; heraclitus_raft::durable::MAX_ENTRADA_BYTES - 1024];
+        let justo = Episode::new("a", EventKind::Observation, justo);
+        if cfg!(debug_assertions) {
+            // Sem optimizar, cada nó leva segundos a gravá-lo e perde a liderança a meio.
+            // Serve de máquina lenta: recusa-se, e o grupo continua a andar.
+            let e = motores[0].clone();
+            let _ = tokio::task::spawn_blocking(move || e.append(justo)).await;
+            write_via_cluster(&motores, obs("a", "por fim")).await;
+        } else {
+            let lsn = write_via_cluster(&motores, justo).await;
+            for e in &motores {
+                let prazo = tokio::time::Instant::now() + Duration::from_secs(60);
+                while e.head() <= lsn {
+                    assert!(tokio::time::Instant::now() < prazo, "não chegou a todos");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let v = e.log.read(lsn).unwrap().unwrap();
+                assert!(v.1.content.len() > 60 << 20 && v.1.content.iter().all(|b| *b == b'y'));
+            }
+        }
         for s in todos {
             s.registo.abort();
             s.bancos.fechar_todos().await;
             s.tasks.abort();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn um_registo_grande_demais_nao_para_o_grupo() {
+        um_registo_grande_demais(RaftTransport::Tcp).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn um_registo_grande_demais_nao_para_o_grupo_em_grpc() {
+        um_registo_grande_demais(RaftTransport::Grpc).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
