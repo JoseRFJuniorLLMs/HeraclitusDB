@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // O roteiro comum aos clientes, contra um servidor de verdade: ver sdk/conformidade.py.
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';

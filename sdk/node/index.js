@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Cliente do HeraclitusDB por HTTP, sem dependências.
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';

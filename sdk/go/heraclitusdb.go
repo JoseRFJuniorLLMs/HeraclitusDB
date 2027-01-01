@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Package heraclitusdb é o cliente do HeraclitusDB por HTTP, sem dependências.
 package heraclitusdb
 

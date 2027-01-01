@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 export const PART_SIZE: number;
 
 /** Um LSN, ou uma data (`Date` ou texto ISO 8601). */

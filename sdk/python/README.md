@@ -100,3 +100,8 @@ for ev in db.subscribe(from_lsn=db.head()):
 
 Notas: o cliente sobe o limite de mensagem gRPC para 256 MB (queries amplas como
 `MATCH (n) RETURN n` podem devolver dezenas de MB).
+
+## Licença
+
+[Apache 2.0](LICENSE). Copyright 2026 Jose R F Junior. Pode entrar num programa seu, de código aberto ou
+fechado. Vale para este cliente; o servidor do HeraclitusDB continua sob a GPL 2.0.

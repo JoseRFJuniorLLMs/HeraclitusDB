@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 package io.github.joserfjuniorllms.heraclitusdb;
 
 /** Uma recusa do servidor, ou a falta de resposta dele. */

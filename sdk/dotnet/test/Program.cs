@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // O roteiro comum aos clientes, contra um servidor de verdade: ver sdk/conformidade.py.
 // Um programa em vez de um projecto de testes, para não precisar de nenhum pacote.
 using System.Security.Cryptography;

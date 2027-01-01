@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Contra um servidor de verdade. Só corre com HERACLITUS_TEST_ADDR definido.
 
 HERACLITUS_TEST_ADDR=127.0.0.1:7474 pytest sdk/python/tests/test_servidor_real.py

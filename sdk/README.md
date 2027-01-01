@@ -10,6 +10,10 @@
 | Rust | [`../crates/heraclitus-client`](../crates/heraclitus-client) | gRPC | |
 | Python, sem servidor | [`python-embedded`](python-embedded) | no mesmo processo | |
 
+Os clientes para Java, .NET, Node, Go e Python estão sob a **Apache 2.0**: cada pasta tem o seu
+`LICENSE`, e podem entrar num programa de código aberto ou fechado. O servidor, o cliente em Rust e o
+`python-embedded`, que leva o banco dentro, continuam sob a [GPL 2.0](../LICENSE).
+
 Todos gravam, consultam, provam, seguem o log, administram e enviam arquivos em partes. Para outra
 linguagem, a API HTTP basta: o próprio servidor a mostra em `/docs`.
 

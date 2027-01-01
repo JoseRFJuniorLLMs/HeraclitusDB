@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Desenvolvedor: Jose R F Junior
 # web2ajax@gmail.com
 

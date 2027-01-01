@@ -48,3 +48,8 @@ deixava de conferir. Use `stringify`, do mesmo pacote, para os escrever.
 - **Comprovantes:** guarde o `receipt` como veio. O `heraclitus-verify` confere-o sem o banco.
 
 O roteiro de `sdk/conformidade.py` corre igual em todos os clientes, contra um servidor de verdade.
+
+## Licença
+
+[Apache 2.0](LICENSE). Copyright 2026 Jose R F Junior. Pode entrar num programa seu, de código aberto ou
+fechado. Vale para este cliente; o servidor do HeraclitusDB continua sob a GPL 2.0.

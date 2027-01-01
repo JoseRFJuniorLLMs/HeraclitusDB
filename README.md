@@ -903,6 +903,9 @@ Encontrou uma falha? Não abra uma issue pública: siga a [política de seguran�
 programa junto com bibliotecas sob a Apache 2.0. Pode usar, estudar, modificar e redistribuir, nos
 termos delas.
 
+Os clientes para Java, .NET, Node, Go e Python, em [`sdk`](sdk), são a parte que entra no seu programa
+e estão sob a Apache 2.0: pode usá-los num programa de código aberto ou fechado.
+
 ## Autoria
 
 **Jose R F Junior** · web2ajax@gmail.com

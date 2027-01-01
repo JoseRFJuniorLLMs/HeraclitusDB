@@ -9,7 +9,7 @@
   "files": ["index.js", "index.d.ts", "README.md"],
   "engines": { "node": ">=22" },
   "scripts": { "test": "node --test" },
-  "license": "GPL-2.0-only",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/JoseRFJuniorLLMs/HeraclitusDB.git",
