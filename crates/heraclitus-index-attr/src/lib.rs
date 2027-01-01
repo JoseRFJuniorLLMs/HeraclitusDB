@@ -292,7 +292,7 @@ mod regressions_g6 {
 /// no `Cargo.lock` do workspace por zero benefício de desempenho aqui. A
 /// correcção da tabela está presa pelo vector conhecido em
 /// `crc32_bate_com_o_vector_conhecido`.
-const TABELA_CRC32: [u32; 256] = {
+pub(crate) const TABELA_CRC32: [u32; 256] = {
     let mut tabela = [0u32; 256];
     let mut i = 0usize;
     while i < 256 {
@@ -1100,6 +1100,14 @@ impl AttrIndex {
             // chamador reconstrói por replay desde o LSN 0.
             segmentos.clear();
         }
+        // Segmentos sem checkpoint não são um índice completo: a cauda
+        // ativa vivia no checkpoint. Sem ele, o conjunto tem um buraco
+        // silencioso — ilegível, replay desde 0 (auditoria 2027-01-01 #1).
+        let segmentos_sem_checkpoint = !segmentos.is_empty()
+            && matches!(&lido, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        if segmentos_sem_checkpoint {
+            segmentos.clear();
+        }
         let montar = |inner: ResidentSnapshot, dirty: bool| {
             let mut idx = AttrIndex {
                 inner,
@@ -1111,7 +1119,7 @@ impl AttrIndex {
             idx.seq_segmento = idx.segmentos.len() as u64;
             idx
         };
-        if segmento_ilegivel {
+        if segmento_ilegivel || segmentos_sem_checkpoint {
             return (
                 montar(ResidentSnapshot::default(), true),
                 AberturaCheckpoint::Ilegivel,
@@ -1271,12 +1279,7 @@ impl AttrIndex {
     /// soma por segmento (um par repetido em dois segmentos conta duas
     /// vezes): contar distintos exatos exigiria varrer todos os segmentos.
     pub fn keys(&self) -> usize {
-        self.inner.exact.len()
-            + self
-                .segmentos
-                .iter()
-                .map(|s| s.exact_count)
-                .sum::<usize>()
+        self.inner.exact.len() + self.segmentos.iter().map(|s| s.exact_count).sum::<usize>()
     }
 
     /// Valores distintos indexados sob `field`, com quantos LSNs cada um.
@@ -1486,8 +1489,7 @@ impl AttrIndex {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner.exact.is_empty()
-            && self.segmentos.iter().all(|s| s.exact_count == 0)
+        self.inner.exact.is_empty() && self.segmentos.iter().all(|s| s.exact_count == 0)
     }
 
     /// Lê um checkpoint no formato CORRENTE (magic + v6 + CRC) em duas
@@ -2205,6 +2207,64 @@ mod tests {
         assert_eq!(re.watermark(), 1);
     }
 
+    /// Auditoria 2027-01-01, achado #1: segmento selado sem CRC/manifesto —
+    /// um byte corrompido (bloom/exact) tem de invalidar o conjunto e forçar
+    /// replay, nunca responder "não há" em silêncio. E checkpoint perdido
+    /// com segmentos presentes também é ilegível (a cauda ativa sumiria).
+    #[test]
+    fn segmento_selado_corrompido_ou_sem_checkpoint_exige_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = AttrIndex::open(dir.path());
+        idx.teto = 1; // sela na primeira verificação (4096 applies)
+        for i in 0..4096u64 {
+            idx.apply(i, &ep(&format!("cnpj{i:05}"), "EMPRESA"));
+        }
+        assert_eq!(idx.segmentos.len(), 1, "a montagem tem de selar 1 segmento");
+        idx.save(dir.path()).unwrap();
+        drop(idx);
+
+        // Íntegro: carrega e responde a partir do segmento.
+        let (re, abertura) = AttrIndex::open_reportando(dir.path());
+        assert_eq!(abertura, AberturaCheckpoint::Carregado);
+        assert_eq!(&*re.lookup("cnpj", "cnpj00042"), &[42]);
+        drop(re);
+
+        let seg = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("attr_seg_"))
+            })
+            .expect("segmento selado em disco");
+        let original = std::fs::read(&seg).unwrap();
+
+        // Um byte virado no meio do ficheiro (secção exact/bloom).
+        let mut corrompido = original.clone();
+        let meio = corrompido.len() / 2;
+        corrompido[meio] ^= 0xff;
+        std::fs::write(&seg, &corrompido).unwrap();
+        let (_, abertura) = AttrIndex::open_reportando(dir.path());
+        assert_eq!(
+            abertura,
+            AberturaCheckpoint::Ilegivel,
+            "segmento corrompido tem de forçar replay, não responder errado"
+        );
+
+        // Restaurado o segmento, apaga o checkpoint: segmentos sem a cauda
+        // ativa não são um índice completo.
+        std::fs::write(&seg, &original).unwrap();
+        std::fs::remove_file(dir.path().join(SNAPSHOT_FILE)).unwrap();
+        let (_, abertura) = AttrIndex::open_reportando(dir.path());
+        assert_eq!(
+            abertura,
+            AberturaCheckpoint::Ilegivel,
+            "segmentos sem checkpoint têm de forçar replay"
+        );
+    }
+
     #[test]
     fn rebuild_by_replay_equals_incremental() {
         // determinismo: indexar 0..N incrementalmente == reconstruir do zero.
@@ -2764,8 +2824,7 @@ mod medicao_attr {
         idx.teto = 8 << 10;
         for lsn in 0..20_000u64 {
             let mut ep = Episode::new("etl", EventKind::Observation, vec![]);
-            ep.attrs
-                .insert("orgao".into(), format!("org-{}", lsn % 50));
+            ep.attrs.insert("orgao".into(), format!("org-{}", lsn % 50));
             ep.attrs
                 .insert("descricao".into(), format!("registro numero {lsn}"));
             ep.attrs.insert("valor".into(), format!("{}", lsn % 1000));

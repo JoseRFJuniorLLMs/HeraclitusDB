@@ -29,15 +29,21 @@
 //! snapshot residente equivalente. A leitura de um bloco usa `pread`
 //! (`read_exact_at`), sem carregar a secção.
 
-use super::{Lsn, ResidentSnapshot};
+use super::{Lsn, ResidentSnapshot, TABELA_CRC32};
 use std::collections::BTreeSet;
-use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"HATTRSG1";
-const VERSAO: u16 = 1;
+/// v2 (auditoria 2027-01-01, achado #1): CRC-32 do ficheiro inteiro no
+/// cabeçalho (bytes 10..14, calculado com esse campo a zero) e hash do
+/// bloom estável entre versões de Rust. Segmentos v1 não têm CRC: são
+/// recusados na abertura e o índice reconstrói por replay — derivado,
+/// nunca canónico, por isso recusar é sempre seguro.
+const VERSAO: u16 = 2;
+/// Offset do CRC-32 no cabeçalho.
+const CRC_OFF: usize = 10;
 const CABECALHO: usize = 128;
 /// Uma entrada esparsa a cada N entradas da secção.
 const PASSO_ESPARSO: usize = 256;
@@ -133,17 +139,45 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Hash do bloom ESTÁVEL entre versões de Rust e plataformas (auditoria
+/// 2027-01-01, achado #1): o `DefaultHasher` não garante estabilidade — um
+/// upgrade do toolchain podia gerar falsos negativos em massa sobre
+/// segmentos gravados, e falso negativo aqui duplica append idempotente.
+/// FNV-1a 64 com sementes distintas + finalizador splitmix64, só sobre
+/// bytes e comprimentos explícitos.
 fn hashes(campo: &str, valor: &str) -> (u64, u64) {
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    campo.hash(&mut h1);
-    0xffu8.hash(&mut h1);
-    valor.hash(&mut h1);
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    0x5au8.hash(&mut h2);
-    valor.hash(&mut h2);
-    0xffu8.hash(&mut h2);
-    campo.hash(&mut h2);
-    (h1.finish(), h2.finish() | 1)
+    fn fnv(semente: u64, partes: &[&[u8]]) -> u64 {
+        let mut h = semente;
+        for parte in partes {
+            for &b in (parte.len() as u64)
+                .to_le_bytes()
+                .iter()
+                .chain(parte.iter())
+            {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        // splitmix64: avalanche para o FNV não deixar os bits altos fracos.
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+    (
+        fnv(0xcbf2_9ce4_8422_2325, &[campo.as_bytes(), valor.as_bytes()]),
+        fnv(0x8422_2325_cbf2_9ce4, &[valor.as_bytes(), campo.as_bytes()]) | 1,
+    )
+}
+
+/// CRC-32 IEEE incremental (estado cru, sem inversão final) para verificar
+/// o ficheiro em streaming sem o carregar.
+fn crc32_atualizar(mut crc: u32, dados: &[u8]) -> u32 {
+    for &byte in dados {
+        crc = TABELA_CRC32[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
 }
 
 struct Bloom {
@@ -222,9 +256,7 @@ impl Segmento {
             .exact
             .iter()
             .filter_map(|(key, postings)| {
-                snap.dictionary
-                    .decode(*key)
-                    .map(|(c, v)| (c, v, postings))
+                snap.dictionary.decode(*key).map(|(c, v)| (c, v, postings))
             })
             .collect();
         exact.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
@@ -263,11 +295,7 @@ impl Segmento {
         let mut esparso_numeric: Vec<(String, u64, u64)> = Vec::new();
         for (i, (campo, codificado, postings)) in numeric.iter().enumerate() {
             if i % PASSO_ESPARSO == 0 {
-                esparso_numeric.push((
-                    (*campo).to_owned(),
-                    *codificado,
-                    sec_numeric.len() as u64,
-                ));
+                esparso_numeric.push(((*campo).to_owned(), *codificado, sec_numeric.len() as u64));
             }
             campos_set.insert(campo);
             escrever_texto(&mut sec_numeric, campo);
@@ -323,12 +351,24 @@ impl Segmento {
         por_u64(&mut cabeca, 104, bloom.bits.len() as u64);
         por_u64(&mut cabeca, 112, campos_off);
         por_u64(&mut cabeca, 120, sec_campos.len() as u64);
+        // CRC-32 do ficheiro inteiro (cabeçalho com o campo a zero + todas
+        // as secções): qualquer byte corrompido invalida o segmento na
+        // abertura e força replay, em vez de responder errado em silêncio.
+        let mut crc = 0xFFFF_FFFFu32;
+        for parte in [
+            &cabeca[..],
+            &sec_exact[..],
+            &sec_numeric[..],
+            &sec_esparso[..],
+            &bloom.bits[..],
+            &sec_campos[..],
+        ] {
+            crc = crc32_atualizar(crc, parte);
+        }
+        cabeca[CRC_OFF..CRC_OFF + 4].copy_from_slice(&(!crc).to_le_bytes());
 
         {
-            let mut f = std::io::BufWriter::with_capacity(
-                64 << 10,
-                std::fs::File::create(&tmp)?,
-            );
+            let mut f = std::io::BufWriter::with_capacity(64 << 10, std::fs::File::create(&tmp)?);
             f.write_all(&cabeca)?;
             f.write_all(&sec_exact)?;
             f.write_all(&sec_numeric)?;
@@ -336,11 +376,12 @@ impl Segmento {
             f.write_all(&bloom.bits)?;
             f.write_all(&sec_campos)?;
             f.flush()?;
-            f.into_inner()
-                .map_err(|e| e.into_error())?
-                .sync_all()?;
+            f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
         heraclitus_core::ficheiros::substituir(&tmp, &path)?;
+        // O rename só é durável com fsync do diretório; sem ele um crash
+        // pode ressuscitar o estado sem o segmento (ou com o .tmp).
+        heraclitus_core::ficheiros::sincronizar_pasta(dir)?;
 
         Ok(Segmento {
             path,
@@ -362,15 +403,67 @@ impl Segmento {
     /// degrada para rebuild por replay, como nos checkpoints).
     pub(crate) fn abrir(path: PathBuf) -> Option<Segmento> {
         let mut f = std::fs::File::open(&path).ok()?;
+        let tamanho = f.metadata().ok()?.len();
+        if tamanho < CABECALHO as u64 {
+            return None;
+        }
         let mut cabeca = [0u8; CABECALHO];
         f.read_exact(&mut cabeca).ok()?;
-        if &cabeca[..8] != MAGIC
-            || u16::from_le_bytes(cabeca[8..10].try_into().ok()?) != VERSAO
+        if &cabeca[..8] != MAGIC || u16::from_le_bytes(cabeca[8..10].try_into().ok()?) != VERSAO {
+            return None;
+        }
+        // Limites das secções contra o tamanho REAL do ficheiro, antes de
+        // qualquer alocação: o escritor grava secções contíguas a partir do
+        // cabeçalho e o ficheiro acaba na última. Um cabeçalho corrompido
+        // não pode pedir 2 GiB nem apontar para fora do ficheiro.
+        let seccoes = [
+            (ler_u64(&cabeca, 48), ler_u64(&cabeca, 56)),
+            (ler_u64(&cabeca, 64), ler_u64(&cabeca, 72)),
+            (ler_u64(&cabeca, 80), ler_u64(&cabeca, 88)),
+            (ler_u64(&cabeca, 96), ler_u64(&cabeca, 104)),
+            (ler_u64(&cabeca, 112), ler_u64(&cabeca, 120)),
+        ];
+        let mut esperado = CABECALHO as u64;
+        for (off, len) in seccoes {
+            if off != esperado || len > tamanho {
+                return None;
+            }
+            esperado = esperado.checked_add(len)?;
+        }
+        if esperado != tamanho {
+            return None;
+        }
+        // Contagens plausíveis: cada entrada ocupa pelo menos 1 byte na
+        // sua secção; bloom vazio com chaves seria falso negativo certo.
+        if ler_u64(&cabeca, 32) > seccoes[0].1
+            || ler_u64(&cabeca, 40) > seccoes[1].1
+            || (ler_u64(&cabeca, 32) > 0 && seccoes[3].1 == 0)
         {
             return None;
         }
+        // CRC-32 do ficheiro inteiro em streaming (cabeçalho com o campo
+        // a zero): corrupção em qualquer secção — bloom incluído — recusa
+        // o segmento e o chamador reconstrói por replay.
+        {
+            let crc_gravado = u32::from_le_bytes(cabeca[CRC_OFF..CRC_OFF + 4].try_into().ok()?);
+            let mut cabeca_zero = cabeca;
+            cabeca_zero[CRC_OFF..CRC_OFF + 4].copy_from_slice(&[0; 4]);
+            let mut crc = crc32_atualizar(0xFFFF_FFFF, &cabeca_zero);
+            f.seek(SeekFrom::Start(CABECALHO as u64)).ok()?;
+            let mut resto = tamanho - CABECALHO as u64;
+            let mut buf = [0u8; 64 << 10];
+            while resto > 0 {
+                let n = resto.min(buf.len() as u64) as usize;
+                f.read_exact(&mut buf[..n]).ok()?;
+                crc = crc32_atualizar(crc, &buf[..n]);
+                resto -= n as u64;
+            }
+            if !crc != crc_gravado {
+                return None;
+            }
+        }
         let ler_seccao = |f: &mut std::fs::File, off: u64, len: u64| -> Option<Vec<u8>> {
-            if len > (1 << 31) {
+            if len > tamanho {
                 return None;
             }
             let mut buf = vec![0u8; len as usize];
@@ -401,6 +494,17 @@ impl Segmento {
             let codificado = cur.u64_le()?;
             let offset = cur.u64_le()?;
             esparso_numeric.push((campo, codificado, offset));
+        }
+        // Offsets esparsos dentro das suas secções (o CRC já cobre a
+        // corrupção; isto cobre um escritor defeituoso).
+        if esparso_exact
+            .iter()
+            .any(|(_, _, off)| *off >= seccoes[0].1 && seccoes[0].1 > 0)
+            || esparso_numeric
+                .iter()
+                .any(|(_, _, off)| *off >= seccoes[1].1 && seccoes[1].1 > 0)
+        {
+            return None;
         }
         let mut cur = Cursor {
             dados: &campos_bytes,
@@ -489,12 +593,7 @@ impl Segmento {
     }
 
     /// Postings numéricos de `campo` com valor codificado no intervalo.
-    pub(crate) fn lookup_range(
-        &self,
-        campo: &str,
-        lo: Bound<u64>,
-        hi: Bound<u64>,
-    ) -> Vec<Lsn> {
+    pub(crate) fn lookup_range(&self, campo: &str, lo: Bound<u64>, hi: Bound<u64>) -> Vec<Lsn> {
         if !self.campos.iter().any(|c| c == campo) {
             return Vec::new();
         }
@@ -513,10 +612,8 @@ impl Segmento {
         // Lê do bloco inicial até ao fim da secção, parando ao passar do
         // intervalo. Intervalos largos leem mais — é o preço do fan-out,
         // pago em I/O sequencial, não em RAM.
-        let Some(bloco) = self.ler_bloco(
-            self.numeric_off + inicio,
-            self.numeric_len - inicio,
-        ) else {
+        let Some(bloco) = self.ler_bloco(self.numeric_off + inicio, self.numeric_len - inicio)
+        else {
             return Vec::new();
         };
         let mut out = Vec::new();

@@ -267,7 +267,6 @@ impl<'de> serde::Deserialize<'de> for GraphSnapshot {
                 A: serde::de::SeqAccess<'de>,
             {
                 use serde::de::Error as _;
-                use serde::de::SeqAccess as _;
                 let out: Vec<(EventId, Vec<EventId>)> = seq
                     .next_element()?
                     .ok_or_else(|| A::Error::invalid_length(0, &"out"))?;
@@ -339,7 +338,6 @@ impl<'de> serde::Deserialize<'de> for AttrDescartado {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                use serde::de::SeqAccess as _;
                 while seq.next_element::<(String, Vec<u8>)>()?.is_some() {}
                 Ok(AttrDescartado)
             }
@@ -383,7 +381,6 @@ impl<'a, 'de> serde::de::DeserializeSeed<'de> for EspalharLsn<'a> {
             where
                 A: serde::de::SeqAccess<'de>,
             {
-                use serde::de::SeqAccess as _;
                 while let Some((id, lsn)) = seq.next_element::<(EventId, Lsn)>()? {
                     if let Some(denso) = self.dense.lookup_id(&id) {
                         self.lsn_por_denso[denso as usize] = lsn;
@@ -734,7 +731,10 @@ mod tests {
             inn: pares(&g.inn),
             attr: vec![
                 ("topic=rivers".into(), vec![0xff, 0x00, 0x13]),
-                ("__heraclitus_idempotency_key=pedido-1".into(), vec![1, 2, 3]),
+                (
+                    "__heraclitus_idempotency_key=pedido-1".into(),
+                    vec![1, 2, 3],
+                ),
                 ("sensor=sensor-511".into(), Vec::new()),
             ],
             by_internal: g.dense.events().to_vec(),
