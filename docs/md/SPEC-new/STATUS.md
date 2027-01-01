@@ -1839,3 +1839,22 @@ componente nomeado existe.
    delta-of-delta, format versioning completo, EBR, merge determinístico) como RFCs
    pequenos — ver Fases 2–3 do [PLANO-SPECS.md](../PLANO-SPECS.md).
 4. **Rejeitar** HQL (SPEC-023): manter GQL, como o código já decidiu.
+
+---
+
+## Atualização — Pacote de Memória Epistêmica SPEC-0095–0101
+
+**Estado documental:** aprovado para publicação na trilha de documentação do projeto.  
+**Estado de implementação:** NÃO IMPLEMENTADO por esta atualização; nenhum código, teste, benchmark ou qualificação é declarado.
+
+Os documentos foram alinhados aos invariantes fundadores descritos em [PLANO-SPECS.md](../PLANO-SPECS.md):
+
+- A inteligência permanece nos agentes/serviços externos; o HeraclitusDB persiste e audita dados, versões, relações, proveniência e resultados fornecidos.
+- HRKL v6, CanonicalRecordCodecV1, CanonicalSink e golden fixtures permanecem inalterados.
+- Metadados internos usam exatamente `__heraclitus_`; `_agent`, `_kind` e `_agent_ev` permanecem reservados.
+- Correções e retrações são append-only; receipt comprova registro/integridade, não verdade externa.
+- SCMs e resultados de intervenção são registros versionados fornecidos por componentes externos; não há execução causal autônoma no banco.
+- Playbooks e Anti-Playbooks são conteúdo declarativo; Draft não executa.
+- GQL/MCP só podem ser declarados suportados após implementação ponta a ponta, autorização e testes reproduzíveis.
+
+Arquivos normativos: `ROADMAP-EPISTEMIC-MEMORY.md` e SPEC-0095 a SPEC-0101. A aprovação aqui é exclusivamente documental e não altera o estado real do código.

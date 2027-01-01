@@ -176,3 +176,17 @@ Concluída a Fase 0 (este ficheiro). O passo seguinte de maior valor é **detalh
 o candidato #1 da Fase 1 (`SelectionVector` adaptativo) como RFC pequeno e
 implementável** contra o `VecExecutor` atual — com o diff mínimo, o Gate C e o
 benchmark seletivo. Só depois se abre código.
+
+---
+
+## 8. Extensão de memória epistêmica auditável — SPEC-0095–0101
+
+A extensão publicada em `SPEC-new/ROADMAP-EPISTEMIC-MEMORY.md` é uma proposta de evolução da camada de memória e proveniência. Seu escopo respeita o invariante I2 deste documento: **a inteligência permanece no agente; o banco persiste e audita os registros produzidos pelo agente**.
+
+- **SPEC-0095–0096:** workspaces voláteis, opiniões declaradas, perspectivas e justificativas versionadas.
+- **SPEC-0097:** persistência de modelos causais e resultados de intervenção calculados por serviços externos.
+- **SPEC-0098:** candidatos procedurais e memória negativa como dados declarativos; sem execução ou aprendizagem autônoma no banco.
+- **SPEC-0099:** identidade versionada de espaços vetoriais e migração de embeddings.
+- **SPEC-0100–0101:** contratos de integração, segurança, implementação incremental e release.
+
+**Estado:** design aprovado para publicação; implementação não declarada. Estas SPECs não substituem a tese fundadora, não alteram HRKL v6 e não autorizam mudanças no formato canônico sem ADR e versionamento formal. A promoção de qualquer item para implementação exige auditoria de baseline, critérios de aceitação e evidência reproduzível.
