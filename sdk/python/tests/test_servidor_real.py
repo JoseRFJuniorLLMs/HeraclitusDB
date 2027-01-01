@@ -18,7 +18,8 @@ pytestmark = pytest.mark.skipif(not ADDR, reason="sem HERACLITUS_TEST_ADDR")
 
 def ligar(**mais):
     ca = os.environ.get("HERACLITUS_TEST_CA")
-    return heraclitusdb.connect(ADDR, root_certificates=Path(ca).read_bytes() if ca else None, **mais)
+    raiz = Path(ca).read_bytes() if ca else None
+    return heraclitusdb.connect(ADDR, root_certificates=raiz, **mais)
 
 
 @pytest.fixture
