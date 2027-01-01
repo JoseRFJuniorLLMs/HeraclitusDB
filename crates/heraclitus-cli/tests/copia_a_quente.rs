@@ -254,6 +254,49 @@ fn quem_foi_apagado_continua_apagado_depois_do_restauro() {
     );
 }
 
+/// Uma cópia e um restauro não abrem a outras contas do servidor o que a base fechava.
+#[cfg(unix)]
+#[test]
+fn o_restauro_guarda_as_chaves_so_para_o_dono() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().unwrap();
+    let p = |s: &str| base.path().join(s);
+    let dados = p("dados");
+    let ks = KeyStore::open(dados.join("keys")).unwrap();
+    ChaveDeEstado::abrir_ou_criar(&dados.join("signing"), "heraclitusdb/teste").unwrap();
+    let log = V6Log::open_with_keystore(
+        dados.join("log"),
+        1 << 20,
+        FsyncPolicy::Always,
+        Some(ks.clone()),
+    )
+    .unwrap();
+    log.append(ev("ana", 0)).unwrap();
+    chaves(&dados, &p("cofre")).unwrap();
+    criar(&dados, &p("copias"), false).unwrap();
+    let copia = copias(&p("copias")).remove(0);
+    let com = Chaves {
+        copia: Some(copias(&p("cofre")).remove(0)),
+        aceitar_antigas: true,
+        ..Default::default()
+    };
+    restaurar(&copia, &p("r"), &com, None).unwrap();
+
+    let modo = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(modo(&copia), 0o700);
+    assert_eq!(modo(&p("r")), 0o700);
+    for pasta in ["keys", "signing"] {
+        let pasta = p("r").join(pasta);
+        assert_eq!(modo(&pasta), 0o700, "{}", pasta.display());
+        let ficheiros = copias(&pasta);
+        assert!(!ficheiros.is_empty());
+        for f in ficheiros {
+            assert_eq!(modo(&f), 0o600, "{}", f.display());
+        }
+    }
+    assert!(ler(&p("r"), 0).contains("fictício 0"));
+}
+
 /// O recibo do primeiro apagamento é escrito com uma chave que ainda não existia
 /// quando se copiaram as chaves.
 #[test]

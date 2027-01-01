@@ -173,6 +173,8 @@ fn criar_um(
     }
     let payload = copia.join("data");
     em(&payload, std::fs::create_dir_all(&payload))?;
+    // O mesmo resguardo que o instalador dá à pasta dos dados.
+    em(&copia, so_o_dono(&copia, 0o700))?;
     let mut ficheiros = BTreeMap::new();
     // O log por último: um recibo ou um selo na cópia fala sempre de registos que
     // também lá estão.
@@ -597,6 +599,7 @@ pub fn restaurar(
         ));
     }
     em(&tmp, std::fs::create_dir(&tmp))?;
+    em(&tmp, so_o_dono(&tmp, 0o700))?;
     // Daqui em diante, qualquer erro apaga o provisório: deixá-lo fazia a
     // repetição esbarrar nele para sempre, com estado parcial a parecer
     // uma base.
@@ -611,6 +614,7 @@ pub fn restaurar(
             for p in nomes(&c.join("data"))? {
                 copiar(&c.join("data"), &tmp, Path::new(&p), &mut postas)?;
             }
+            resguardar_chaves(&tmp)?;
             nota = apagar_outra_vez(&tmp, chaves)?;
         }
         let e_v6 = matches!(crate::raiz_do_log(&tmp), Ok(crate::RaizDoLog::V6(_)));
@@ -883,6 +887,23 @@ fn so_o_dono(p: &Path, modo: u32) -> std::io::Result<()> {
         let _ = (p, modo);
         Ok(())
     }
+}
+
+/// Repõe o que o servidor dá às chaves quando as cria: só quem o corre as lê, mesmo
+/// que a pasta dos dados venha a abrir-se a outros.
+fn resguardar_chaves(base: &Path) -> Res<()> {
+    for pasta in ["keys", "signing"] {
+        let raiz = base.join(pasta);
+        if !raiz.is_dir() {
+            continue;
+        }
+        em(&raiz, so_o_dono(&raiz, 0o700))?;
+        percorrer(base, Path::new(pasta), &mut |rel| {
+            let p = base.join(rel);
+            em(&p, so_o_dono(&p, 0o600))
+        })?;
+    }
+    Ok(())
 }
 
 fn escrever(p: &Path, dados: &[u8]) -> std::io::Result<()> {
